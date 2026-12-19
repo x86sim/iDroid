@@ -2,6 +2,7 @@
 
 #include "log.h"
 
+#include <sys/prctl.h>
 #include <sys/stat.h>
 
 #include <cstring>
@@ -18,12 +19,40 @@ namespace idroid {
 // are unconditional.
 uint32_t g_log_mask = 0;
 char g_log_only[256];
+char g_stdio_log[256];
+bool g_stdio_log_self = false;
 namespace {
 uint32_t g_full = 0;
 }
 uint32_t g_log_full_mask() { return g_full; }
 
+void stdio_log(int fd, const void* buf, size_t len) {
+  if (!g_stdio_log_self || (fd != 1 && fd != 2) || !len) return;
+  char t[1024];
+  size_t m = len < sizeof t - 1 ? len : sizeof t - 1;
+  memcpy(t, buf, m);
+  while (m && (t[m - 1] == '\n' || t[m - 1] == '\r')) --m;
+  for (size_t q = 0; q < m; ++q)
+    if (t[q] == '\n') t[q] = ' ';
+    else if (static_cast<unsigned char>(t[q]) < 0x20) t[q] = '.';
+  t[m] = 0;
+  char name[17] = {};
+  prctl(PR_GET_NAME, name);
+  logf("[%s %d fd %d] %s", name, getpid(), fd, t);
+}
+
 void log_program(const char* base) {
+  {
+    // --stdio-log: this program's stdout and stderr into the kernel log
+    g_stdio_log_self = false;
+    size_t n = strlen(base);
+    for (const char* p = g_stdio_log; *p;) {
+      const char* e = strchr(p, ',');
+      size_t len = e ? static_cast<size_t>(e - p) : strlen(p);
+      if (len == n && strncmp(p, base, n) == 0) g_stdio_log_self = true;
+      p += len + (e ? 1 : 0);
+    }
+  }
   if (!g_log_only[0]) return;
   if (!g_full) g_full = g_log_mask;
   constexpr uint32_t kDetail = static_cast<uint32_t>(Log::kTrap) | static_cast<uint32_t>(Log::kEnter) |

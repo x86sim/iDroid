@@ -2790,6 +2790,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         iovec iov{buf, len};
         return net_dgram_write(fd, &iov, 1);
       }
+      if (__builtin_expect(g_stdio_log_self, 0) && vm::range_in_guest(args[0], len)) stdio_log(fd, buf, len);
       long r = pipe_write(fd, [&] { return write(fd, buf, len); },
                           [len](size_t written) { return written < len; });
       if (!guarded && r < 0 && errno == EBADF && (fd == 1 || fd == 2)) {
@@ -2862,6 +2863,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           t[m] = 0;
           logf("  writev fd %d: %s", fd, t);
         }
+      }
+      if (__builtin_expect(g_stdio_log_self, 0) && (fd == 1 || fd == 2) &&
+          vm::range_in_guest(args[0], static_cast<size_t>(count) * sizeof(iovec))) {
+        std::string all;
+        for (int k = 0; k < count && all.size() < 4096; ++k)
+          if (v[k].iov_len && vm::range_in_guest(reinterpret_cast<uint64_t>(v[k].iov_base), v[k].iov_len))
+            all.append(static_cast<const char*>(v[k].iov_base), v[k].iov_len < 4096 ? v[k].iov_len : 4096);
+        stdio_log(fd, all.data(), all.size());
       }
       if (dgram) return net_dgram_write(fd, v, count);
       auto short_write = [&](size_t written) {

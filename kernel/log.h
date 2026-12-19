@@ -3,6 +3,7 @@
 // Logging that is safe to call from the trap handler: formats into a stack buffer and
 // writes it with one write(2). No allocation.
 #pragma once
+#include <stddef.h>
 #include <cstdarg>
 #include <cstdint>
 
@@ -23,6 +24,15 @@ enum class Log : uint32_t {
 extern uint32_t g_log_mask;
 // --only PROG,PROG: the detailed kinds (trap, enter, vm, path) only in these programs.
 extern char g_log_only[256];
+// --stdio-log NAMES (comma-separated program names, as --only): what such a program writes to
+// its stdout or stderr is copied into the kernel log, wherever those fds go (launchd points a
+// daemon's and an app's at /dev/null). With --guest-env OS_ACTIVITY_DT_MODE=1 (and --only naming
+// the same programs) that includes their os_log and NSLog messages.
+extern char g_stdio_log[256];
+// Whether this process's program is one --stdio-log names (set at exec).
+extern bool g_stdio_log_self;
+// The text of one stdout/stderr write of this process, into the kernel log, when it is one.
+void stdio_log(int fd, const void* buf, size_t len);
 uint32_t g_log_full_mask();
 // Called when a process takes on a program: applies --only.
 void log_program(const char* base);
