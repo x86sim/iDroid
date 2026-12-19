@@ -76,6 +76,7 @@ add_executable(ikernel
   kernel/shm.cpp
   kernel/sandbox.cpp
   kernel/sem.cpp
+  kernel/jetsam.cpp
   kernel/proc.cpp
   kernel/memobj.cpp
   kernel/iokit.cpp

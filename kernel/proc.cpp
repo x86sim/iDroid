@@ -43,6 +43,7 @@
 #include "cred.h"
 #include "darwin.h"
 #include "ipc.h"
+#include "jetsam.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
@@ -71,6 +72,7 @@ int g_nguest_env = 0;
 bool g_sileo_enabled = false;
 bool g_tweaks_enabled = false;
 const char* g_panel_env = nullptr;
+int32_t darwin_role_of_role(int32_t role);
 namespace {
 
 namespace d = idroid::darwin;
@@ -185,6 +187,13 @@ struct Proc {
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
+  // memorystatus (jetsam.h): band, dirty flags, user data, PRIO_DARWIN_BG, memory limit in MB;
+  // -1: never set (js_init)
+  int32_t js_priority;
+  uint32_t js_dirty;
+  uint64_t js_udata;
+  int32_t js_bg;
+  int32_t js_limit;
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
   struct rusage children_ru;      // RUSAGE_CHILDREN: the guest children its wait4 collected (kept
@@ -270,6 +279,27 @@ int take_task(Proc& p) {
   if (p.task_gone) return -1;
   p.task_gone = true;
   return p.task;
+}
+
+// A new process's memorystatus state: nothing set.
+void js_init(Proc& p) {
+  p.js_priority = -1;
+  p.js_dirty = 0;
+  p.js_udata = 0;
+  p.js_bg = -1;
+  p.js_limit = -1;
+}
+
+// Under the process lock: p's record as it now is, for js_write.
+jetsam::Record js_record(const Proc& p) {
+  jetsam::Record r;
+  r.priority = p.js_priority;
+  r.dirty = p.js_dirty;
+  r.user_data = p.js_udata;
+  r.bg = p.js_bg;
+  r.role = p.task_role ? darwin_role_of_role(p.task_role) : -1;
+  r.limit_mb = p.js_limit;
+  return r;
 }
 
 // Leave a durable record until both IPC and watch retirement complete.
@@ -561,6 +591,7 @@ void init_first(int32_t pid) {
   shared_slot("loopback", sizeof(shm::Lock));
   Proc& p = g->procs[0];
   p.used = true;
+  js_init(p);
   p.pid = pid;
   p.ppid = 0;
   p.pgid = pid;
@@ -730,11 +761,18 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
   if (fd >= 0) close(fd);
   if (g_image_fd >= 0) close(g_image_fd);
   g_image_fd = img.fd;
+  jetsam::Record jr;
   {
     shm::Hold h(g->lock);
     snprintf(self().path, sizeof self().path, "%s", stored);
     set_comm(self(), stored);
     self().image = img;
+    jr = js_record(self());
+  }
+  // (getpid: a spawned child gets here before its parent has recorded its host pid)
+  if (jetsam::on()) {
+    jetsam::exe(getpid(), stored);
+    jetsam::write(getpid(), jr);
   }
   if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
 }
@@ -1950,6 +1988,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   uint32_t sigmask = 0;
   int32_t spawn_pgroup = 0;
   uint32_t spawn_proc_type = 0;
+  int32_t js_spawn_priority = -1, js_spawn_limit = -1;
   if (a[2]) {
     if (!trap::copy_in(desc, a[2], sizeof desc)) return trap::Sys::fail(d::EFAULT_);
     const uint64_t attr_size = desc[0];
@@ -1959,6 +1998,19 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     pa = desc[5];
     uint8_t attr_buf[16] = {};
     if (int e = read_spawn_attr(attr, attr_size, attr_buf, spawn_proc_type)) return trap::Sys::fail(e);
+    if (jetsam::on() && attr && attr_size >= 80) {
+      // _posix_spawnattr: psa_jetsam_flags (+64; POSIX_SPAWN_JETSAM_SET 0x8000), psa_priority
+      // (+68), psa_memlimit_active (+72, MB): the band and limit launchd gives a job
+      uint8_t jb[12];
+      if (trap::copy_in(jb, attr + 64, sizeof jb)) {
+        uint16_t jf;
+        int32_t lim;
+        memcpy(&jf, jb, 2);
+        memcpy(&lim, jb + 8, 4);
+        if (jf & 0x8000) memcpy(&js_spawn_priority, jb + 4, 4);
+        if (lim > 0) js_spawn_limit = lim;
+      }
+    }
     if (attr_size != 0) {
       // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
       memcpy(&flags, attr_buf, 2);
@@ -2148,6 +2200,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     Proc& p = g->procs[pslot];
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
+    js_init(p);
     p.pid = pid;
     p.ppid = self().pid;
     p.parent_slot = g_self;
@@ -2176,6 +2229,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
     p.suspended_spawn = (flags & 0x80) != 0;
+    p.js_priority = js_spawn_priority;
+    p.js_limit = js_spawn_limit;
     p.spawn_pending = p.suspended_spawn || want_setpgroup;
     snprintf(p.path, sizeof p.path, "%s", spawn_path);
     set_comm(p, spawn_path);
@@ -2402,6 +2457,7 @@ trap::Sys fork() {
     Proc& p = g->procs[pslot];
     memset(static_cast<void*>(&p), 0, sizeof p);
     p.used = true;
+    js_init(p);
     p.pid = pid;
     p.ppid = self().pid;
     p.parent_slot = g_self;
@@ -2452,6 +2508,17 @@ trap::Sys fork() {
   }
   g_self = pslot;
   claim_reservation_or_exit(pslot, pid);
+  if (jetsam::on()) {
+    jetsam::Record jr;
+    char exe[path::kMax];
+    {
+      shm::Hold h(g->lock);
+      jr = js_record(self());
+      snprintf(exe, sizeof exe, "%s", self().path);
+    }
+    jetsam::exe(getpid(), exe);
+    jetsam::write(getpid(), jr);
+  }
   ipc::become_task(slot);
   threads::reset_after_fork();
   g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
@@ -3315,6 +3382,11 @@ int terminate_process(int32_t gpid) {
     if (!p || p->exited || p->host_pid <= 0) return d::ESRCH_;
     hpid = p->host_pid;
   }
+  {
+    char target[path::kMax] = {};
+    path_of(gpid, target, sizeof target);
+    logf("ikernel: pid %d (%s) terminates pid %d (%s)", self().pid, self().path, gpid, target);
+  }
   if (::kill(hpid, SIGKILL) != 0) return d::err(errno);
   wake_after_kill(gpid, hpid);
   return 0;
@@ -3364,6 +3436,9 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     if (sig != 0) for (int i = 0; i < nposts; ++i) post_signal(gpids[i], dsig);
     if (ntargets == 0) return trap::Sys::fail(d::ESRCH_);
     if (sig == 0) return trap::Sys::ok();
+    if (sig == SIGKILL)
+      logf("ikernel: pid %d (%s) sends SIGKILL to process group %d (%d processes)", self().pid, self().path,
+           target_gpgid, ntargets);
     int sent = 0;
     int last_err = 0;
     for (int i = 0; i < ntargets; ++i) {
@@ -3396,6 +3471,12 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
       !guest_signal_is_caught(static_cast<int>(a[1]))) {
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
     return trap::Sys::ok();
+  }
+  if (sig == SIGKILL) {
+    // who ends whom: a guest's own kills (launchd's, RunningBoard's, a watchdog's) in the log, apart from the host's
+    char target[path::kMax] = {};
+    path_of(gpid, target, sizeof target);
+    logf("ikernel: pid %d (%s) sends SIGKILL to pid %d (%s)", self().pid, self().path, gpid, target);
   }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) wake_after_kill(gpid, hpid);
@@ -3476,11 +3557,21 @@ bool may_access_role(const Proc& target) {
 
 trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role) {
   if (darwin_role < 0 || darwin_role >= kDarwinRoles) return trap::Sys::fail(d::EINVAL_);
-  shm::Hold h(g->lock);
-  Proc* p = pid ? by_pid(pid) : &self();
-  if (!p || p->exited) return trap::Sys::fail(d::ESRCH_);
-  if (!may_access_role(*p)) return trap::Sys::fail(d::EPERM_);
-  p->task_role = kRoleOfDarwinRole[darwin_role];
+  jetsam::Record r;
+  int32_t host;
+  bool changed;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = pid ? by_pid(pid) : &self();
+    if (!p || p->exited) return trap::Sys::fail(d::ESRCH_);
+    if (!may_access_role(*p)) return trap::Sys::fail(d::EPERM_);
+    changed = p->task_role != kRoleOfDarwinRole[darwin_role];
+    p->task_role = kRoleOfDarwinRole[darwin_role];
+    r = js_record(*p);
+    host = p == &self() ? getpid() : p->host_pid;
+  }
+  // the role goes to the host's jetsam too (jetsam.h)
+  if (changed && jetsam::on() && host > 0) jetsam::write(host, r);
   return trap::Sys::ok();
 }
 
@@ -3501,26 +3592,122 @@ bool task_role_of_pid(int32_t pid, int32_t* role) {
 }
 
 bool set_task_role_of_pid(int32_t pid, int32_t role) {
-  shm::Hold h(g->lock);
-  Proc* p = by_pid(pid);
-  if (!p || p->exited) return false;
-  p->task_role = role;
+  jetsam::Record r;
+  int32_t host;
+  bool changed;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(pid);
+    if (!p || p->exited) return false;
+    changed = p->task_role != role;
+    p->task_role = role;
+    r = js_record(*p);
+    host = p == &self() ? getpid() : p->host_pid;
+  }
+  if (changed && jetsam::on() && host > 0) jetsam::write(host, r);
   return true;
 }
 
 trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); }
 
 trap::Sys suspend_resume(int32_t pid, bool suspend) {
-  shm::Hold h(g->lock);
-  Proc* p = by_pid(pid);
-  if (!p) return trap::Sys::fail(d::ESRCH_);
-  if (suspend) {
-    __atomic_add_fetch(&p->suspend_count, 1, __ATOMIC_RELEASE);
-  } else if (p->suspend_count > 0) {
-    __atomic_sub_fetch(&p->suspend_count, 1, __ATOMIC_RELEASE);
-    shm::wake_all(&p->suspend_seq);
+  bool first = false, last = false;
+  int32_t host = -1;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(pid);
+    if (!p) return trap::Sys::fail(d::ESRCH_);
+    if (suspend) {
+      first = __atomic_add_fetch(&p->suspend_count, 1, __ATOMIC_RELEASE) == 1;
+    } else if (p->suspend_count > 0) {
+      last = __atomic_sub_fetch(&p->suspend_count, 1, __ATOMIC_RELEASE) == 0;
+      shm::wake_all(&p->suspend_seq);
+    }
+    host = p->host_pid;
   }
+  // RunningBoard's suspensions, for the host's jetsam (jetsam.h)
+  if ((first || last) && host > 0) jetsam::suspended(host, first);
   return trap::Sys::ok();
+}
+
+namespace {
+
+// Changes pid's (0: this process's) memorystatus state with `change`, which says whether it
+// changed anything; a change goes to its record (jetsam.h). ESRCH: no such process.
+template <class F>
+trap::Sys js_update(int32_t pid, F change, uint64_t* value = nullptr) {
+  jetsam::Record r;
+  int32_t host;
+  bool changed;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = pid > 0 ? by_pid(pid) : &self();
+    if (!p || p->exited) return trap::Sys::fail(d::ESRCH_);
+    changed = change(*p);
+    if (value) *value = p->js_dirty;
+    r = js_record(*p);
+    host = p == &self() ? getpid() : p->host_pid;
+  }
+  if (changed && host > 0) jetsam::write(host, r);
+  return trap::Sys::ok(value ? *value : 0);
+}
+
+}  // namespace
+
+trap::Sys memorystatus_set_priority(int32_t pid, int32_t priority, uint64_t user_data) {
+  if (!jetsam::on()) return trap::Sys::ok();
+  return js_update(pid, [&](Proc& p) {
+    const bool changed = p.js_priority != priority || p.js_udata != user_data;
+    p.js_priority = priority;
+    p.js_udata = user_data;
+    return changed;
+  });
+}
+
+trap::Sys memorystatus_set_limit(int32_t pid, int32_t mb) {
+  if (!jetsam::on()) return trap::Sys::ok();
+  return js_update(pid, [&](Proc& p) {
+    const bool changed = p.js_limit != mb;
+    p.js_limit = mb;
+    return changed;
+  });
+}
+
+trap::Sys dirty_control(int32_t pid, uint32_t flavor, uint64_t arg) {
+  if (!jetsam::on()) return trap::Sys::ok();
+  if (flavor < 1 || flavor > 4) return trap::Sys::fail(d::EINVAL_);
+  uint64_t value = 0;
+  trap::Sys r = js_update(pid, [&](Proc& p) {
+    const uint32_t was = p.js_dirty;
+    switch (flavor) {
+      case 1:  // PROC_DIRTYCONTROL_TRACK: PROC_DIRTY_TRACK 0x1, PROC_DIRTY_ALLOW_IDLE_EXIT 0x2
+        p.js_dirty = (p.js_dirty & jetsam::kIsDirty) | (arg & 1 ? jetsam::kTracked : 0) |
+                     (arg & 2 ? jetsam::kAllowsIdleExit : 0);
+        break;
+      case 2:  // SET: XNU fails it for an untracked process; it is recorded (the host's jetsam
+               // only acts on tracked ones), as x86Sim's Darling does
+        p.js_dirty = arg ? (p.js_dirty | jetsam::kIsDirty) : (p.js_dirty & ~jetsam::kIsDirty);
+        break;
+      case 3:  // GET: the flags, as the call's value
+        break;
+      case 4:  // CLEAR
+        p.js_dirty &= ~static_cast<uint32_t>(arg & 7);
+        break;
+    }
+    return p.js_dirty != was;
+  }, &value);
+  if (r.err || flavor == 3) return r;
+  return trap::Sys::ok();
+}
+
+trap::Sys darwin_background(int32_t pid, bool bg) {
+  if (!jetsam::on()) return trap::Sys::ok();
+  return js_update(pid, [&](Proc& p) {
+    const int32_t v = bg ? 1 : 0;
+    const bool changed = p.js_bg != v;
+    p.js_bg = v;
+    return changed;
+  });
 }
 
 int task_suspend_resume(int task, bool suspend) {

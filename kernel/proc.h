@@ -337,6 +337,17 @@ trap::Sys get_darwin_role(int32_t pid);
 bool task_role_of_pid(int32_t pid, int32_t* role);
 bool set_task_role_of_pid(int32_t pid, int32_t role);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
+// memorystatus, recorded for the host's jetsam where IDROID_JETSAM_DIR is set (jetsam.h; without
+// it these do nothing and succeed, as before). pid 0: this process. ESRCH: no such process.
+// memorystatus_control SET_PRIORITY_PROPERTIES: the band and its user data.
+trap::Sys memorystatus_set_priority(int32_t pid, int32_t priority, uint64_t user_data);
+// SET_JETSAM_TASK_LIMIT / SET_JETSAM_HIGH_WATER_MARK / SET_MEMLIMIT_PROPERTIES: the limit in MB.
+trap::Sys memorystatus_set_limit(int32_t pid, int32_t mb);
+// proc_info DIRTYCONTROL (proc_track_dirty, proc_set_dirty, proc_get_dirty, proc_clear_dirty):
+// flavor 1-4; GET answers the flags (jetsam::kTracked ...) as the value.
+trap::Sys dirty_control(int32_t pid, uint32_t flavor, uint64_t arg);
+// setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG or 0): RunningBoard's backgrounding.
+trap::Sys darwin_background(int32_t pid, bool bg);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
 

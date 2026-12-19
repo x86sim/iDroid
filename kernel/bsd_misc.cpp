@@ -352,12 +352,36 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
       uint32_t cmd = static_cast<uint32_t>(a[0]);
+      const int32_t pid = static_cast<int32_t>(a[1]);
       switch (cmd) {
         case 1:   // GET_PRIORITY_LIST: no entries
         case 3:   // GET_SNAPSHOT
           *out = Sys::ok(0);
           return true;
-        case 2:   // SET_PRIORITY_PROPERTIES
+        case 2: {  // SET_PRIORITY_PROPERTIES: memorystatus_priority_properties_t {int32 priority;
+                   // uint64 user_data} (RunningBoard's bands; the host's jetsam reads them)
+          struct { int32_t priority; uint32_t pad; uint64_t user_data; } pp{};
+          if (a[3] && a[4] >= sizeof pp && copy_in(&pp, a[3], sizeof pp) && pid > 0)
+            *out = proc::memorystatus_set_priority(pid, pp.priority, pp.user_data);
+          else
+            *out = Sys::ok(0);
+          if (out->err == d::ESRCH_) *out = Sys::ok(0);  // as before: never an error
+          return true;
+        }
+        case 5:   // SET_JETSAM_HIGH_WATER_MARK (flags: MB)
+        case 6: {  // SET_JETSAM_TASK_LIMIT (flags: MB)
+          const int32_t mb = static_cast<int32_t>(a[2]);
+          if (pid > 0 && mb > 0) (void)proc::memorystatus_set_limit(pid, mb);
+          *out = Sys::ok(0);
+          return true;
+        }
+        case 7: {  // SET_MEMLIMIT_PROPERTIES: {int32 memlimit_active; uint32 attr; ...}
+          int32_t mb = 0;
+          if (pid > 0 && a[3] && a[4] >= 16 && copy_in(&mb, a[3], 4) && mb > 0)
+            (void)proc::memorystatus_set_limit(pid, mb);
+          *out = Sys::ok(0);
+          return true;
+        }
         default:
           ILOG(kTrap, "  memorystatus_control cmd %u pid %d", cmd, static_cast<int>(a[1]));
           *out = Sys::ok(0);

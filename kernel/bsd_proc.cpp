@@ -673,8 +673,15 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (error) return Sys::fail(error);
       return Sys::ok(SIGKILL);
     }
+    case 8: {  // DIRTYCONTROL (flavor; arg a[3]): dirty tracking, for the host's jetsam (jetsam.h)
+      Sys r = proc::dirty_control(pid > 0 ? pid : caller, static_cast<uint32_t>(flavor), a[3]);
+      if (!r.err && flavor == 3 && buf && cap >= 4) {
+        const uint32_t v = static_cast<uint32_t>(r.v0);
+        if (!idroid::trap::copy_out(buf, &v, 4)) return Sys::fail(d::EFAULT_);
+      }
+      return r;
+    }
     case 5:   // SETCONTROL
-    case 8:   // DIRTYCONTROL
     case 0xe: // UDATA_INFO
       return Sys::ok();
     case 0xf:  // PROC_INFO_CALL_SET_DYLD_IMAGES (XNU bsd/kern/proc_info.c)

@@ -3177,6 +3177,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
+      // (PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG or 0): RunningBoard backgrounds a process; the
+      // host's jetsam reads it (jetsam.h)
+      if (a[0] == 4) (void)proc::darwin_background(static_cast<int32_t>(a[1]), a[2] & 0x1000);
       *out = Sys::ok();
       return true;
     case B_mount: case B_unmount: case B_fmount: case B_funmount:
