@@ -479,6 +479,12 @@ std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmic::A64:
     c.tpidrro_el0 = nullptr;
     // Reserved address space; what is translated is what is used.
     c.code_cache_size = static_cast<size_t>(1536) << 20;
+    // 64K entries (1 MB) instead of dynarmic's 256K: every process writes its own copy of the table (a fork's pages
+    // are copied as it runs), ~200 processes in a phone (IDROID_JIT_FD_ENTRIES overrides)
+    {
+      const char* e = getenv("IDROID_JIT_FD_ENTRIES");
+      Dynarmic::A64::Jit::SetFastDispatchEntries(e ? strtoul(e, nullptr, 0) : 0x10000);
+    }
     auto sc = Dynarmic::A64::Jit::MakeSharedCode(c);
     g_shared = sc.get();
     return sc;
@@ -595,6 +601,7 @@ void cache_path(char* out, size_t n, const char* suffix) {
 }
 
 std::atomic<int> g_saves{0};
+bool g_image_loaded = false;
 std::atomic<u64> g_save_at{0};
 std::atomic<int> g_saving{0};
 
@@ -626,7 +633,7 @@ void cache_save() {
 namespace {
 // The trainer (SpringBoard) saves its translations 45 s after its start, and again 2 min later.
 void cache_tick() {
-  if (g_saves.load(std::memory_order_relaxed) >= 2 || !g_shared) return;
+  if (g_saves.load(std::memory_order_relaxed) >= 2 || !g_shared || g_image_loaded) return;
   char name[17] = {};
   prctl(PR_GET_NAME, name);
   static const char* trainer = getenv("IDROID_JIT_CACHE_TRAINER");
@@ -678,7 +685,14 @@ void cache_mapped(uint64_t base, uint64_t size) {
   }
   timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
-  const size_t n = Dynarmic::A64::Jit::LoadPersistentCache(*g_shared, path, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi);
+  // shared_image: the relocated code is a file every process maps (MAP_PRIVATE: pages stay shared until one is
+  // written), its blocks a static index (no per-process metadata). The layout must be the same in every boot
+  // (ikernel is static and runs without ASLR: x86sim's boot sets ADDR_NO_RANDOMIZE).
+  // the mappings noted so far (the cache itself, the first program) precede every translation: none is to drop.
+  // Applied later they would invalidate the loaded image's blocks (writing to its pages in every process).
+  g_applied.store(g_gen.load(std::memory_order_acquire), std::memory_order_release);
+  const size_t n = Dynarmic::A64::Jit::LoadPersistentCache(*g_shared, path, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi, true);
+  g_image_loaded = n != 0;
   clock_gettime(CLOCK_MONOTONIC, &t1);
   logf("jit cache: loaded %zu blocks from %s (%.1f MB, %.0f ms)", n, path, st.st_size / 1048576.0,
        (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
