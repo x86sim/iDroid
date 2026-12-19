@@ -180,6 +180,39 @@ std::optional<u32> code_word(u64 a) {
 
 std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmic::A64::UserConfig& thread_cfg);
 
+// The translator's levers x86sim's libarm64jit pulls (linux/arm64jit/jit.cpp), with their env overrides there renamed
+// (IDROID_JIT_*). Each shapes translated code, so each is in the saved translations' key (set_cache_dir).
+struct Levers {
+  // RAM 3: no inline address range check; an address with bits 47-63 set faults into the fastmem handler, which
+  // calls the callback (drops the top-byte tag)
+  bool unchecked = true;
+  // Translate 2: a block runs in dynarmic's small interpreter its first N times and is translated after that
+  size_t interp = 2;
+  // Speed 17: import stubs linked directly to their GOT slot's current target, guarded
+  bool stublink = true;
+  // Perf 14: guest registers kept in host registers across blocks (NZCV, x0, x8)
+  std::array<int8_t, 4> pins{-1, -1, -1, -1};
+};
+const Levers& levers() {
+  static const Levers l = [] {
+    Levers v;
+    auto num = [](const char* n, long d) { const char* e = getenv(n); return e && *e ? atol(e) : d; };
+    v.unchecked = num("IDROID_JIT_UNCHECKED", 1) != 0;
+    v.interp = static_cast<size_t>(num("IDROID_JIT_INTERP", 2));
+    v.stublink = num("IDROID_JIT_STUBLINK", 1) != 0;
+    const char* pin = getenv("IDROID_JIT_PIN");
+    if (!pin) pin = "-1";
+    int i = 0;
+    for (const char* q = pin; *q && i < 4;) {
+      v.pins[i++] = static_cast<int8_t>(atoi(q));
+      while (*q && *q != ',') q++;
+      if (*q == ',') q++;
+    }
+    return v;
+  }();
+  return l;
+}
+
 // Saved translations (jit_cache.h)
 bool g_cache_on = false;
 char g_cache_dir[4096];
@@ -214,7 +247,10 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
     c.fastmem_address_space_bits = 47;
     c.silently_mirror_fastmem = false;
     c.fastmem_exclusive_access = true;
-    c.fastmem_unchecked = false;
+    c.fastmem_unchecked = levers().unchecked;
+    c.interpret_threshold = levers().interp;
+    c.link_import_stubs = levers().stublink;
+    c.pinned_regs = levers().pins;
     // A fault in translated code goes to the kernel's fault handling first; one it does not
     // resolve is the guest's. Either way the access itself is retried or ends the process,
     // so the block keeps its fast path.
@@ -682,6 +718,13 @@ void set_cache_dir(const char* dir) {
       },
       &k);
   k ^= Dynarmic::A64::Jit::HostFeatures() * 0x94d049bb133111ebull;
+  // the levers that shape translated code
+  {
+    const Levers& l = levers();
+    u64 h = (l.unchecked ? 1 : 0) | (l.stublink ? 2 : 0) | (static_cast<u64>(l.interp) << 8);
+    for (int i = 0; i < 4; ++i) h = h * 131 + static_cast<uint8_t>(l.pins[i]);
+    k ^= h * 0xd6e8feb86659fd93ull;
+  }
   g_cache_key = k;
   g_cache_on = true;
 }
