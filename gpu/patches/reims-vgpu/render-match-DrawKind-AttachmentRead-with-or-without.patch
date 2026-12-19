@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: designgears <designgears@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 21:31:55 -0800
+Subject: [PATCH] render: match DrawKind::AttachmentRead with or without fields
+
+x86sim's metal2vulkan gives the variant a cause, iDroid's pinned one does not. `{ .. }` matches
+both.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/render.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 4a100cdbd4672982c92783370a7ad64f96bab5e6..5002ec471c7575c9c12d710398723f13e82a7332 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -367,7 +367,7 @@ impl RtRenderEncoder {
+                 super::unbuilt::refusal_detail(sel, error, Some(&what));
+             });
+             match kind {
+-                rt::DrawKind::AttachmentRead => self.attachment_read(seen),
++                rt::DrawKind::AttachmentRead { .. } => self.attachment_read(seen),
+                 rt::DrawKind::FetchedAttachment => self.fetched_attachment(seen),
+                 _ => {}
+             }

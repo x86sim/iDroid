@@ -53,3 +53,5 @@ reims-vgpu-c-use-jemalloc-on-Android.patch
 Pipeline-creates-are-kept-and-made-again-ahead-of-th.patch
 graphics-show-a-present-once-its-writers-are-submitt.patch
 window-a-host-that-never-opens-the-window-takes-any-.patch
+device-choice-a-headless-build-takes-a-GPU-without-V.patch
+render-match-DrawKind-AttachmentRead-with-or-without.patch
