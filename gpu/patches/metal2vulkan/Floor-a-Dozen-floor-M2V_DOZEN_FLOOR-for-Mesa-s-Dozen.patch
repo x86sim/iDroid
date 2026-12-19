@@ -1,0 +1,1236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: designgears <bobby@designgears.com>
+Date: Sat, 19 Dec 2026 04:29:54 -0800
+Subject: [PATCH] Floor: a Dozen floor (M2V_DOZEN_FLOOR) for Mesa's Dozen on
+ WSL 2
+
+Mesa's Dozen (Vulkan on Direct3D 12, WSL 2's only GPU driver) is Vulkan 1.2, lists no
+VK_KHR_swapchain (built without a window system) nor VK_EXT_line_rasterization, and reports none
+of tessellationShader, shaderOutputLayer, largePoints, bresenhamLines, maintenance4 and
+pipelineCreationCacheControl. The floor refused it, and a host on WSL 2 drew on llvmpipe.
+
+A host whose GPU driver is Dozen sets M2V_DOZEN_FLOOR (floor::dozen), as a small guest's sets
+M2V_SMALL_FLOOR. Under it the floor takes a Vulkan 1.2 device that meets it through the extensions
+Vulkan 1.3 promoted (floor::PROMOTED, and both extended dynamic states through their extensions,
+PROMOTED_DYNAMIC_STATES), without DOZEN_WITHOUT and DOZEN_WITHOUT_EXTENSIONS; each of those is
+enabled where reported, as ever. The default floor, and so every profile, golden table and fixture,
+is unchanged.
+
+Ported from x86Sim's metal2vulkan (x86sim/metal2vulkan 0202d33c6, 85964cf01, b2df4ac0e,
+868e20f16, 37fda225c), which lowered its default floor instead; here the runtime parts:
+- device creation on a Vulkan 1.2 device chains each enabled promoted extension's structure in
+  place of VkPhysicalDeviceVulkan13Features, and crate::vk12 reloads its commands by their core,
+  KHR or EXT names (vkCmdPipelineBarrier2, vkQueueSubmit2, vkCmdBeginRendering, ...), answering
+  vkGetDevice{Buffer,Image}MemoryRequirements itself where the device has neither name;
+- VK_EXT_line_rasterization and VK_EXT_robustness2 are chained only where enabled, and render.rs
+  chains the Bresenham state only where bresenhamLines is enabled (lines take the device's own
+  rule otherwise; LINE_NOTE either way);
+- without pipelineCreationCacheControl a kernel past the stage bound is made from its helper's
+  cache data with no fail-on-compile flag (Core::cache_control); without maintenance4 a kernel's
+  size is LocalSize; the translator refuses tessellation and a layered vertex output where those
+  features are off.
+Tests: the_dozen_floor_takes_a_device_shaped_as_dozen; the Vulkan 1.2 floor test fitted to this
+floor (robustness2 and logicOp are optional here). api_signatures.tsv blessed: floor::PROMOTED,
+PROMOTED_DYNAMIC_STATES, Features::extended_dynamic_state2 (and add_submitted_handler, missing
+from the table before).
+
+On an Intel GPU through Dozen (WSL 2) the library now takes Dozen: Safari's pages render whole.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/README.md         |   6 +-
+ crates/metal2vulkan-runtime/src/device.rs     | 111 ++++++-
+ crates/metal2vulkan-runtime/src/floor.rs      | 298 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/lib.rs        |   1 +
+ crates/metal2vulkan-runtime/src/pipeline.rs   |   7 +-
+ crates/metal2vulkan-runtime/src/render.rs     |  20 +-
+ .../src/render_encoder.rs                     |  13 +-
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 146 ++++++++-
+ crates/metal2vulkan-runtime/src/vk12.rs       | 154 +++++++++
+ crates/metal2vulkan/tests/api_signatures.tsv  |   9 +
+ 10 files changed, 719 insertions(+), 46 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/vk12.rs
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 7b64e1cb9c037674444030fa92d8f45f079daa68..a129c986b3ddb6661804c548c157201d86dc079e 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -8326,7 +8326,11 @@ below, of the instance and of every device. `PhysicalDevice::check` decides for
+ device, with no unsafe call: it returns what the device offers above the floor
+ (`floor::Capabilities`), or `floor::BelowFloor`, a typed refusal that names every item the device
+ lacks (`floor::Missing`: the version, an extension, a feature, a limit, the queue family, a
+-memory type or a set layout). `Device::new` makes the last choice, of memory
++memory type or a set layout). A Vulkan 1.2 device is read on past its version: its Vulkan 1.3
++features through the extensions Vulkan 1.3 promoted (`floor::PROMOTED`), which it reports where it
++lists them, so its refusal names the version and every other item it lacks, the list a driver
++below 1.3 (such as Mesa's Dozen) needs to know how far it is from the floor. A device below 1.2 is
++named by its version alone. `Device::new` makes the last choice, of memory
+ types, on the created device, and asks the last item there: that the device supports both of the
+ runtime's descriptor set layouts, the empty set 0 and set 1 of the arrays
+ (`vkGetDescriptorSetLayoutSupport`, which Vulkan answers only for a created device; the limits
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index e7b7610b3e31e67009d38ce9afc969ccd5c09c2a..752798dec3aa5d24bd4f9921d86737a5f0913a90 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -332,6 +332,11 @@ pub(crate) struct Core {
+     /// `core.multi_viewport` enabled on this device: allows up to 16 viewports and scissor
+     /// rectangles instead of 1.
+     pub(crate) multi_viewport: bool,
++    /// Device creation enabled `pipelineCreationCacheControl` (`floor::DOZEN_WITHOUT`): a kernel
++    /// past the stage bound is created from its helper's cache data with
++    /// `VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT` (`crate::stage`); without it,
++    /// from the same data with no flag.
++    pub(crate) cache_control: bool,
+     /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
+     /// the render pass objects the device keeps.
+     pub(crate) render_passes: crate::render_pass::RenderPasses,
+@@ -910,6 +915,7 @@ impl Device {
+             mut maintenance8,
+             mut pipeline_robustness,
+             mut extended_dynamic_state,
++            mut extended_dynamic_state2,
+             mut mesh,
+             mut tile_image,
+             mut unified_layouts,
+@@ -931,17 +937,68 @@ impl Device {
+             sparse_binding: core.sparse_binding | vk::Bool32::from(sparse),
+             ..core
+         };
++        // A Vulkan 1.2 device takes no `VkPhysicalDeviceVulkan13Features`: its Vulkan 1.3
++        // features go in through the structures of the promoted extensions device creation
++        // enables (`floor::PROMOTED`), and its Vulkan 1.3 commands load by those extensions' names
++        // (`crate::vk12`).
++        // SAFETY: as for the floor check.
++        let api_version = unsafe { vk_instance.get_physical_device_properties(raw) }.api_version;
++        let below = api_version < floor::VERSION;
++        let mut promoted = floor::Promoted::of(&vulkan13);
+         let mut features = vk::PhysicalDeviceFeatures2::default()
+             .features(core)
+             .push_next(&mut vulkan11)
+-            .push_next(&mut vulkan12)
+-            .push_next(&mut vulkan13)
+-            .push_next(&mut line_rasterization);
++            .push_next(&mut vulkan12);
+         // An optional extension's structure goes in only where the extension is enabled.
+         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
++        if !below {
++            features = features.push_next(&mut vulkan13);
++        } else {
++            let floor::Promoted {
++                subgroup_size_control,
++                image_robustness,
++                demote,
++                terminate,
++                zero_initialize,
++                synchronization2,
++                maintenance4,
++                dynamic_rendering,
++                cache_control,
++            } = &mut promoted;
++            if enabled(ash::ext::subgroup_size_control::NAME) {
++                features = features.push_next(subgroup_size_control);
++            }
++            if enabled(ash::ext::image_robustness::NAME) {
++                features = features.push_next(image_robustness);
++            }
++            if enabled(ash::ext::shader_demote_to_helper_invocation::NAME) {
++                features = features.push_next(demote);
++            }
++            if enabled(ash::khr::shader_terminate_invocation::NAME) {
++                features = features.push_next(terminate);
++            }
++            if enabled(ash::khr::zero_initialize_workgroup_memory::NAME) {
++                features = features.push_next(zero_initialize);
++            }
++            if enabled(ash::khr::synchronization2::NAME) {
++                features = features.push_next(synchronization2);
++            }
++            if enabled(ash::khr::maintenance4::NAME) {
++                features = features.push_next(maintenance4);
++            }
++            if enabled(ash::khr::dynamic_rendering::NAME) {
++                features = features.push_next(dynamic_rendering);
++            }
++            if enabled(ash::ext::pipeline_creation_cache_control::NAME) {
++                features = features.push_next(cache_control);
++            }
++        }
+         if enabled(ash::ext::robustness2::NAME) {
+             features = features.push_next(&mut robustness2);
+         }
++        if enabled(ash::ext::line_rasterization::NAME) {
++            features = features.push_next(&mut line_rasterization);
++        }
+         if enabled(ash::khr::shader_maximal_reconvergence::NAME) {
+             features = features.push_next(&mut maximal_reconvergence);
+         }
+@@ -1003,6 +1060,9 @@ impl Device {
+         if enabled(ash::ext::extended_dynamic_state::NAME) {
+             features = features.push_next(&mut extended_dynamic_state);
+         }
++        if enabled(ash::ext::extended_dynamic_state2::NAME) {
++            features = features.push_next(&mut extended_dynamic_state2);
++        }
+         if enabled(ash::ext::mesh_shader::NAME) {
+             features = features.push_next(&mut mesh);
+         }
+@@ -1034,6 +1094,13 @@ impl Device {
+         // `extension::choose` that it offers each of the consumer's and its features.
+         let device = unsafe { vk_instance.create_device(raw, &info, None) }
+             .map_err(Error::vulkan("vkCreateDevice"))?;
++        // A Vulkan 1.2 device's Vulkan 1.3 commands, by their promoted extensions' names, and the
++        // runtime's own answers where it has none (`crate::vk12`).
++        let device = match below {
++            // SAFETY: the device was made from `vk_instance` just now, of Vulkan 1.2.
++            true => unsafe { crate::vk12::reload(vk_instance, &device) },
++            false => device,
++        };
+         // The layouts its commands name, and the queues it was made with, gets and submits on,
+         // where a test records them (`tests::layouts`).
+         // SAFETY: the device was made from `vk_instance` with `info` just now, and nothing has
+@@ -1046,10 +1113,12 @@ impl Device {
+         let mut vulkan13 = vk::PhysicalDeviceVulkan13Properties::default();
+         let mut properties = vk::PhysicalDeviceProperties2::default()
+             .push_next(&mut vulkan11)
+-            .push_next(&mut vulkan12)
+-            .push_next(&mut vulkan13);
+-        // SAFETY: as for the floor check; the device is Vulkan 1.3, which defines the three
+-        // structures.
++            .push_next(&mut vulkan12);
++        if !below {
++            properties = properties.push_next(&mut vulkan13);
++        }
++        // SAFETY: as for the floor check; `VkPhysicalDeviceVulkan13Properties` is chained only on
++        // a device of Vulkan 1.3, which defines it, the other two on every device the floor takes.
+         unsafe { vk_instance.get_physical_device_properties2(raw, &mut properties) };
+         answer(&mut properties.properties.limits);
+         let driver_version = properties.properties.driver_version;
+@@ -1183,6 +1252,16 @@ impl Device {
+         let limits = &properties.properties.limits;
+         // The sampler arrays' two defaults count against the device's samplers too.
+         let sampler_cap = limits.max_sampler_allocation_count.saturating_sub(2);
++        if below {
++            // A Vulkan 1.2 device: a buffer is bound by its allocation size alone (no
++            // `maxBufferSize` without `maintenance4`'s properties), and a texel buffer's offset by
++            // Vulkan 1.0's alignment, never a single texel's.
++            vulkan13.max_buffer_size = vulkan11.max_memory_allocation_size;
++            vulkan13.uniform_texel_buffer_offset_alignment_bytes =
++                limits.min_texel_buffer_offset_alignment;
++            vulkan13.storage_texel_buffer_offset_alignment_bytes =
++                limits.min_texel_buffer_offset_alignment;
++        }
+         let max_block_len = vulkan11
+             .max_memory_allocation_size
+             .min(vulkan13.max_buffer_size);
+@@ -1294,6 +1373,11 @@ impl Device {
+             raster_order: capabilities.raster_order,
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
++            cache_control: capabilities
++                .features
++                .vulkan13
++                .pipeline_creation_cache_control
++                == vk::TRUE,
+             render_passes,
+             pipeline_libraries: capabilities.pipeline_libraries,
+             avoid_optimal_color_afbc: capabilities
+@@ -2175,11 +2259,18 @@ unsafe fn consumer_features(
+     let mut vulkan11 = vk::PhysicalDeviceVulkan11Features::<'static>::default();
+     let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::<'static>::default();
+     let mut vulkan13 = vk::PhysicalDeviceVulkan13Features::<'static>::default();
++    // SAFETY: the caller's contract.
++    let api_version = unsafe { instance.get_physical_device_properties(raw) }.api_version;
+     let mut features = vk::PhysicalDeviceFeatures2::default()
+         .push_next(&mut vulkan11)
+-        .push_next(&mut vulkan12)
+-        .push_next(&mut vulkan13);
+-    // SAFETY: the caller's contract; the structures are Vulkan 1.3's and live through the call.
++        .push_next(&mut vulkan12);
++    // A Vulkan 1.2 device takes no `VkPhysicalDeviceVulkan13Features`; no consumer feature is one
++    // of its members.
++    if api_version >= floor::VERSION {
++        features = features.push_next(&mut vulkan13);
++    }
++    // SAFETY: the caller's contract; each structure is one the device's version defines, and
++    // lives through the call.
+     unsafe { instance.get_physical_device_features2(raw, &mut features) };
+     let core = features.features;
+     vulkan11.p_next = std::ptr::null_mut();
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index db98fca6860abde682c437b76edd390149323b6d..1b6e292d3275e6c2c5ca22024ce52382afe48c75 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -390,12 +390,31 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
+         Some(VkExtension::ExtPipelineRobustness)
+     } else if name == ash::ext::extended_dynamic_state::NAME {
+         Some(VkExtension::ExtExtendedDynamicState)
++    } else if name == ash::ext::extended_dynamic_state2::NAME {
++        Some(VkExtension::ExtExtendedDynamicState2)
+     } else if name == ash::ext::sample_locations::NAME {
+         Some(VkExtension::ExtSampleLocations)
+     } else if name == ash::ext::mesh_shader::NAME {
+         Some(VkExtension::ExtMeshShader)
+     } else if name == ash::ext::shader_tile_image::NAME {
+         Some(VkExtension::ExtShaderTileImage)
++    // The extensions Vulkan 1.3 promoted ([`PROMOTED`]), enabled on a Vulkan 1.2 device.
++    } else if name == ash::ext::subgroup_size_control::NAME {
++        Some(VkExtension::ExtSubgroupSizeControl)
++    } else if name == ash::ext::image_robustness::NAME {
++        Some(VkExtension::ExtImageRobustness)
++    } else if name == ash::ext::shader_demote_to_helper_invocation::NAME {
++        Some(VkExtension::ExtShaderDemoteToHelperInvocation)
++    } else if name == ash::khr::shader_terminate_invocation::NAME {
++        Some(VkExtension::KhrShaderTerminateInvocation)
++    } else if name == ash::khr::zero_initialize_workgroup_memory::NAME {
++        Some(VkExtension::KhrZeroInitializeWorkgroupMemory)
++    } else if name == ash::khr::synchronization2::NAME {
++        Some(VkExtension::KhrSynchronization2)
++    } else if name == ash::khr::maintenance4::NAME {
++        Some(VkExtension::KhrMaintenance4)
++    } else if name == ash::khr::dynamic_rendering::NAME {
++        Some(VkExtension::KhrDynamicRendering)
+     } else {
+         None
+     }
+@@ -624,6 +643,10 @@ pub struct Features {
+     /// `VkPhysicalDeviceExtendedDynamicStateFeaturesEXT`, of `VK_EXT_extended_dynamic_state`: read
+     /// and enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
+     pub extended_dynamic_state: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
++    /// `VkPhysicalDeviceExtendedDynamicState2FeaturesEXT`, of `VK_EXT_extended_dynamic_state2`:
++    /// read where the device lists it, and `extendedDynamicState2` enabled on a Vulkan 1.2 device
++    /// ([`PROMOTED_DYNAMIC_STATES`]), never its logic-operation or patch-control-point features.
++    pub extended_dynamic_state2: vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>,
+     /// `VkPhysicalDeviceMeshShaderFeaturesEXT`, of `VK_EXT_mesh_shader`: read where the device
+     /// lists it, and `taskShader` and `meshShader` enabled with `multiDrawIndirect`
+     /// ([`MESH_EXTENSIONS`]); none of its other features.
+@@ -728,6 +751,9 @@ macro_rules! feature {
+     (@structure extended_dynamic_state) => {
+         "VkPhysicalDeviceExtendedDynamicStateFeaturesEXT"
+     };
++    (@structure extended_dynamic_state2) => {
++        "VkPhysicalDeviceExtendedDynamicState2FeaturesEXT"
++    };
+     (@structure mesh) => {
+         "VkPhysicalDeviceMeshShaderFeaturesEXT"
+     };
+@@ -1014,6 +1040,37 @@ pub(crate) fn small() -> bool {
+     *SMALL.get_or_init(|| std::env::var_os("M2V_SMALL_FLOOR").is_some())
+ }
+ 
++/// The Dozen floor: what a host asks for (`M2V_DOZEN_FLOOR` set in its environment) whose GPU
++/// driver is Mesa's Dozen (Vulkan on Direct3D 12, WSL 2's only GPU driver). Dozen is Vulkan 1.2,
++/// lists Vulkan 1.3's features through the extensions 1.3 promoted ([`PROMOTED`]), and reports
++/// none of [`DOZEN_WITHOUT`] nor lists [`DOZEN_WITHOUT_EXTENSIONS`]. Under it the floor takes such
++/// a device: each of those is enabled where the device reports it, as ever, and without it the
++/// runtime and the translator take the one form the device has (lines by its default rule, points
++/// of size 1, a kernel's size by `LocalSize`, cache data without the fail-on-compile flag) or
++/// refuse what needs it (tessellation, a layered vertex output), each by itself. The floor itself
++/// stays where it is.
++pub(crate) fn dozen() -> bool {
++    static DOZEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *DOZEN.get_or_init(|| std::env::var_os("M2V_DOZEN_FLOOR").is_some())
++}
++
++/// The features of [`REQUIRED`] the Dozen floor ([`dozen`]) does without, by their Vulkan names.
++pub(crate) const DOZEN_WITHOUT: &[&str] = &[
++    "tessellationShader",
++    "shaderOutputLayer",
++    "largePoints",
++    "bresenhamLines",
++    "maintenance4",
++    "pipelineCreationCacheControl",
++];
++
++/// The extensions of [`DEVICE_EXTENSIONS`] the Dozen floor ([`dozen`]) does without: presenting
++/// (the runtime renders and reads its frames without it) and Bresenham's lines.
++pub(crate) const DOZEN_WITHOUT_EXTENSIONS: &[&CStr] = &[
++    ash::khr::swapchain::NAME,
++    ash::ext::line_rasterization::NAME,
++];
++
+ /// A compute workgroup's threads, in all and along each of the first two axes, under the
+ /// small floor ([`small`]).
+ pub(crate) const SMALL_WORKGROUP: u32 = 512;
+@@ -1158,6 +1215,13 @@ pub(crate) const PIPELINE_ROBUSTNESS: &[Feature] =
+ /// epilog lookup calls through a null pointer.
+ pub(crate) const EXTENDED_DYNAMIC_STATE: &[Feature] =
+     &[feature!(extended_dynamic_state.extended_dynamic_state => ExtendedDynamicState)];
++
++/// The feature of `VK_EXT_extended_dynamic_state2` ([`PROMOTED_DYNAMIC_STATES`]), which the floor
++/// asks of a Vulkan 1.2 device and device creation enables there: the rasterizer-discard,
++/// depth-bias-enable and primitive-restart-enable states every render pipeline takes as dynamic,
++/// which Vulkan 1.3 made core.
++pub(crate) const EXTENDED_DYNAMIC_STATE2: &[Feature] =
++    &[feature!(extended_dynamic_state2.extended_dynamic_state2 => ExtendedDynamicState2)];
+ /// The features of Metal's object and mesh functions ([`MESH_EXTENSIONS`]): enabled together where
+ /// the device lists `VK_EXT_mesh_shader` and reports all three, and none otherwise. An object
+ /// function is a task shader and a mesh function a mesh shader, and an object grid past the task
+@@ -1558,7 +1622,9 @@ pub struct Capabilities {
+     /// holds, unified image layouts where [`unified_layouts`](Self::unified_layouts) holds, and
+     /// the pipeline-library one where [`pipeline_libraries`](Self::pipeline_libraries) holds.
+     pub features: Features,
+-    /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then each of
++    /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`] the device lists (all
++    /// of them but under the Dozen floor, [`dozen`]), then the promoted ones ([`PROMOTED`]) a
++    /// Vulkan 1.2 device lists, then each of
+     /// [`OPTIONAL_EXTENSIONS`] the device lists, then [`ATTACHMENT_READ_EXTENSIONS`] where
+     /// [`feedback_loop`](Self::feedback_loop) holds or [`RASTER_ORDER_EXTENSIONS`] where
+     /// [`raster_order`](Self::raster_order) holds, then [`BORDER_SWIZZLE_EXTENSIONS`] where the
+@@ -1692,7 +1758,119 @@ pub(crate) unsafe fn check_without(
+     decide(&queried)
+ }
+ 
+-/// Reads what [`decide`] needs. A device below Vulkan 1.3 gets its version read alone.
++/// The least device version [`query`] reads past the version: Vulkan 1.2, the first with
++/// `VkPhysicalDeviceVulkan11Features` and `VkPhysicalDeviceVulkan12Features`.
++const READABLE: u32 = vk::API_VERSION_1_2;
++
++/// No Metal counterpart: the extensions Vulkan 1.3 promoted whose features the floor reads. A
++/// Vulkan 1.2 device cannot report `VkPhysicalDeviceVulkan13Features`, so the floor's check reads
++/// each of these that it lists and takes its features from there; one it does not list leaves
++/// them false.
++pub const PROMOTED: &[&CStr] = &[
++    ash::ext::subgroup_size_control::NAME,
++    ash::ext::image_robustness::NAME,
++    ash::ext::shader_demote_to_helper_invocation::NAME,
++    ash::khr::shader_terminate_invocation::NAME,
++    ash::khr::zero_initialize_workgroup_memory::NAME,
++    ash::khr::synchronization2::NAME,
++    ash::khr::maintenance4::NAME,
++    ash::khr::dynamic_rendering::NAME,
++    ash::ext::pipeline_creation_cache_control::NAME,
++];
++
++/// No Metal counterpart: the extensions of the dynamic states Vulkan 1.3 made core, which every
++/// render pipeline of the runtime takes (`render.rs`'s dynamic states) and a Vulkan 1.2 device
++/// offers only through them: the floor asks a Vulkan 1.2 device for each, listed and reporting
++/// its feature (`EXTENDED_DYNAMIC_STATE`, `EXTENDED_DYNAMIC_STATE2`), and device creation
++/// enables them, so the states' commands load by the extensions' names (`crate::vk12`). A Vulkan
++/// 1.3 device has them in its core, with no feature.
++pub const PROMOTED_DYNAMIC_STATES: &[&CStr] = &[
++    ash::ext::extended_dynamic_state::NAME,
++    ash::ext::extended_dynamic_state2::NAME,
++];
++
++/// The feature structures of [`PROMOTED`], in its order, read from a Vulkan 1.2 device.
++#[derive(Default)]
++pub(crate) struct Promoted {
++    pub(crate) subgroup_size_control: vk::PhysicalDeviceSubgroupSizeControlFeatures<'static>,
++    pub(crate) image_robustness: vk::PhysicalDeviceImageRobustnessFeatures<'static>,
++    pub(crate) demote: vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures<'static>,
++    pub(crate) terminate: vk::PhysicalDeviceShaderTerminateInvocationFeatures<'static>,
++    pub(crate) zero_initialize: vk::PhysicalDeviceZeroInitializeWorkgroupMemoryFeatures<'static>,
++    pub(crate) synchronization2: vk::PhysicalDeviceSynchronization2Features<'static>,
++    pub(crate) maintenance4: vk::PhysicalDeviceMaintenance4Features<'static>,
++    pub(crate) dynamic_rendering: vk::PhysicalDeviceDynamicRenderingFeatures<'static>,
++    pub(crate) cache_control: vk::PhysicalDevicePipelineCreationCacheControlFeatures<'static>,
++}
++
++impl Promoted {
++    /// The structures that enable `vulkan13`'s features on a Vulkan 1.2 device, which takes no
++    /// `VkPhysicalDeviceVulkan13Features`: each chained at device creation where its extension is
++    /// enabled (`Device::new`).
++    pub(crate) fn of(vulkan13: &vk::PhysicalDeviceVulkan13Features<'static>) -> Self {
++        let v = vulkan13;
++        Promoted {
++            subgroup_size_control: vk::PhysicalDeviceSubgroupSizeControlFeatures {
++                subgroup_size_control: v.subgroup_size_control,
++                compute_full_subgroups: v.compute_full_subgroups,
++                ..Default::default()
++            },
++            image_robustness: vk::PhysicalDeviceImageRobustnessFeatures {
++                robust_image_access: v.robust_image_access,
++                ..Default::default()
++            },
++            demote: vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures {
++                shader_demote_to_helper_invocation: v.shader_demote_to_helper_invocation,
++                ..Default::default()
++            },
++            terminate: vk::PhysicalDeviceShaderTerminateInvocationFeatures {
++                shader_terminate_invocation: v.shader_terminate_invocation,
++                ..Default::default()
++            },
++            zero_initialize: vk::PhysicalDeviceZeroInitializeWorkgroupMemoryFeatures {
++                shader_zero_initialize_workgroup_memory: v.shader_zero_initialize_workgroup_memory,
++                ..Default::default()
++            },
++            synchronization2: vk::PhysicalDeviceSynchronization2Features {
++                synchronization2: v.synchronization2,
++                ..Default::default()
++            },
++            maintenance4: vk::PhysicalDeviceMaintenance4Features {
++                maintenance4: v.maintenance4,
++                ..Default::default()
++            },
++            dynamic_rendering: vk::PhysicalDeviceDynamicRenderingFeatures {
++                dynamic_rendering: v.dynamic_rendering,
++                ..Default::default()
++            },
++            cache_control: vk::PhysicalDevicePipelineCreationCacheControlFeatures {
++                pipeline_creation_cache_control: v.pipeline_creation_cache_control,
++                ..Default::default()
++            },
++        }
++    }
++
++    /// The Vulkan 1.3 features these report, as `VkPhysicalDeviceVulkan13Features` holds them.
++    pub(crate) fn vulkan13(&self, vulkan13: &mut vk::PhysicalDeviceVulkan13Features<'static>) {
++        vulkan13.subgroup_size_control = self.subgroup_size_control.subgroup_size_control;
++        vulkan13.compute_full_subgroups = self.subgroup_size_control.compute_full_subgroups;
++        vulkan13.robust_image_access = self.image_robustness.robust_image_access;
++        vulkan13.shader_demote_to_helper_invocation =
++            self.demote.shader_demote_to_helper_invocation;
++        vulkan13.shader_terminate_invocation = self.terminate.shader_terminate_invocation;
++        vulkan13.shader_zero_initialize_workgroup_memory =
++            self.zero_initialize.shader_zero_initialize_workgroup_memory;
++        vulkan13.synchronization2 = self.synchronization2.synchronization2;
++        vulkan13.maintenance4 = self.maintenance4.maintenance4;
++        vulkan13.dynamic_rendering = self.dynamic_rendering.dynamic_rendering;
++        vulkan13.pipeline_creation_cache_control =
++            self.cache_control.pipeline_creation_cache_control;
++    }
++}
++
++/// Reads what [`decide`] needs. A device below Vulkan 1.2 gets its version read alone; a Vulkan
++/// 1.2 device gets its Vulkan 1.3 features read through [`PROMOTED`], so [`decide`] names every
++/// item it lacks besides the version.
+ ///
+ /// # Safety
+ ///
+@@ -1702,8 +1880,9 @@ unsafe fn query(
+     instance: &ash::Instance,
+     physical: vk::PhysicalDevice,
+ ) -> Queried {
+-    // SAFETY: the caller's contract; each structure below is one Vulkan 1.3 defines, read only
+-    // from a device of Vulkan 1.3 or later, or one of an extension the device lists.
++    // SAFETY: the caller's contract; each structure below is one Vulkan 1.2 defines, read only
++    // from a device of Vulkan 1.2 or later, one Vulkan 1.3 defines, read only from a device of
++    // Vulkan 1.3 or later, or one of an extension the device lists.
+     unsafe {
+         let version = instance
+             .get_physical_device_properties(physical)
+@@ -1722,9 +1901,10 @@ unsafe fn query(
+             pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
+             driver_bugs: Vec::new(),
+         };
+-        if version < VERSION {
++        if version < READABLE {
+             return queried;
+         }
++        let below = version < VERSION;
+         // A device whose extensions cannot be listed offers none the floor can rely on.
+         queried.extensions = instance
+             .enumerate_device_extension_properties(physical)
+@@ -1789,6 +1969,7 @@ unsafe fn query(
+         let maintenance8_listed = listed(MAINTENANCE8);
+         let pipeline_robustness_listed = listed(ash::ext::pipeline_robustness::NAME);
+         let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
++        let extended_dynamic_state2_listed = listed(ash::ext::extended_dynamic_state2::NAME);
+         let mesh_listed = listed(ash::ext::mesh_shader::NAME);
+         let unified_layouts_listed = UNIFIED_LAYOUT_EXTENSIONS.iter().all(|&name| listed(name));
+ 
+@@ -1818,15 +1999,59 @@ unsafe fn query(
+             maintenance8,
+             pipeline_robustness,
+             extended_dynamic_state,
++            extended_dynamic_state2,
+             mesh,
+             tile_image,
+             unified_layouts,
+             graphics_pipeline_library,
+         } = &mut queried.features;
++        let mut promoted = Promoted::default();
+         let mut features = vk::PhysicalDeviceFeatures2::default()
+             .push_next(&mut *vulkan11)
+-            .push_next(&mut *vulkan12)
+-            .push_next(&mut *vulkan13);
++            .push_next(&mut *vulkan12);
++        if !below {
++            features = features.push_next(&mut *vulkan13);
++        } else {
++            // A Vulkan 1.2 device: its Vulkan 1.3 features through the promoted extensions it lists.
++            let Promoted {
++                subgroup_size_control,
++                image_robustness,
++                demote,
++                terminate,
++                zero_initialize,
++                synchronization2,
++                maintenance4,
++                dynamic_rendering,
++                cache_control,
++            } = &mut promoted;
++            if listed(ash::ext::subgroup_size_control::NAME) {
++                features = features.push_next(subgroup_size_control);
++            }
++            if listed(ash::ext::image_robustness::NAME) {
++                features = features.push_next(image_robustness);
++            }
++            if listed(ash::ext::shader_demote_to_helper_invocation::NAME) {
++                features = features.push_next(demote);
++            }
++            if listed(ash::khr::shader_terminate_invocation::NAME) {
++                features = features.push_next(terminate);
++            }
++            if listed(ash::khr::zero_initialize_workgroup_memory::NAME) {
++                features = features.push_next(zero_initialize);
++            }
++            if listed(ash::khr::synchronization2::NAME) {
++                features = features.push_next(synchronization2);
++            }
++            if listed(ash::khr::maintenance4::NAME) {
++                features = features.push_next(maintenance4);
++            }
++            if listed(ash::khr::dynamic_rendering::NAME) {
++                features = features.push_next(dynamic_rendering);
++            }
++            if listed(ash::ext::pipeline_creation_cache_control::NAME) {
++                features = features.push_next(cache_control);
++            }
++        }
+         if maximal_reconvergence_listed {
+             features = features.push_next(&mut *maximal_reconvergence);
+         }
+@@ -1890,6 +2115,9 @@ unsafe fn query(
+         if extended_dynamic_state_listed {
+             features = features.push_next(&mut *extended_dynamic_state);
+         }
++        if extended_dynamic_state2_listed {
++            features = features.push_next(&mut *extended_dynamic_state2);
++        }
+         if mesh_listed {
+             features = features.push_next(&mut *mesh);
+         }
+@@ -1904,6 +2132,9 @@ unsafe fn query(
+         }
+         instance.get_physical_device_features2(physical, &mut features);
+         *core = features.features;
++        if below {
++            promoted.vulkan13(vulkan13);
++        }
+         vulkan11.p_next = std::ptr::null_mut();
+         vulkan12.p_next = std::ptr::null_mut();
+         vulkan13.p_next = std::ptr::null_mut();
+@@ -1928,6 +2159,7 @@ unsafe fn query(
+         maintenance8.p_next = std::ptr::null_mut();
+         pipeline_robustness.p_next = std::ptr::null_mut();
+         extended_dynamic_state.p_next = std::ptr::null_mut();
++        extended_dynamic_state2.p_next = std::ptr::null_mut();
+         mesh.p_next = std::ptr::null_mut();
+         tile_image.p_next = std::ptr::null_mut();
+         unified_layouts.p_next = std::ptr::null_mut();
+@@ -1961,18 +2193,36 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+ 
+ /// [`decide`] under the floor (`small` false) or the small floor ([`small`]).
+ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities, BelowFloor> {
+-    if device.version < VERSION {
++    decide_floors(device, small, dozen())
++}
++
++/// [`decide_under`], and under the Dozen floor ([`dozen`]) where `dozen`.
++pub(crate) fn decide_floors(
++    device: &Queried,
++    small: bool,
++    dozen: bool,
++) -> Result<Capabilities, BelowFloor> {
++    if device.version < READABLE {
+         return Err(BelowFloor {
+             missing: vec![Missing::Version(device.version)],
+         });
+     }
+     let mut missing = Vec::new();
+-    for &extension in DEVICE_EXTENSIONS {
+-        if !device
+-            .extensions
+-            .iter()
+-            .any(|name| name.as_c_str() == extension)
+-        {
++    // A Vulkan 1.2 device: below the floor by its version, but under the Dozen floor
++    // ([`dozen`]) no further below it than its Vulkan 1.3 features, read through the extensions
++    // Vulkan 1.3 promoted (`PROMOTED`): each one it lacks is named below, and device creation
++    // enables the promoted extensions it lists.
++    let below = device.version < VERSION;
++    if below && !dozen {
++        missing.push(Missing::Version(device.version));
++    }
++    let device_lists =
++        |extension: &CStr| (device.extensions.iter()).any(|name| name.as_c_str() == extension);
++    for &extension in DEVICE_EXTENSIONS
++        .iter()
++        .chain(PROMOTED_DYNAMIC_STATES.iter().filter(|_| below && dozen))
++    {
++        if !device_lists(extension) && !(dozen && DOZEN_WITHOUT_EXTENSIONS.contains(&extension)) {
+             missing.push(Missing::Extension(extension));
+         }
+     }
+@@ -1983,10 +2233,23 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         .iter()
+         .any(|name| name.as_c_str() == ash::khr::portability_subset::NAME);
+     let portability: &[Feature] = if portability { PORTABILITY } else { &[] };
+-    for feature in REQUIRED.iter().chain(portability) {
++    // A Vulkan 1.2 device's dynamic states, through their extensions' features where it lists
++    // them (a missing extension is named above).
++    let dynamic_states = [&EXTENDED_DYNAMIC_STATE[0], &EXTENDED_DYNAMIC_STATE2[0]];
++    let listed_dynamic_states = (PROMOTED_DYNAMIC_STATES.iter())
++        .zip(dynamic_states)
++        .filter(|(&extension, _)| below && dozen && device_lists(extension))
++        .map(|(_, feature)| feature);
++    for feature in REQUIRED
++        .iter()
++        .chain(portability)
++        .chain(listed_dynamic_states)
++    {
+         if *(feature.field)(&mut reported) == vk::TRUE {
+             *(feature.field)(&mut features) = vk::TRUE;
+-        } else if !(small && vulkan_name(feature.member) == SMALL_WITHOUT) {
++        } else if !(small && vulkan_name(feature.member) == SMALL_WITHOUT)
++            && !(dozen && DOZEN_WITHOUT.contains(&vulkan_name(feature.member).as_str()))
++        {
+             missing.push(Missing::Feature {
+                 structure: feature.structure,
+                 member: vulkan_name(feature.member),
+@@ -2174,6 +2437,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         features,
+         extensions: DEVICE_EXTENSIONS
+             .iter()
++            .filter(|&&name| listed(name))
++            .chain(PROMOTED.iter().filter(|&&name| below && listed(name)))
++            .chain(PROMOTED_DYNAMIC_STATES[1..].iter().filter(|_| below))
+             .chain(
+                 OPTIONAL_EXTENSIONS
+                     .iter()
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..fe5ee068acae4449478e647d575f7f240c1cae73 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -81,6 +81,7 @@ mod texture;
+ mod times;
+ mod unseen;
+ mod visibility;
++mod vk12;
+ 
+ pub use arrays::{IndexClass, IndexGrant, ResourceId};
+ pub use blit::{BlitCommandEncoder, BlitOption, BufferLayout, TexturePlace};
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 13239a96132576cfa54564882b834f1997646b78..6ca504189be2acdac890ab271146f4e698827382 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -3396,7 +3396,12 @@ impl Kernel {
+                 // The cache is made of the pipeline's entry alone, and the module of the
+                 // kernel's words for this create alone.
+                 crate::stage::made(core, heavy, &stage, words, |cache, module| {
+-                    let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
++                    // Without cache control (`Core::cache_control`), the same data with no
++                    // flag: the driver takes it where it can, and compiles here where not.
++                    let flags = match core.cache_control {
++                        true => vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
++                        false => vk::PipelineCreateFlags::empty(),
++                    };
+                     create(module, cache, flags)
+                 })
+             }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 379a91f6494fad94db9a6343075aacf956ca4f75..23aa1a5463356785f4a8fb7bfb2cbfeb21564752 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -122,16 +122,15 @@ use crate::sampler::constexpr_notes;
+ use crate::times::host_time;
+ use ash::vk;
+ use metal2vulkan::cache::{Hash256, VariantKey};
+-use metal2vulkan::device::EnabledCaps;
++use metal2vulkan::device::{EnabledCaps, VkFeature};
+ use metal2vulkan::metal::{
+     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
+ };
+ use metal2vulkan::pipeline::{
+     specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState,
+-    MeshPipelineDescriptor,
+-    NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
+-    RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
+-    StageEntries, StageSource, VertexStride,
++    MeshPipelineDescriptor, NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline,
++    RenderPipelineDescriptor, RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass,
++    SlotInterface, SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
+ };
+ use metal2vulkan::Budget;
+ use std::ffi::CString;
+@@ -3537,16 +3536,19 @@ impl RenderCompiled {
+             .rasterizer_discard_enable(fixed.discard)
+             .line_width(1.0);
+         // Lines, of the line class or a triangle's edges under `Lines`, draw by Bresenham's rule,
+-        // Metal's (`bresenhamLines`, Floor), except under alpha to coverage or alpha to one, which
+-        // Vulkan's Bresenham mode does not take
++        // Metal's (`bresenhamLines`, Floor's Bresenham lines), except under alpha to coverage or
++        // alpha to one, which Vulkan's Bresenham mode does not take
+         // (`VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`; the runtime enables no
+         // sample shading, the third it names): such a state draws its lines by the device's
+-        // default rule (`lines_by_device_rule`). Either way a draw of lines records
++        // default rule (`lines_by_device_rule`), as every state does on a device without
++        // `bresenhamLines` (`VK_EXT_line_rasterization`, enabled where listed). Either way a draw of lines records
+         // `RenderCommandEncoder::LINE_NOTE`.
+         let mut line = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
+             .line_rasterization_mode(vk::LineRasterizationModeEXT::BRESENHAM);
+         let draws_lines = topology == vk::PrimitiveTopology::LINE_LIST || raster.lines;
+-        if draws_lines && !lines_by_device_rule(fixed) {
++        let bresenham =
++            (core.translator.profile().enabled().features).contains(&VkFeature::BresenhamLines);
++        if draws_lines && bresenham && !lines_by_device_rule(fixed) {
+             rasterization = rasterization.push_next(&mut line);
+         }
+         // The private sample mask, which the translator states (`GraphicsState::sample_mask`)
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 23f491a6310d9a239946d45d1e18028503d12356..06ad69a28894d311aafad41e9966a0fb411ec997 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -166,6 +166,7 @@ use crate::texture::{DeclaredHeaps, StorageGap, Texture, TextureInner, TextureOb
+ use crate::visibility::Results;
+ use ash::vk;
+ use metal2vulkan::bind::alpha_test_code;
++use metal2vulkan::device::VkFeature;
+ use metal2vulkan::metal::format::{BICUBIC_TEXELS_UNBOUND, FormatEmulation, integer_channels_word};
+ use metal2vulkan::metal::state::{self, DepthStencilDescriptor, input_assembly};
+ use metal2vulkan::metal::{
+@@ -6359,8 +6360,16 @@ impl RenderCommandEncoder {
+         self.dirty = 0;
+         // SAFETY: the command buffer records; each state is dynamic in every render pipeline.
+         unsafe {
+-            // As many scissors as viewports, as Vulkan's with-count states require.
+-            let count = self.viewport_count;
++            // As many scissors as viewports, as Vulkan's with-count states require. A device
++            // without `multiViewport` (Floor's one-form features) records viewport 0 alone: the
++            // one a draw of a function that selects none takes, and the translator refuses a
++            // function that selects one there.
++            let multi_viewport = (self.core.translator.profile().enabled().features)
++                .contains(&VkFeature::MultiViewport);
++            let count = match multi_viewport {
++                true => self.viewport_count,
++                false => 1,
++            };
+             if dirty & VIEWPORT != 0 {
+                 let mut viewports = [vk::Viewport::default(); MAX_VIEWPORTS];
+                 for (at, viewport) in viewports.iter_mut().zip(&self.viewports[..count]) {
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 2fc42f453a4ac3a1af43b54c9638b5df55b405a5..c1e2420bff4b1b0b07c8e984b499c9e7f9fbc75b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -6,14 +6,14 @@
+ 
+ use crate::floor::{
+     choose, decide, flag_names, limits, vulkan_name, BelowFloor, DriverBug, Features,
+-    IndirectCommandLimits, MemoryTypes, Missing, Queried, ALPHA_TO_ONE, ATTACHMENT_READS,
++    IndirectCommandLimits, MemoryTypes, Missing, Promoted, Queried, ALPHA_TO_ONE, ATTACHMENT_READS,
+     ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE,
+     BORDER_SWIZZLE_EXTENSIONS, CALIBRATED_TIMESTAMP_EXTENSIONS, CLIP_DISTANCES, DEVICE_EXTENSIONS,
+     DUAL_SOURCE_BLENDS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
+     INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, LOGIC_OPS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS,
+     MULTI_VIEWPORTS, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS,
+     PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY,
+-    QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES, TESS_POINT_SIZES,
++    PROMOTED, QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES, TESS_POINT_SIZES,
+     TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS, UNIFIED_LAYOUTS,
+     UNIFIED_LAYOUT_EXTENSIONS, VERSION, VERTEX_STORES, VIEWPORT_INDEX,
+ };
+@@ -1361,16 +1361,70 @@ fn memory_flags_are_named_as_vulkan_names_them() {
+ }
+ 
+ #[test]
+-fn a_device_below_vulkan_1_3_is_named_by_its_version() {
++fn a_device_below_vulkan_1_2_is_named_by_its_version() {
+     let mut device = at_the_floor();
+-    device.version = vk::make_api_version(0, 1, 2, 198);
++    device.version = vk::make_api_version(0, 1, 1, 130);
+     device.features = Features::default();
+     let missing = only_missing(&device);
++    assert_eq!(
++        missing,
++        Missing::Version(vk::make_api_version(0, 1, 1, 130))
++    );
++    assert_eq!(missing.to_string(), "Vulkan 1.1.130, below 1.3");
++}
++
++#[test]
++fn a_vulkan_1_2_device_is_named_by_its_version_and_everything_else_it_lacks() {
++    let mut device = at_the_floor();
++    device.version = vk::make_api_version(0, 1, 2, 198);
++    let missing = only_missing(&device);
+     assert_eq!(
+         missing,
+         Missing::Version(vk::make_api_version(0, 1, 2, 198))
+     );
+     assert_eq!(missing.to_string(), "Vulkan 1.2.198, below 1.3");
++
++    device.features.vulkan13.dynamic_rendering = vk::FALSE;
++    let Err(below) = decide(&device) else {
++        panic!("the device is above the floor");
++    };
++    assert_eq!(
++        below.missing,
++        [
++            Missing::Version(vk::make_api_version(0, 1, 2, 198)),
++            feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
++        ]
++    );
++}
++
++#[test]
++fn the_promoted_extensions_report_every_vulkan_1_3_feature_the_floor_reads() {
++    let mut promoted = Promoted::default();
++    promoted.subgroup_size_control.subgroup_size_control = vk::TRUE;
++    promoted.subgroup_size_control.compute_full_subgroups = vk::TRUE;
++    promoted.image_robustness.robust_image_access = vk::TRUE;
++    promoted.demote.shader_demote_to_helper_invocation = vk::TRUE;
++    promoted.terminate.shader_terminate_invocation = vk::TRUE;
++    promoted
++        .zero_initialize
++        .shader_zero_initialize_workgroup_memory = vk::TRUE;
++    promoted.synchronization2.synchronization2 = vk::TRUE;
++    promoted.maintenance4.maintenance4 = vk::TRUE;
++    promoted.dynamic_rendering.dynamic_rendering = vk::TRUE;
++    promoted.cache_control.pipeline_creation_cache_control = vk::TRUE;
++    let mut features = Features::default();
++    promoted.vulkan13(&mut features.vulkan13);
++    for feature in REQUIRED.iter().chain(OPTIONAL) {
++        if feature.structure == "VkPhysicalDeviceVulkan13Features" {
++            assert_eq!(
++                *(feature.field)(&mut features),
++                vk::TRUE,
++                "{} is not read through a promoted extension",
++                feature.member
++            );
++        }
++    }
++    assert_eq!(PROMOTED.len(), 9);
+ }
+ 
+ #[test]
+@@ -3121,7 +3175,9 @@ fn raster_order_requires_colour_access_and_the_render_pass_path() {
+         .features
+         .tile_image
+         .shader_tile_image_color_read_access = vk::TRUE;
+-    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
++    device
++        .tile_image
++        .shader_tile_image_coherent_read_accelerated = vk::TRUE;
+     check(&device, false);
+ }
+ 
+@@ -3446,7 +3502,9 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+         .features
+         .tile_image
+         .shader_tile_image_color_read_access = vk::TRUE;
+-    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::FALSE;
++    device
++        .tile_image
++        .shader_tile_image_coherent_read_accelerated = vk::FALSE;
+     let unaccel = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+     assert!(unaccel.feedback_loop);
+     assert!(unaccel.raster_order);
+@@ -3454,7 +3512,9 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+     assert!(unaccel.render_pass_inputs());
+ 
+     // Coherent accelerated shader_tile_image takes dynamic rendering with tile-image reads.
+-    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
++    device
++        .tile_image
++        .shader_tile_image_coherent_read_accelerated = vk::TRUE;
+     let tiled = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+     assert!(tiled.feedback_loop);
+     assert!(tiled.tile_image_color_read);
+@@ -3467,3 +3527,75 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+         .extensions
+         .contains(&ash::ext::shader_tile_image::NAME));
+ }
++
++/// The Dozen floor (`M2V_DOZEN_FLOOR`, `floor::dozen`) takes a device shaped as Mesa's Dozen is: Vulkan
++/// 1.2, its Vulkan 1.3 features read through the promoted extensions and both dynamic-state
++/// extensions listed, no swapchain or line rasterization, and none of the features the Dozen floor
++/// does without. The floor itself refuses it, naming its version and each of them; under the Dozen
++/// floor it is above it, with none of them enabled.
++#[test]
++fn the_dozen_floor_takes_a_device_shaped_as_dozen() {
++    let mut device = at_the_floor();
++    device.version = vk::make_api_version(0, 1, 2, 370);
++    device.extensions.retain(|name| {
++        name.as_c_str() != ash::khr::swapchain::NAME
++            && name.as_c_str() != ash::ext::line_rasterization::NAME
++    });
++    for name in crate::floor::PROMOTED_DYNAMIC_STATES {
++        if !device.extensions.iter().any(|n| n.as_c_str() == *name) {
++            device.extensions.push((*name).to_owned());
++        }
++    }
++    device
++        .features
++        .extended_dynamic_state
++        .extended_dynamic_state = vk::TRUE;
++    device
++        .features
++        .extended_dynamic_state2
++        .extended_dynamic_state2 = vk::TRUE;
++    device.features.core.tessellation_shader = vk::FALSE;
++    device.features.core.large_points = vk::FALSE;
++    device.features.vulkan12.shader_output_layer = vk::FALSE;
++    device.features.line_rasterization.bresenham_lines = vk::FALSE;
++    device.features.vulkan13.maintenance4 = vk::FALSE;
++    device.features.vulkan13.pipeline_creation_cache_control = vk::FALSE;
++    let below = crate::floor::decide_floors(&device, false, false).expect_err("under the floor");
++    assert!(below.missing.contains(&Missing::Version(device.version)));
++    for name in crate::floor::DOZEN_WITHOUT_EXTENSIONS {
++        assert!(
++            below.missing.contains(&Missing::Extension(name)),
++            "{name:?}"
++        );
++    }
++    assert_eq!(
++        below.missing.len(),
++        1 + 2 + crate::floor::DOZEN_WITHOUT.len(),
++        "{:?}",
++        below.missing
++    );
++    let capabilities =
++        crate::floor::decide_floors(&device, false, true).unwrap_or_else(|below| panic!("{below}"));
++    for name in crate::floor::DOZEN_WITHOUT_EXTENSIONS {
++        assert!(!capabilities.extensions.contains(name), "{name:?}");
++    }
++    let features = &capabilities.features;
++    assert_eq!(
++        (
++            features.core.tessellation_shader,
++            features.core.large_points,
++            features.vulkan12.shader_output_layer,
++            features.line_rasterization.bresenham_lines,
++            features.vulkan13.maintenance4,
++            features.vulkan13.pipeline_creation_cache_control,
++        ),
++        (
++            vk::FALSE,
++            vk::FALSE,
++            vk::FALSE,
++            vk::FALSE,
++            vk::FALSE,
++            vk::FALSE
++        )
++    );
++}
+diff --git a/crates/metal2vulkan-runtime/src/vk12.rs b/crates/metal2vulkan-runtime/src/vk12.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a32d4b54c5fcede1d18c560e857870674f38186
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/vk12.rs
+@@ -0,0 +1,154 @@
++//! No Metal counterpart: a Vulkan 1.2 device's Vulkan 1.3 commands.
++//!
++//! The floor takes a Vulkan 1.2 device whose Vulkan 1.3 features its promoted extensions report
++//! (`floor::PROMOTED`), such as Mesa's Dozen, Vulkan on Direct3D 12 and WSL 2's driver. Such a
++//! device answers no Vulkan 1.3 command by its core name: `vkGetDeviceProcAddr` gives each only by
++//! its extension's (`vkCmdPipelineBarrier2KHR`, `vkCmdBeginRenderingKHR`, ...). [`reload`] loads
++//! the device's commands again, each by its core name, else by the name of the KHR, else the EXT
++//! it was promoted from, so every caller keeps calling the core command.
++//!
++//! Two commands of `VK_KHR_maintenance4` the runtime asks without the feature, and a device may
++//! list no such extension: `vkGetDeviceBufferMemoryRequirements` and
++//! `vkGetDeviceImageMemoryRequirements`. Where the device answers neither name, the runtime
++//! answers them itself as Vulkan 1.0 does: it makes the buffer or image the question describes,
++//! asks its requirements (`vkGet*MemoryRequirements2`, with the question's chain) and destroys it.
++//! A command the device has no name for and the runtime no answer to stays unloaded; ash's stub
++//! panics, naming it, where it is called.
++
++use ash::vk;
++use std::ffi::{c_void, CStr, CString};
++use std::sync::atomic::{AtomicPtr, Ordering};
++
++/// The instance's `vkGetDeviceProcAddr`, through which the runtime's own answers reach the device
++/// that asks ([`reload`] stores it; the loader's trampoline answers for every device it made).
++static GET_DEVICE_PROC_ADDR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
++
++/// `device`'s commands loaded again: each by its core name, else its KHR's, else its EXT's, else
++/// the runtime's own answer ([`get_device_buffer_memory_requirements`],
++/// [`get_device_image_memory_requirements`]).
++///
++/// # Safety
++///
++/// `device` was made from `instance`, and nothing else holds its command table.
++pub(crate) unsafe fn reload(instance: &ash::Instance, device: &ash::Device) -> ash::Device {
++    let get = instance.fp_v1_0().get_device_proc_addr;
++    GET_DEVICE_PROC_ADDR.store(get as *mut c_void, Ordering::Release);
++    let handle = device.handle();
++    let find = |name: &CStr| -> *const c_void {
++        // SAFETY: the caller's contract; `name` is a command's name, nul-terminated.
++        unsafe { get(handle, name.as_ptr()) }.map_or(std::ptr::null(), |f| f as *const c_void)
++    };
++    // SAFETY: every pointer the closure gives is the device's command of that name, one of its
++    // promoted extensions' of the same signature, or the runtime's own of that signature.
++    unsafe {
++        ash::Device::load_with(
++            |name| {
++                let core = find(name);
++                if !core.is_null() {
++                    return core;
++                }
++                for suffix in [&b"KHR"[..], b"EXT"] {
++                    let promoted = CString::new([name.to_bytes(), suffix].concat())
++                        .expect("a command name holds no nul");
++                    let found = find(&promoted);
++                    if !found.is_null() {
++                        return found;
++                    }
++                }
++                match name.to_bytes() {
++                    b"vkGetDeviceBufferMemoryRequirements" => {
++                        get_device_buffer_memory_requirements as *const c_void
++                    }
++                    b"vkGetDeviceImageMemoryRequirements" => {
++                        get_device_image_memory_requirements as *const c_void
++                    }
++                    _ => std::ptr::null(),
++                }
++            },
++            handle,
++        )
++    }
++}
++
++/// `device`'s command `name`, through the stored `vkGetDeviceProcAddr`.
++///
++/// # Safety
++///
++/// [`reload`] stored the instance's `vkGetDeviceProcAddr`, `device` is one of its devices, and `F`
++/// is the command's function pointer type.
++unsafe fn command<F: Copy>(device: vk::Device, name: &CStr) -> F {
++    let get = GET_DEVICE_PROC_ADDR.load(Ordering::Acquire);
++    assert!(
++        !get.is_null(),
++        "vk12::reload stores vkGetDeviceProcAddr first"
++    );
++    // SAFETY: the caller's contract: the stored pointer is a `PFN_vkGetDeviceProcAddr`.
++    let get: vk::PFN_vkGetDeviceProcAddr = unsafe { std::mem::transmute(get) };
++    // SAFETY: the caller's contract; a Vulkan 1.0 or 1.1 core command every device has.
++    let found = unsafe { get(device, name.as_ptr()) }
++        .unwrap_or_else(|| panic!("the device answers no {}", name.to_string_lossy()));
++    assert_eq!(std::mem::size_of::<F>(), std::mem::size_of_val(&found));
++    // SAFETY: the caller's contract: `F` is the command's type.
++    unsafe { std::mem::transmute_copy(&found) }
++}
++
++/// The runtime's `vkGetDeviceBufferMemoryRequirements`: the requirements of a buffer made of the
++/// question's create info, asked of that buffer with `out`'s chain and destroyed. A buffer the
++/// device does not make answers no memory type.
++unsafe extern "system" fn get_device_buffer_memory_requirements(
++    device: vk::Device,
++    info: *const vk::DeviceBufferMemoryRequirements<'_>,
++    out: *mut vk::MemoryRequirements2<'_>,
++) {
++    // SAFETY: Vulkan's contract for the command: `info` and `out` are valid, `device` is a device
++    // `reload` loaded, and the commands are Vulkan 1.0's and 1.1's of those types.
++    unsafe {
++        let create: vk::PFN_vkCreateBuffer = command(device, c"vkCreateBuffer");
++        let requirements: vk::PFN_vkGetBufferMemoryRequirements2 =
++            command(device, c"vkGetBufferMemoryRequirements2");
++        let destroy: vk::PFN_vkDestroyBuffer = command(device, c"vkDestroyBuffer");
++        let mut buffer = vk::Buffer::null();
++        if create(device, (*info).p_create_info, std::ptr::null(), &mut buffer)
++            != vk::Result::SUCCESS
++        {
++            (*out).memory_requirements = vk::MemoryRequirements::default();
++            return;
++        }
++        let question = vk::BufferMemoryRequirementsInfo2::default().buffer(buffer);
++        requirements(device, &question, out);
++        destroy(device, buffer, std::ptr::null());
++    }
++}
++
++/// The runtime's `vkGetDeviceImageMemoryRequirements`: the requirements of an image made of the
++/// question's create info, of its plane where the question names one, asked of that image with
++/// `out`'s chain and destroyed. An image the device does not make answers no memory type.
++unsafe extern "system" fn get_device_image_memory_requirements(
++    device: vk::Device,
++    info: *const vk::DeviceImageMemoryRequirements<'_>,
++    out: *mut vk::MemoryRequirements2<'_>,
++) {
++    // SAFETY: as for the buffers'.
++    unsafe {
++        let create: vk::PFN_vkCreateImage = command(device, c"vkCreateImage");
++        let requirements: vk::PFN_vkGetImageMemoryRequirements2 =
++            command(device, c"vkGetImageMemoryRequirements2");
++        let destroy: vk::PFN_vkDestroyImage = command(device, c"vkDestroyImage");
++        let mut image = vk::Image::null();
++        if create(device, (*info).p_create_info, std::ptr::null(), &mut image)
++            != vk::Result::SUCCESS
++        {
++            (*out).memory_requirements = vk::MemoryRequirements::default();
++            return;
++        }
++        let mut plane =
++            vk::ImagePlaneMemoryRequirementsInfo::default().plane_aspect((*info).plane_aspect);
++        let mut question = vk::ImageMemoryRequirementsInfo2::default().image(image);
++        // A plane is named only of a disjoint image, as the question names one.
++        if !(*info).plane_aspect.is_empty() {
++            question = question.push_next(&mut plane);
++        }
++        requirements(device, &question, out);
++        destroy(device, image, std::ptr::null());
++    }
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 8dd6f7428c02a921a879e8b5463b91cc02de0f11..45f154c931cee1fe94dd9d22326eaa3fa039eceb 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -425,6 +425,8 @@ const	metal2vulkan-runtime::floor::MESH_EXTENSIONS	pub const MESH_EXTENSIONS: &[
+ const	metal2vulkan-runtime::floor::OPTIONAL_EXTENSIONS	pub const OPTIONAL_EXTENSIONS: &[&CStr]
+ const	metal2vulkan-runtime::floor::OPTIONAL_INSTANCE_EXTENSIONS	pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr]
+ const	metal2vulkan-runtime::floor::PIPELINE_LIBRARY_EXTENSIONS	pub const PIPELINE_LIBRARY_EXTENSIONS: &[&CStr]
++const	metal2vulkan-runtime::floor::PROMOTED	pub const PROMOTED: &[&CStr]
++const	metal2vulkan-runtime::floor::PROMOTED_DYNAMIC_STATES	pub const PROMOTED_DYNAMIC_STATES: &[&CStr]
+ const	metal2vulkan-runtime::floor::RASTER_ORDER_EXTENSIONS	pub const RASTER_ORDER_EXTENSIONS: &[&CStr]
+ const	metal2vulkan-runtime::floor::TILE_IMAGE_EXTENSIONS	pub const TILE_IMAGE_EXTENSIONS: &[&CStr]
+ const	metal2vulkan-runtime::floor::TIME_DOMAINS	pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2]
+@@ -509,6 +511,8 @@ const-value	metal2vulkan-runtime::floor::MESH_EXTENSIONS	&[ash::ext::mesh_shader
+ const-value	metal2vulkan-runtime::floor::OPTIONAL_EXTENSIONS	&[ash::ext::robustness2::NAME, ash::khr::shader_maximal_reconvergence::NAME, ash::khr::shader_subgroup_uniform_control_flow::NAME, ash::khr::shader_quad_control::NAME, ash::ext::fragment_shader_interlock::NAME, ash::ext::shader_stencil_export::NAME, ash::khr::portability_subset::NAME, ash::khr::vertex_attribute_divisor::NAME, ash::ext::vertex_attribute_divisor::NAME, ash::ext::external_memory_host::NAME, ash::khr::external_memory_fd::NAME, ash::khr::external_fence_fd::NAME, ash::ext::external_memory_dma_buf::NAME, ash::khr::external_memory_win32::NAME, ash::ext::queue_family_foreign::NAME, ash::khr::external_semaphore_fd::NAME, ash::ext::image_drm_format_modifier::NAME, ash::nv::linear_color_attachment::NAME, ash::ext::device_fault::NAME, ash::ext::pipeline_robustness::NAME, MAINTENANCE8, ash::ext::extended_dynamic_state::NAME, ash::ext::sample_locations::NAME]
+ const-value	metal2vulkan-runtime::floor::OPTIONAL_INSTANCE_EXTENSIONS	&[ash::khr::portability_enumeration::NAME]
+ const-value	metal2vulkan-runtime::floor::PIPELINE_LIBRARY_EXTENSIONS	&[ash::khr::pipeline_library::NAME, ash::ext::graphics_pipeline_library::NAME]
++const-value	metal2vulkan-runtime::floor::PROMOTED	&[ash::ext::subgroup_size_control::NAME, ash::ext::image_robustness::NAME, ash::ext::shader_demote_to_helper_invocation::NAME, ash::khr::shader_terminate_invocation::NAME, ash::khr::zero_initialize_workgroup_memory::NAME, ash::khr::synchronization2::NAME, ash::khr::maintenance4::NAME, ash::khr::dynamic_rendering::NAME, ash::ext::pipeline_creation_cache_control::NAME]
++const-value	metal2vulkan-runtime::floor::PROMOTED_DYNAMIC_STATES	&[ash::ext::extended_dynamic_state::NAME, ash::ext::extended_dynamic_state2::NAME]
+ const-value	metal2vulkan-runtime::floor::RASTER_ORDER_EXTENSIONS	&[ash::ext::rasterization_order_attachment_access::NAME]
+ const-value	metal2vulkan-runtime::floor::TILE_IMAGE_EXTENSIONS	&[ash::ext::shader_tile_image::NAME]
+ const-value	metal2vulkan-runtime::floor::TIME_DOMAINS	[vk::TimeDomainKHR::DEVICE, crate::times::HOST_DOMAIN]
+@@ -2190,6 +2194,7 @@ field	metal2vulkan-runtime::floor::Features.border_swizzle	pub border_swizzle: v
+ field	metal2vulkan-runtime::floor::Features.core	pub core: vk::PhysicalDeviceFeatures
+ field	metal2vulkan-runtime::floor::Features.divisor	pub divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR<'static>
+ field	metal2vulkan-runtime::floor::Features.extended_dynamic_state	pub extended_dynamic_state: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>
++field	metal2vulkan-runtime::floor::Features.extended_dynamic_state2	pub extended_dynamic_state2: vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>
+ field	metal2vulkan-runtime::floor::Features.fault	pub fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>
+ field	metal2vulkan-runtime::floor::Features.feedback_loop	pub feedback_loop: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static>
+ field	metal2vulkan-runtime::floor::Features.feedback_loop_dynamic	pub feedback_loop_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static>
+@@ -2742,6 +2747,7 @@ field	metal2vulkan::pipeline::ExtendedUnormBlend.rgb_operation	pub rgb_operation
+ field	metal2vulkan::pipeline::ExtendedUnormBlend.source_alpha	pub source_alpha: metal::BlendFactor
+ field	metal2vulkan::pipeline::ExtendedUnormBlend.source_rgb	pub source_rgb: metal::BlendFactor
+ field	metal2vulkan::pipeline::ExtendedUnormColor.blend	pub blend: Option<ExtendedUnormBlend>
++field	metal2vulkan::pipeline::ExtendedUnormColor.exchanged	pub exchanged: bool
+ field	metal2vulkan::pipeline::ExtendedUnormColor.first_alpha	pub first_alpha: bool
+ field	metal2vulkan::pipeline::ExtendedUnormColor.pixel_format	pub pixel_format: metal::PixelFormat
+ field	metal2vulkan::pipeline::ExtendedUnormColor.plane	pub plane: Option<u32>
+@@ -3177,6 +3183,7 @@ fn	metal2vulkan::metal::format::color_record	pub fn color_record(formats: &[Opti
+ fn	metal2vulkan::metal::format::copies_only	pub fn copies_only(pf: PixelFormat) -> bool
+ fn	metal2vulkan::metal::format::direct_format	pub fn direct_format(pf: PixelFormat) -> Option<vk::Format>
+ fn	metal2vulkan::metal::format::extended_unorm_clear	pub fn extended_unorm_clear(pf: PixelFormat, rgba: [f64; 4]) -> Option<[f32; 4]>
++fn	metal2vulkan::metal::format::extended_unorm_exchanged	pub fn extended_unorm_exchanged(pf: PixelFormat, format: vk::Format) -> bool
+ fn	metal2vulkan::metal::format::footprint	pub fn footprint(pf: PixelFormat) -> Option<Footprint>
+ fn	metal2vulkan::metal::format::image_type	pub fn image_type(ty: TextureType) -> Option<(vk::ImageType, vk::ImageCreateFlags)>
+ fn	metal2vulkan::metal::format::image_view_type	pub fn image_view_type(ty: TextureType) -> Option<vk::ImageViewType>
+@@ -6289,6 +6296,7 @@ method	metal2vulkan-runtime::ColorAttachmentDescriptor::new	pub fn new(pixel_for
+ method	metal2vulkan-runtime::ColorAttachmentDescriptor::specialized	#[must_use] pub fn specialized(&self) -> ColorAttachmentDescriptor
+ method	metal2vulkan-runtime::CommandBuffer::add_completed_handler	pub fn add_completed_handler(&self, handler: impl FnOnce(&CommandBuffer) + Send + 'static) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::add_scheduled_handler	pub fn add_scheduled_handler(&self, handler: impl FnOnce(&CommandBuffer) + Send + 'static) -> Result<(), Error>
++method	metal2vulkan-runtime::CommandBuffer::add_submitted_handler	pub fn add_submitted_handler(&self, handler: impl FnOnce(&CommandBuffer) + Send + 'static) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::blit_command_encoder	pub fn blit_command_encoder(&self) -> Result<BlitCommandEncoder, Error>
+ method	metal2vulkan-runtime::CommandBuffer::commit	pub fn commit(&self) -> Result<(), Error>
+ method	metal2vulkan-runtime::CommandBuffer::compute_command_encoder	pub fn compute_command_encoder(&self, dispatch_type: DispatchType) -> Result<ComputeCommandEncoder, Error>
+@@ -6944,6 +6952,7 @@ method	metal2vulkan::pipeline::ExtendedRangeColor::with_rounding	pub fn with_rou
+ method	metal2vulkan::pipeline::ExtendedUnormBlend::of	pub fn of(c: &crate::pipeline::ColorAttachmentDescriptor) -> ExtendedUnormBlend
+ method	metal2vulkan::pipeline::ExtendedUnormColor::new	pub fn new(pixel_format: metal::PixelFormat) -> ExtendedUnormColor
+ method	metal2vulkan::pipeline::ExtendedUnormColor::with_blend	pub fn with_blend(self, blend: ExtendedUnormBlend) -> ExtendedUnormColor
++method	metal2vulkan::pipeline::ExtendedUnormColor::with_exchanged	pub fn with_exchanged(self, exchanged: bool) -> ExtendedUnormColor
+ method	metal2vulkan::pipeline::ExtendedUnormColor::with_first_alpha	pub fn with_first_alpha(self, first_alpha: bool) -> ExtendedUnormColor
+ method	metal2vulkan::pipeline::ExtendedUnormColor::with_plane	pub fn with_plane(self, plane: u32) -> ExtendedUnormColor
+ method	metal2vulkan::pipeline::FunctionDescriptor::needs_specialization	pub fn needs_specialization(&self, budget: &Budget, entries: &StageEntries) -> Result<bool, Error>

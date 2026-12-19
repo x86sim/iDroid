@@ -96,3 +96,6 @@ Runtime-keep-split-fetches-in-pass-across-disjoint-d.patch
 Runtime-honour-scissor-bounds-for-final-scratch-disc.patch
 Runtime-restart-when-a-fetch-adds-a-colour-attachmen.patch
 Runtime-run-a-submitted-handler-once-a-command-buffe.patch
+format-BGR10_XR-renders-through-A2B10G10R10-where-A2.patch
+pipeline-a-color-masked-out-beside-a-blended-second-.patch
+Floor-a-Dozen-floor-M2V_DOZEN_FLOOR-for-Mesa-s-Dozen.patch
