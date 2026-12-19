@@ -35,6 +35,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <link.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -658,10 +659,28 @@ void set_cache_dir(const char* dir) {
   if (!dir || !*dir) return;
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", dir);
   mkdir(g_cache_dir, 0755);
-  // this ikernel (a rebuild is another key: translated code calls into it) and the processor's features
-  struct stat st{};
-  stat("/proc/self/exe", &st);
-  u64 k = static_cast<u64>(st.st_size) * 0x9e3779b97f4a7c15ull ^ static_cast<u64>(st.st_mtime) * 0xbf58476d1ce4e5b9ull;
+  // this ikernel (its GNU build ID: another build is another key, translated code calls into it; a copy of the same
+  // build is the same) and the processor's features
+  u64 k = 0xcbf29ce484222325ull;
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* arg) -> int {
+        u64& h = *static_cast<u64*>(arg);
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+          const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+          if (ph.p_type != PT_NOTE) continue;
+          const auto* p = reinterpret_cast<const uint8_t*>(info->dlpi_addr + ph.p_vaddr);
+          const auto* end = p + ph.p_memsz;
+          while (p + sizeof(ElfW(Nhdr)) <= end) {
+            const auto* n = reinterpret_cast<const ElfW(Nhdr)*>(p);
+            const uint8_t* desc = p + sizeof *n + ((n->n_namesz + 3) & ~3u);
+            if (n->n_type == NT_GNU_BUILD_ID && n->n_namesz == 4 && !memcmp(p + sizeof *n, "GNU", 4))
+              for (uint32_t j = 0; j < n->n_descsz; ++j) h = (h ^ desc[j]) * 0x100000001b3ull;
+            p = desc + ((n->n_descsz + 3) & ~3u);
+          }
+        }
+        return 1;  // the executable alone (static: the one object)
+      },
+      &k);
   k ^= Dynarmic::A64::Jit::HostFeatures() * 0x94d049bb133111ebull;
   g_cache_key = k;
   g_cache_on = true;

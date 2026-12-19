@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: designgears <bobby@designgears.com>
+Date: Fri, 18 Dec 2026 19:01:46 -0800
+Subject: [PATCH] window: a host that never opens the window takes any SDL
+ (REIMS_VGPU_HEADLESS)
+
+The Linux build fails where SDL was built without the X11, Wayland and
+libdecor pieces the window needs. A host whose frames go elsewhere (x86sim:
+the device's frame ring, over ikernel's panel link) never opens the window:
+with REIMS_VGPU_HEADLESS in the build's environment the check is skipped.
+
+Upstream-Status: Inappropriate [x86sim's headless host]
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/reims-vgpu-window/build.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/crates/reims-vgpu-window/build.rs b/crates/reims-vgpu-window/build.rs
+index f32c884a0c5a51bd91be687f7d92fe157be7aacb..10aa18c318ef6dbd0c078d452391fd213bf90799 100644
+--- a/crates/reims-vgpu-window/build.rs
++++ b/crates/reims-vgpu-window/build.rs
+@@ -51,6 +51,11 @@ fn sdl_has_what_the_window_needs() -> Result<(), String> {
+     if std::env::var_os("CARGO_FEATURE_SDL_NO_LINK").is_some() {
+         return Ok(());
+     }
++    // A host that never opens the window (x86sim: the frames go to the device's frame ring) takes any SDL.
++    println!("cargo:rerun-if-env-changed=REIMS_VGPU_HEADLESS");
++    if std::env::var_os("REIMS_VGPU_HEADLESS").is_some() {
++        return Ok(());
++    }
+     println!("cargo:rerun-if-env-changed=DEP_SDL3_OUT_DIR");
+     let Some(sdl_out) = std::env::var_os("DEP_SDL3_OUT_DIR") else {
+         return Err(NO_SDL_OUT.to_owned());
