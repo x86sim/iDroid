@@ -35,6 +35,9 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <ucontext.h>
@@ -51,6 +54,7 @@
 #include "avc.h"
 #include "isa_compat.h"
 #include "jit.h"
+#include "jit_cache.h"
 #include "log.h"
 #include "signals.h"
 #include "trap.h"
@@ -174,6 +178,15 @@ std::optional<u32> code_word(u64 a) {
 }
 
 std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmic::A64::UserConfig& thread_cfg);
+
+// Saved translations (jit_cache.h)
+bool g_cache_on = false;
+char g_cache_dir[4096];
+u64 g_cache_lo = 0, g_cache_hi = 0;
+uint8_t g_cache_uuid[16];
+u64 g_cache_key = 0;
+thread_local u32 t_svcs __attribute__((tls_model("initial-exec"))) = 0;
+void cache_tick();
 
 struct Cpu final : Dynarmic::A64::UserCallbacks {
   Dynarmic::A64::UserConfig cfg;
@@ -406,6 +419,7 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
       store();
       switch (exit) {
         case Exit::kSvc:
+          if (__builtin_expect(g_cache_on && ++t_svcs % 512 == 0, 0)) cache_tick();
           idroid_fast_svc_dispatch(th, uc);
           continue;
         case Exit::kException:
@@ -570,6 +584,104 @@ void invalidate(uint64_t addr, uint64_t len) {
   SpinHold h(g_cpus_lock);
   for (Cpu* c : g_cpus)
     if (c && c != t_cpu && c->in_run) c->jit->HaltExecution(kHaltCode);
+}
+
+namespace {
+// The translations' file: DIR/<UUID>-<key>.bin
+void cache_path(char* out, size_t n, const char* suffix) {
+  char hex[33];
+  for (int i = 0; i < 16; ++i) snprintf(hex + 2 * i, 3, "%02x", g_cache_uuid[i]);
+  snprintf(out, n, "%s/%s-%016llx%s", g_cache_dir, hex, (unsigned long long)g_cache_key, suffix);
+}
+
+std::atomic<int> g_saves{0};
+std::atomic<u64> g_save_at{0};
+std::atomic<int> g_saving{0};
+
+u64 coarse_now_s() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+  return static_cast<u64>(ts.tv_sec);
+}
+
+void cache_save() {
+  char path[4200], tmp[4300];
+  cache_path(path, sizeof path, ".bin");
+  snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, getpid());
+  timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  const size_t bytes =
+      Dynarmic::A64::Jit::SavePersistentCache(*g_shared, tmp, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi);
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  if (!bytes || rename(tmp, path) != 0) {
+    unlink(tmp);
+    logf("jit cache: nothing saved to %s", path);
+    return;
+  }
+  logf("jit cache: saved %.1f MB to %s (%.0f ms)", bytes / 1048576.0, path,
+       (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
+}
+}  // namespace
+
+namespace {
+// The trainer (SpringBoard) saves its translations 45 s after its start, and again 2 min later.
+void cache_tick() {
+  if (g_saves.load(std::memory_order_relaxed) >= 2 || !g_shared) return;
+  char name[17] = {};
+  prctl(PR_GET_NAME, name);
+  static const char* trainer = getenv("IDROID_JIT_CACHE_TRAINER");
+  if (strcmp(name, trainer && *trainer ? trainer : "SpringBoard") != 0) return;
+  const u64 now = coarse_now_s();
+  u64 at = g_save_at.load(std::memory_order_relaxed);
+  if (!at) {
+    g_save_at.compare_exchange_strong(at, now + 45);
+    return;
+  }
+  if (now < at) return;
+  int idle = 0;
+  if (!g_saving.compare_exchange_strong(idle, 1)) return;
+  g_save_at.store(now + 120, std::memory_order_relaxed);
+  cache_save();
+  g_saves.fetch_add(1);
+  g_saving.store(0);
+}
+}  // namespace
+
+void set_cache_dir(const char* dir) {
+  if (!dir || !*dir) return;
+  snprintf(g_cache_dir, sizeof g_cache_dir, "%s", dir);
+  mkdir(g_cache_dir, 0755);
+  // this ikernel (a rebuild is another key: translated code calls into it) and the processor's features
+  struct stat st{};
+  stat("/proc/self/exe", &st);
+  u64 k = static_cast<u64>(st.st_size) * 0x9e3779b97f4a7c15ull ^ static_cast<u64>(st.st_mtime) * 0xbf58476d1ce4e5b9ull;
+  k ^= Dynarmic::A64::Jit::HostFeatures() * 0x94d049bb133111ebull;
+  g_cache_key = k;
+  g_cache_on = true;
+}
+
+void cache_mapped(uint64_t base, uint64_t size) {
+  // the first process only (a fork keeps what it loaded), before any guest code ran
+  static bool once = false;
+  if (!g_cache_on || once || !g_shared || !size) return;
+  once = true;
+  memcpy(g_cache_uuid, reinterpret_cast<const void*>(base + 0x58), 16);  // dyld_cache_header.uuid
+  g_cache_lo = base;
+  g_cache_hi = base + size;
+  if (getenv("IDROID_JIT_CACHE_LOAD") && atoi(getenv("IDROID_JIT_CACHE_LOAD")) == 0) return;
+  char path[4200];
+  cache_path(path, sizeof path, ".bin");
+  struct stat st{};
+  if (stat(path, &st) != 0) {
+    logf("jit cache: none yet at %s", path);
+    return;
+  }
+  timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  const size_t n = Dynarmic::A64::Jit::LoadPersistentCache(*g_shared, path, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi);
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  logf("jit cache: loaded %zu blocks from %s (%.1f MB, %.0f ms)", n, path, st.st_size / 1048576.0,
+       (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
 }
 
 // Guest mappings changed: their old translations go (by each thread before it next runs).

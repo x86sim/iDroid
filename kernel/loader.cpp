@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "jit_cache.h"
 #include "loader.h"
 #include "identity.h"
 #include "isa_compat.h"
@@ -889,6 +890,7 @@ void map_shared_cache(const char* guest_dir) {
       g_cache_ready = true;
     }
   }
+  ::idroid::jit::cache_mapped(g_cache.base, g_cache.size);
   ILOG(kLoad, "shared cache base %#llx size %#llx dyld %#llx entry %#llx (ro %d ranges, wr %d maps/%d files)",
        (unsigned long long)g_cache.base, (unsigned long long)g_cache.size,
        (unsigned long long)g_cache.dyld_mh, (unsigned long long)g_cache.dyld_entry,

@@ -14,6 +14,7 @@
 #include <cstring>
 #include <string>
 
+#include "jit_cache.h"
 #include "aks.h"
 #include "avc.h"
 #include "battery.h"
@@ -215,6 +216,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+    else if (!strcmp(argv[i], "--jit-cache") && i + 1 < argc) ::idroid::jit::set_cache_dir(argv[++i]);
     else if (!strcmp(argv[i], "--sileo")) sileo_enabled = true;
     else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;

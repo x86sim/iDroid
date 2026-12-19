@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Saved translations of the shared cache's code (kernel/jit.cpp; x86-64 hosts only): --jit-cache DIR.
+//
+// Experimental: a whole trainer image loaded in launchd makes every process start with it, which costs memory
+// as processes write to its pages (block links); see x86sim's docs/RETAIL.md for the measurements.
+//
+// The first process (launchd's) loads DIR/<cache UUID>-<key>.bin once the shared cache is mapped, before any guest
+// code runs, so every process it forks starts with those translations (fork keeps them). The trainer process
+// (SpringBoard, which runs most of the frameworks' code by the time the Home Screen settles) saves its translations
+// of the shared cache's range there 45 s after it starts and again 2 min later. The key is the dyld cache's UUID, this
+// ikernel binary and the host CPU's features: a new firmware, a rebuilt ikernel or another processor misses.
+#pragma once
+#include <cstdint>
+
+namespace idroid::jit {
+#if defined(__aarch64__) || defined(__arm64__)
+inline void set_cache_dir(const char*) {}
+inline void cache_mapped(uint64_t, uint64_t) {}
+#else
+void set_cache_dir(const char* dir);
+// The shared cache is mapped at [base, base + size): the first process loads the saved translations
+void cache_mapped(uint64_t base, uint64_t size);
+#endif
+}  // namespace idroid::jit
