@@ -377,11 +377,17 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
     }
     stop(Exit::kException, kHaltException);
   }
+  // The guest's IC IVAU / IALLU after it wrote instructions (JavaScriptCore's JIT writes, patches and reuses
+  // executable memory, then runs it at once on the same thread). Dropped from the shared translations now, as x86sim's
+  // libarm64jit does: dynarmic's shared path unlinks the blocks under the shared lock and bumps the generation every
+  // thread's return predictions check, so the next dispatch here or on any thread translates the new code. Queued for
+  // the next run (invalidate()), they missed the thread that wrote the code: it went on in the same run and ran the
+  // old translation of the new code (WebContent's faults in JIT code on apple.com).
   void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, u64 value) override {
     if (op == Dynarmic::A64::InstructionCacheOperation::InvalidateByVAToPoU) {
-      invalidate(value & ~63ull, 64);
+      jit->InvalidateCacheRange(value & kTbi & ~63ull, 64);
     } else {
-      invalidate(0, 0);
+      jit->ClearCache();
     }
   }
   void AddTicks(u64) override {}
