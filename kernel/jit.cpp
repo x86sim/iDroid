@@ -40,6 +40,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <sys/syscall.h>
+#include <sys/resource.h>
+#include <dirent.h>
 #include <sys/uio.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -51,6 +53,10 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
 
 #include "avc.h"
 #include "isa_compat.h"
@@ -221,6 +227,8 @@ uint8_t g_cache_uuid[16];
 u64 g_cache_key = 0;
 thread_local u32 t_svcs __attribute__((tls_model("initial-exec"))) = 0;
 void cache_tick();
+void live_tick();
+void jit_stats();
 
 struct Cpu final : Dynarmic::A64::UserCallbacks {
   Dynarmic::A64::UserConfig cfg;
@@ -462,7 +470,11 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
       store();
       switch (exit) {
         case Exit::kSvc:
-          if (__builtin_expect(g_cache_on && ++t_svcs % 512 == 0, 0)) cache_tick();
+          if (__builtin_expect(g_cache_on && ++t_svcs % 512 == 0, 0)) {
+            cache_tick();
+            live_tick();
+            jit_stats();
+          }
           idroid_fast_svc_dispatch(th, uc);
           continue;
         case Exit::kException:
@@ -674,9 +686,162 @@ void cache_save() {
 }  // namespace
 
 namespace {
+// The shared image as the union of what every process runs (IDROID_JIT_UNION=1: on; off by default: on t3wsl
+// its image ran Settings' scroll at 27-29 fps on 5 cores against 43-44 on 3.2 with SpringBoard's alone). The image the trainer saves
+// holds the shared cache's code SpringBoard ran; every other process translated the rest of the shared cache code it
+// runs itself, each its own copy, code and metadata in its anonymous memory (about three quarters of a daemon's own
+// blocks are in the shared cache's range). So:
+//   - every process writes the descriptors of the blocks it translated itself in the shared cache's range to
+//     <image>.live/<name>.<pid> once a minute while they grow (live_tick);
+//   - the trainer, on a boot that loaded the image, reads them 3 min after its start and every 10 min after: when they
+//     add at least IDROID_JIT_UNION_MIN (4000) blocks to the image's, a native thread of its own (nice 10) translates
+//     the image's blocks and theirs in a translator of its own and writes the union as the image, for the next boot
+//     (a running process keeps the file it mapped); the files it read go.
+bool union_on() {
+  static const bool on = getenv("IDROID_JIT_UNION") && atoi(getenv("IDROID_JIT_UNION")) == 1;
+  return on;
+}
+
+void live_tick() {
+  static u64 next = 0;
+  static size_t last = 0;
+  if (!union_on() || !g_shared || !g_cache_hi) return;
+  const u64 now = coarse_now_s();
+  if (now < next) return;
+  next = now + 60;
+  const std::vector<u64> d = Dynarmic::A64::Jit::GetDynamicDescriptors(*g_shared, g_cache_lo, g_cache_hi);
+  if (d.size() < 64 || d.size() == last) return;
+  last = d.size();
+  char dir[4300], path[4400], tmp[4500], name[17] = {};
+  cache_path(dir, sizeof dir, ".live");
+  mkdir(dir, 0755);
+  prctl(PR_GET_NAME, name);
+  for (char* p = name; *p; ++p)
+    if (*p == '/' || *p == ' ') *p = '_';
+  snprintf(path, sizeof path, "%s/%s.%d", dir, name, getpid());
+  snprintf(tmp, sizeof tmp, "%s.tmp", path);
+  FILE* f = fopen(tmp, "wb");
+  if (!f) return;
+  const bool ok = fwrite(d.data(), sizeof(u64), d.size(), f) == d.size();
+  if (fclose(f) != 0 || !ok || rename(tmp, path) != 0) unlink(tmp);
+}
+
+// The translator the union is made in: it reads code and, as a running process's translator does, the memory a block's
+// translation depends on (an import stub's GOT slot, which link_import_stubs links the stub to), from this process's
+// memory, which holds the shared cache as every process does; an unreadable word reads as 0.
+template <typename T>
+T build_read(u64 a) {
+  T v{};
+  iovec l{&v, sizeof v}, r{reinterpret_cast<void*>(a & kTbi), sizeof v};
+  if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != static_cast<ssize_t>(sizeof v)) return T{};
+  return v;
+}
+struct BuildCallbacks final : Dynarmic::A64::UserCallbacks {
+  std::optional<u32> MemoryReadCode(u64 a) override { return code_word(a); }
+  uint8_t MemoryRead8(u64 a) override { return build_read<uint8_t>(a); }
+  uint16_t MemoryRead16(u64 a) override { return build_read<uint16_t>(a); }
+  u32 MemoryRead32(u64 a) override { return build_read<u32>(a); }
+  u64 MemoryRead64(u64 a) override { return build_read<u64>(a); }
+  Dynarmic::A64::Vector MemoryRead128(u64 a) override { return build_read<Dynarmic::A64::Vector>(a); }
+  void MemoryWrite8(u64, uint8_t) override {}
+  void MemoryWrite16(u64, uint16_t) override {}
+  void MemoryWrite32(u64, u32) override {}
+  void MemoryWrite64(u64, u64) override {}
+  void MemoryWrite128(u64, Dynarmic::A64::Vector) override {}
+  void InterpreterFallback(u64, size_t) override {}
+  void CallSVC(u32) override {}
+  void ExceptionRaised(u64, Dynarmic::A64::Exception) override {}
+  void AddTicks(u64) override {}
+  u64 GetTicksRemaining() override { return ~0ull; }
+  u64 GetCNTPCT() override { return arch::cntvct(); }
+};
+
+std::atomic<int> g_union_busy{0};
+
+void union_build(Dynarmic::A64::UserConfig cfg) {
+  setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
+  timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  char image[4200], dir[4300];
+  cache_path(image, sizeof image, ".bin");
+  cache_path(dir, sizeof dir, ".live");
+  std::vector<u64> order = Dynarmic::A64::Jit::ReadPersistentDescriptors(image, g_cache_uuid, g_cache_key);
+  std::unordered_set<u64> have(order.begin(), order.end());
+  const size_t old = order.size();
+  std::vector<std::string> read;
+  if (DIR* d = opendir(dir)) {
+    while (dirent* e = readdir(d)) {
+      if (e->d_name[0] == '.' || strstr(e->d_name, ".tmp")) continue;
+      std::string p = std::string(dir) + "/" + e->d_name;
+      FILE* f = fopen(p.c_str(), "rb");
+      if (!f) continue;
+      u64 v;
+      while (fread(&v, sizeof v, 1, f) == 1)
+        if (have.insert(v).second) order.push_back(v);
+      fclose(f);
+      read.push_back(p);
+    }
+    closedir(d);
+  }
+  static const long min_new = [] {
+    const char* e = getenv("IDROID_JIT_UNION_MIN");
+    return e && *e ? atol(e) : 4000;
+  }();
+  const size_t added = order.size() - old;
+  if (static_cast<long>(added) < min_new || old == 0) {
+    g_union_busy.store(0);
+    return;
+  }
+  cfg.callbacks = new BuildCallbacks;  // the translator's for its lifetime; kept (one per build)
+  cfg.shared_translations = true;
+  cfg.tpidr_el0 = nullptr;
+  cfg.tpidrro_el0 = nullptr;
+  cfg.code_cache_size = static_cast<size_t>(1536) << 20;
+  size_t bytes = 0;
+  {
+    auto sc = Dynarmic::A64::Jit::MakeSharedCode(cfg);
+    Dynarmic::A64::Jit jit(cfg, sc);
+    for (u64 d : order) jit.Pretranslate(d);
+    char tmp[4300];
+    snprintf(tmp, sizeof tmp, "%s.union.%d", image, getpid());
+    bytes = Dynarmic::A64::Jit::SavePersistentCache(*sc, tmp, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi);
+    if (!bytes || rename(tmp, image) != 0) {
+      unlink(tmp);
+      bytes = 0;
+    }
+  }
+  if (bytes)
+    for (const std::string& p : read) unlink(p.c_str());
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  logf("jit cache: union image %s: %zu blocks (%zu from %zu processes' files), %.1f MB, %.1f s", bytes ? "saved" : "not saved",
+       order.size(), added, read.size(), bytes / 1048576.0, (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+  g_union_busy.store(0);
+}
+
+void union_tick() {
+  if (!union_on() || !t_cpu) return;
+  char name[17] = {};
+  prctl(PR_GET_NAME, name);
+  static const char* trainer = getenv("IDROID_JIT_CACHE_TRAINER");
+  if (strcmp(name, trainer && *trainer ? trainer : "SpringBoard") != 0) return;
+  static u64 at = 0;
+  const u64 now = coarse_now_s();
+  if (!at) at = now + 180;
+  if (now < at) return;
+  int idle = 0;
+  if (!g_union_busy.compare_exchange_strong(idle, 1)) return;
+  at = now + 600;
+  std::thread(union_build, t_cpu->cfg).detach();
+}
+
 // The trainer (SpringBoard) saves its translations 45 s after its start, and again 2 min later.
 void cache_tick() {
-  if (g_saves.load(std::memory_order_relaxed) >= 2 || !g_shared || g_image_loaded) return;
+  if (!g_shared) return;
+  if (g_image_loaded) {
+    union_tick();
+    return;
+  }
+  if (g_saves.load(std::memory_order_relaxed) >= 2) return;
   char name[17] = {};
   prctl(PR_GET_NAME, name);
   static const char* trainer = getenv("IDROID_JIT_CACHE_TRAINER");
@@ -694,6 +859,27 @@ void cache_tick() {
   cache_save();
   g_saves.fetch_add(1);
   g_saving.store(0);
+}
+
+// IDROID_JIT_STATS=1 (debugging): once a minute at most, a process's translations in the log: the blocks it
+// translated itself, those of them in the shared cache's range (what a shared image could have served), and the
+// image's blocks it ran.
+void jit_stats() {
+  static const bool on = getenv("IDROID_JIT_STATS") && atoi(getenv("IDROID_JIT_STATS")) == 1;
+  static std::atomic<u64> next{0};
+  if (!on || !g_shared) return;
+  const u64 now = coarse_now_s();
+  u64 at = next.load(std::memory_order_relaxed);
+  if (now < at || !next.compare_exchange_strong(at, now + 60)) return;
+  const size_t all = Dynarmic::A64::Jit::GetDynamicDescriptors(*g_shared, 0, ~0ull).size();
+  const size_t in_cache =
+      g_cache_hi ? Dynarmic::A64::Jit::GetDynamicDescriptors(*g_shared, g_cache_lo, g_cache_hi).size() : 0;
+  const size_t image =
+      g_cache_hi ? Dynarmic::A64::Jit::GetUsedImageDescriptors(*g_shared, g_cache_lo, g_cache_hi).size() : 0;
+  char name[17] = {};
+  prctl(PR_GET_NAME, name);
+  logf("jit stats: %s pid %d: own blocks %zu (in the shared cache %zu), image blocks used %zu", name, getpid(), all,
+       in_cache, image);
 }
 }  // namespace
 
