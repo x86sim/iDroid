@@ -3415,10 +3415,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // MADV_FREE (5), MADV_FREE_REUSABLE (7): the contents are not needed any more (how
       // malloc gives freed pages back). Linux's MADV_FREE is the same promise: the pages
       // are dropped when memory is short, and a write before that keeps them. It takes
-      // private anonymous memory only, which is the only kind this is safe for.
+      // private anonymous memory only, which is the only kind this is safe for. Where it took
+      // the range, MADV_DONTNEED then drops the pages at once, as XNU's reusable pages leave
+      // the task's footprint at once: MADV_FREE alone keeps them in the process's memory
+      // (and its cgroup's) until the host is short, so a process kept its heap's high water
+      // (IDROID_MADV_FREE_NOW=0: MADV_FREE alone).
+      static const bool now = [] { const char* e = getenv("IDROID_MADV_FREE_NOW"); return !e || atoi(e) != 0; }();
       if ((a[2] == 5 || a[2] == 7) && a[1] && vm::range_in_guest(a[0], a[1])) {
         uint64_t plo = (a[0] + 4095) & ~4095ull, phi = (a[0] + a[1]) & ~4095ull;
-        if (plo < phi) madvise(reinterpret_cast<void*>(plo), phi - plo, 8 /*MADV_FREE*/);
+        if (plo < phi && madvise(reinterpret_cast<void*>(plo), phi - plo, 8 /*MADV_FREE*/) == 0 && now)
+          madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED);
       }
       return Sys::ok();
     }
