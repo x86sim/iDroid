@@ -10,7 +10,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include <ucontext.h>
+#include "arch.h"
 
 namespace idroid {
 struct ThreadHost;
@@ -19,7 +19,7 @@ struct ThreadHost;
 namespace idroid::trap {
 
 struct Ctx {
-  ucontext_t* uc;
+  guest_ucontext_t* uc;
   ThreadHost* th;
   uint64_t* x() { return reinterpret_cast<uint64_t*>(uc->uc_mcontext.regs); }
 };
@@ -32,7 +32,7 @@ struct Sys {
   static Sys fail(int e) { return {e, 0, 0}; }
 };
 
-void dispatch(ucontext_t* uc);
+void dispatch(guest_ucontext_t* uc);
 [[noreturn]] void guest_crashed(int sig);
 
 // The guest's memory as XNU's copyin/copyout reach it (bsd_sysctl.cpp): false where the

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "arch.h"
 #include "shm.h"
 #include "threads.h"
 
@@ -166,7 +167,7 @@ bool leave_outer_lock() {
 
 inline uint64_t ticks() {
   uint64_t t;
-  asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+  t = idroid::arch::cntvct();
   return t;
 }
 inline uint64_t tick_rate() { return commpage::host_frequency(); }
@@ -211,7 +212,7 @@ void Lock::lock() {
       }();
       uint64_t t0 = ticks();
       do {
-        asm volatile("yield");
+        idroid::arch::relax();
         v = s_.load(std::memory_order_relaxed);
       } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
       continue;

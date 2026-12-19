@@ -5,7 +5,7 @@
 #pragma once
 #include <fcntl.h>
 #include <cstdint>
-#include <ucontext.h>
+#include "arch.h"
 
 #include "trap.h"
 

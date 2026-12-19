@@ -2,7 +2,7 @@
 
 #include "isa_compat.h"
 
-#include <asm/sigcontext.h>
+#include "arch.h"
 #include <sys/auxv.h>
 #include <sys/random.h>
 #include <sys/uio.h>
@@ -31,7 +31,7 @@ std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
 std::array<uint64_t, 2> g_generic_key;
 
-fpsimd_context* fp_context(mcontext_t& m) {
+fpsimd_context* fp_context(guest_mcontext_t& m) {
   auto* p = m.__reserved;
   auto* end = p + sizeof m.__reserved;
   while (static_cast<size_t>(end - p) >= sizeof(_aarch64_ctx)) {
@@ -47,7 +47,7 @@ fpsimd_context* fp_context(mcontext_t& m) {
 
 // FJCVTZS truncates toward zero modulo 2^32. The Z flag records whether the
 // signed conversion was exact, with negative zero treated as inexact.
-bool jscvt(mcontext_t& m, uint32_t insn) {
+bool jscvt(guest_mcontext_t& m, uint32_t insn) {
   auto* fp = fp_context(m);
   if (!fp || (fp->fpcr & 3)) return false;  // Alternate FP modes (AH/FIZ).
   const uint64_t bits = fp->vregs[(insn >> 5) & 31];
@@ -96,7 +96,7 @@ uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
 }
 
 // PACGA Xd, Xn, Xm|SP.
-bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
+bool generic_pac(guest_mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
   if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
   m.pc += 4;
   return true;
@@ -158,7 +158,7 @@ bool rewritten_meanwhile(uint64_t pc) {
 // it is prepared, and XPACI and the stubs' BRAA where fwprep ran on a host without PAuth
 // (tools/fwprep/cache.go: rewriteCode); what reaches here is the LDRAA whose offset no LDR
 // takes, corecrypto, and code outside the cache (dyld, the programs).
-bool address_pac(mcontext_t& m, uint32_t insn) {
+bool address_pac(guest_mcontext_t& m, uint32_t insn) {
   const uint32_t op = insn & 0xffffe000u;
   const uint32_t unary = insn & 0xffffffe0u;
   if (op == 0xdac10000u || (op == 0xdac12000u && ((insn >> 5) & 31) == 31) ||
@@ -210,7 +210,7 @@ bool address_pac(mcontext_t& m, uint32_t insn) {
 // LDAPR{B,H}: a load-acquire, done as LDAR's stronger one. The shared cache's are LDAR
 // already where fwprep ran on a host without RCpc (tools/fwprep/cache.go); this is for the
 // rest (corecrypto, dyld, the programs).
-bool ldapr(mcontext_t& m, uint32_t insn) {
+bool ldapr(guest_mcontext_t& m, uint32_t insn) {
   const unsigned size = 1u << (insn >> 30);
   const unsigned rn = (insn >> 5) & 31;
   const unsigned rt = insn & 31;
@@ -240,7 +240,7 @@ bool ldapr(mcontext_t& m, uint32_t insn) {
 // FEAT_SHA3 (EOR3, BCAX, RAX1, XAR): Apple Silicon arm64e binaries (such as macOS
 // Installer Progress and SecurityAgent) emit these without a runtime capability check,
 // trapping with SIGILL on ARMv8.2-A CPUs like Cortex-A76/A55.
-bool sha3(mcontext_t& m, uint32_t insn) {
+bool sha3(guest_mcontext_t& m, uint32_t insn) {
   auto* fp = fp_context(m);
   if (!fp) return false;
   const unsigned rd = insn & 31;
@@ -283,7 +283,7 @@ void set_pacga_stubs(bool on) { g_pacga_stubs = on; }
 bool pacga_stubs() { return g_generic_pac && g_pacga_stubs; }
 
 void init() {
-  const unsigned long hwcap = getauxval(AT_HWCAP);
+  const unsigned long hwcap = idroid::arch::hwcap();
   g_jscvt = !(hwcap & HWCAP_JSCVT);
   g_address_pac = !(hwcap & HWCAP_PACA);
   g_generic_pac = !(hwcap & HWCAP_PACG);
@@ -304,13 +304,13 @@ void init() {
 // with the virtual one's reading, and CNTFRQ_EL0 with the host's rate.
 static uint64_t host_counter() {
   uint64_t v;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+  v = idroid::arch::cntvct();
   return v;
 }
 
 static uint64_t host_frequency() {
   uint64_t f;
-  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  f = idroid::arch::cntfrq();
   return f;
 }
 
@@ -337,7 +337,7 @@ void forget_all() {
   g_ranges.count = 0;
 }
 
-bool emulate(ucontext_t* uc) {
+bool emulate(guest_ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
   memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);

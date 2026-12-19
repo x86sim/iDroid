@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The translator backend: guest arm64 code under dynarmic, on a host of another architecture
+// (x86-64). Everything else in the kernel is the same as on an arm64 host; this file stands in
+// for entry.S and for the hardware the native build runs guest code on.
+//
+// One dynarmic Jit per guest thread, made when the thread first enters guest code. Guest memory
+// is the host's at the same addresses (fastmem with an identity mapping: the guest's address
+// space is the kernel's reservation from vm::reserve_all), so the kernel reads and writes guest
+// memory directly, as natively.
+//
+// A guest thread loops in run_loop():
+//   - its registers live in the thread's fast_uc frame (with fast_q, fast_fpsr and fast_fpcr),
+//     the one the native fast svc path fills, and are loaded into the Jit before each run and
+//     stored back after it;
+//   - `svc` ends the run (CallSVC halts the Jit), and the kernel's svc dispatcher runs on the
+//     frame (idroid_fast_svc_dispatch: the same call_enter / dispatch / call_leave as natively);
+//   - a signal for a thread in translated code halts its Jit: the signal code records it as for
+//     a thread inside the kernel, and the safepoint after the run delivers it (or stands still,
+//     for a suspend), with the frame as the guest's registers;
+//   - an undefined instruction, a breakpoint or a fault the translator cannot resolve ends the
+//     run and goes to the same handling the native SIGILL / SIGTRAP / SIGSEGV get.
+// idroid_enter_guest_regs / _state (entry.S natively) set the frame and enter the loop, or go
+// back to its top when the thread is in it already (exec, from inside a system call).
+#include "arch.h"
+
+#if IDROID_JIT
+
+#include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/interface/A64/config.h>
+#include <dynarmic/interface/exclusive_monitor.h>
+#include <dynarmic/interface/optimization_flags.h>
+
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <optional>
+
+#include "avc.h"
+#include "isa_compat.h"
+#include "log.h"
+#include "signals.h"
+#include "trap.h"
+#include "vm.h"
+
+namespace Dynarmic::Backend {
+bool IsJitCodeAddress(unsigned long host_pc);
+}
+
+extern "C" idroid::ThreadHost* idroid_thread_host_for_enter();
+
+// Fault-contained guest word access (entry.S natively): a fault between fault_lo and fault_hi
+// resumes at recover, which returns -1.
+asm(R"(
+    .text
+    .p2align 4
+    .globl idroid_guest_word_fault_lo
+    .globl idroid_guest_word_fault_hi
+    .globl idroid_guest_word_recover
+    .globl idroid_guest_store32
+    .globl idroid_guest_cas32
+    .type idroid_guest_store32, @function
+    .type idroid_guest_cas32, @function
+idroid_guest_word_fault_lo:
+idroid_guest_store32:
+    movl %esi, (%rdi)
+    xorl %eax, %eax
+    ret
+idroid_guest_cas32:
+    movl (%rsi), %eax
+    lock cmpxchgl %edx, (%rdi)
+idroid_guest_word_fault_hi:
+    jne 1f
+    movl $1, %eax
+    ret
+1:  movl %eax, (%rsi)
+    xorl %eax, %eax
+    ret
+idroid_guest_word_recover:
+    movl $-1, %eax
+    ret
+    .section .note.GNU-stack,"",@progbits
+    .text
+)");
+
+namespace idroid::avc {
+// Guest callbacks into host code (the video decoders) need the guest's own instruction set.
+int create(unsigned, void*, void**) { return -12910; }
+int create_hevc(unsigned, void*, void**) { return -12910; }
+int register_ios_hevc(unsigned, void*, void*) { return -12910; }
+int mac_create_session(void*, void*, void*, void*, void*, void*, void*) { return -12910; }
+}  // namespace idroid::avc
+
+namespace idroid::jit {
+namespace {
+
+using Dynarmic::HaltReason;
+using u64 = uint64_t;
+using u32 = uint32_t;
+
+// Data addresses ignore their top byte (TBI), as on Apple's processors.
+constexpr u64 kTbi = 0x00ffffffffffffffull;
+constexpr HaltReason kHaltSvc = HaltReason::UserDefined1;
+constexpr HaltReason kHaltAsync = HaltReason::UserDefined2;
+constexpr HaltReason kHaltCode = HaltReason::UserDefined3;
+constexpr HaltReason kHaltException = HaltReason::UserDefined4;
+
+enum class Exit : u32 { kNone, kSvc, kException };
+
+// Code invalidations of this process, applied by each thread before it next runs.
+constexpr u64 kRing = 4096;
+struct Inval {
+  u64 lo, len;
+};
+Inval g_ring[kRing];
+std::atomic<u64> g_gen{0};
+std::atomic<int> g_ring_lock{0};
+
+struct Cpu;
+// Every thread's Cpu (for halting them when code changes), under g_cpus_lock.
+constexpr int kMaxCpus = 4096;
+Cpu* g_cpus[kMaxCpus];
+std::atomic<int> g_cpus_lock{0};
+
+struct SpinHold {
+  std::atomic<int>& l;
+  explicit SpinHold(std::atomic<int>& lock) : l(lock) {
+    while (l.exchange(1, std::memory_order_acquire)) arch::relax();
+  }
+  ~SpinHold() { l.store(0, std::memory_order_release); }
+};
+
+Dynarmic::ExclusiveMonitor* monitor() {
+  static auto* m = new Dynarmic::ExclusiveMonitor(64);
+  return m;
+}
+
+std::atomic<size_t> g_next_cpu{0};
+
+thread_local u64 t_code_page __attribute__((tls_model("initial-exec"))) = ~0ull;
+
+// A code word for the translator. The first read of each page checks that it is readable, so a
+// branch to unmapped memory is the guest's fault (NoExecuteFault), not the translator's.
+std::optional<u32> code_word(u64 a) {
+  const u64 p = (a & kTbi) >> 12;
+  if (__builtin_expect(p != t_code_page, 0)) {
+    u32 w;
+    iovec l{&w, 4}, r{reinterpret_cast<void*>(a & kTbi), 4};
+    if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 4) return std::nullopt;
+    t_code_page = p;
+    return w;
+  }
+  u32 w;
+  memcpy(&w, reinterpret_cast<const void*>(a & kTbi), 4);
+  return w;
+}
+
+struct Cpu final : Dynarmic::A64::UserCallbacks {
+  Dynarmic::A64::UserConfig cfg;
+  std::unique_ptr<Dynarmic::A64::Jit> jit;
+  ThreadHost* th = nullptr;
+  u64 tpidr = 0, tpidrro = 0;
+  volatile sig_atomic_t in_run = 0;  // inside Jit::Run
+  volatile sig_atomic_t in_access = 0;  // in a memory callback (a fault there is the guest's)
+  Exit exit = Exit::kNone;
+  int exc_sig = 0, exc_code = 0;
+  u64 exc_addr = 0;
+  u64 seen_gen = 0;
+  bool looping = false;
+  sigjmp_buf top;
+  int slot = -1;
+
+  Cpu() {
+    Dynarmic::A64::UserConfig& c = cfg;
+    c.callbacks = this;
+    c.processor_id = g_next_cpu++ % 64;
+    c.global_monitor = monitor();
+    // Guest address == host address. The reservation is below 2^47.
+    c.fastmem_pointer = 0;
+    c.fastmem_address_space_bits = 47;
+    c.silently_mirror_fastmem = false;
+    c.fastmem_exclusive_access = true;
+    c.fastmem_unchecked = false;
+    // A fault in translated code goes to the kernel's fault handling first; one it does not
+    // resolve is the guest's. Either way the access itself is retried or ends the process,
+    // so the block keeps its fast path.
+    c.recompile_on_fastmem_failure = false;
+    c.recompile_on_exclusive_fastmem_failure = false;
+    c.enable_cycle_counting = false;
+    c.wall_clock_cntpct = true;
+    c.cntfrq_el0 = static_cast<u32>(arch::cntfrq());
+    c.tpidr_el0 = &tpidr;
+    c.tpidrro_el0 = &tpidrro;
+    // LDXR/STXR as compare-and-swap against the value read (QEMU's user-mode semantics),
+    // without dynarmic's process-wide monitor (a spinlock a fork could leave held).
+    c.unsafe_optimizations = true;
+    c.optimizations |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
+    // As the kernel runs arm64e code natively: the address keys off (every PAC* leaves the
+    // pointer as it is, every AUT* passes, the authenticated branches and loads are their plain
+    // forms), PACGA keyed with the kernel's own key (isa_compat.cpp, the same in every process).
+    c.ptrauth_address_keys_disabled = true;
+    c.ptrauth_address_layout = Dynarmic::A64::PAuthAddressLayout{47, false, true};
+    std::array<u64, 2> key;
+    memcpy(key.data(), isa_compat::generic_key(), sizeof key);
+    c.ptrauth_generic_key = key;
+    c.code_cache_size = 64u << 20;
+    jit = std::make_unique<Dynarmic::A64::Jit>(c);
+    seen_gen = g_gen.load(std::memory_order_acquire);
+    SpinHold h(g_cpus_lock);
+    for (int i = 0; i < kMaxCpus; ++i)
+      if (!g_cpus[i]) {
+        g_cpus[i] = this;
+        slot = i;
+        break;
+      }
+  }
+  ~Cpu() override {
+    SpinHold h(g_cpus_lock);
+    if (slot >= 0 && g_cpus[slot] == this) g_cpus[slot] = nullptr;
+  }
+
+  template <typename T>
+  T rd(u64 a) {
+    in_access = 1;
+    T v;
+    memcpy(&v, reinterpret_cast<const void*>(a & kTbi), sizeof v);
+    in_access = 0;
+    return v;
+  }
+  template <typename T>
+  void wr(u64 a, T v) {
+    in_access = 1;
+    memcpy(reinterpret_cast<void*>(a & kTbi), &v, sizeof v);
+    in_access = 0;
+  }
+  template <typename T>
+  bool cas(u64 a, T v, T expected) {
+    in_access = 1;
+    const bool ok = __atomic_compare_exchange_n(reinterpret_cast<T*>(a & kTbi), &expected, v, false,
+                                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    in_access = 0;
+    return ok;
+  }
+
+  std::optional<u32> MemoryReadCode(u64 a) override { return code_word(a); }
+  uint8_t MemoryRead8(u64 a) override { return rd<uint8_t>(a); }
+  uint16_t MemoryRead16(u64 a) override { return rd<uint16_t>(a); }
+  u32 MemoryRead32(u64 a) override { return rd<u32>(a); }
+  u64 MemoryRead64(u64 a) override { return rd<u64>(a); }
+  Dynarmic::A64::Vector MemoryRead128(u64 a) override { return rd<Dynarmic::A64::Vector>(a); }
+  void MemoryWrite8(u64 a, uint8_t v) override { wr(a, v); }
+  void MemoryWrite16(u64 a, uint16_t v) override { wr(a, v); }
+  void MemoryWrite32(u64 a, u32 v) override { wr(a, v); }
+  void MemoryWrite64(u64 a, u64 v) override { wr(a, v); }
+  void MemoryWrite128(u64 a, Dynarmic::A64::Vector v) override { wr(a, v); }
+  bool MemoryWriteExclusive8(u64 a, uint8_t v, uint8_t e) override { return cas(a, v, e); }
+  bool MemoryWriteExclusive16(u64 a, uint16_t v, uint16_t e) override { return cas(a, v, e); }
+  bool MemoryWriteExclusive32(u64 a, u32 v, u32 e) override { return cas(a, v, e); }
+  bool MemoryWriteExclusive64(u64 a, u64 v, u64 e) override { return cas(a, v, e); }
+  bool MemoryWriteExclusive128(u64 a, Dynarmic::A64::Vector v, Dynarmic::A64::Vector e) override {
+    unsigned __int128 ev = (static_cast<unsigned __int128>(e[1]) << 64) | e[0];
+    unsigned __int128 nv = (static_cast<unsigned __int128>(v[1]) << 64) | v[0];
+    return cas(a, nv, ev);
+  }
+
+  void stop(Exit why, HaltReason hr) {
+    exit = why;
+    jit->HaltExecution(hr);
+  }
+
+  // An instruction the translator leaves to its interpreter: the kernel's software forms
+  // (isa_compat.cpp, Apple's system registers) take it, as natively they take its SIGILL.
+  void InterpreterFallback(u64 pc, size_t) override {
+    jit->SetPC(pc);
+    exc_sig = SIGILL;
+    exc_code = ILL_ILLOPC;
+    exc_addr = pc;
+    stop(Exit::kException, kHaltException);
+  }
+  void CallSVC(u32) override { stop(Exit::kSvc, kHaltSvc); }
+  void ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) override {
+    using E = Dynarmic::A64::Exception;
+    jit->SetPC(pc);
+    exc_addr = pc;
+    switch (e) {
+      case E::Breakpoint:
+        exc_sig = SIGTRAP;
+        exc_code = TRAP_BRKPT;
+        break;
+      case E::NoExecuteFault:
+        exc_sig = SIGSEGV;
+        exc_code = SEGV_ACCERR;
+        break;
+      case E::WaitForInterrupt:
+      case E::WaitForEvent:
+      case E::SendEvent:
+      case E::SendEventLocal:
+      case E::Yield:
+        jit->SetPC(pc + 4);
+        return;
+      default:
+        exc_sig = SIGILL;
+        exc_code = ILL_ILLOPC;
+        break;
+    }
+    stop(Exit::kException, kHaltException);
+  }
+  void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, u64 value) override {
+    if (op == Dynarmic::A64::InstructionCacheOperation::InvalidateByVAToPoU) {
+      invalidate(value & ~63ull, 64);
+    } else {
+      invalidate(0, 0);
+    }
+  }
+  void AddTicks(u64) override {}
+  u64 GetTicksRemaining() override { return ~0ull; }
+  u64 GetCNTPCT() override { return arch::cntvct(); }
+
+  // The guest's registers: the thread's fast_uc frame (and fast_q, fast_fpsr, fast_fpcr).
+  void load() {
+    auto& m = th->fast_uc.uc_mcontext;
+    std::array<u64, 31> r;
+    memcpy(r.data(), m.regs, sizeof r);
+    jit->SetRegisters(r);
+    jit->SetSP(m.sp);
+    jit->SetPC(m.pc);
+    jit->SetPstate(static_cast<u32>(m.pstate) & 0xf0000000u);
+    std::array<Dynarmic::A64::Vector, 32> v;
+    memcpy(v.data(), th->fast_q, sizeof v);
+    jit->SetVectors(v);
+    jit->SetFpcr(th->fast_fpcr);
+    jit->SetFpsr(th->fast_fpsr);
+    tpidrro = th->tsd;
+  }
+  void store() {
+    auto& m = th->fast_uc.uc_mcontext;
+    const auto r = jit->GetRegisters();
+    memcpy(m.regs, r.data(), sizeof r);
+    m.sp = jit->GetSP();
+    m.pc = jit->GetPC();
+    m.pstate = jit->GetPstate() & 0xf0000000u;
+    const auto v = jit->GetVectors();
+    memcpy(th->fast_q, v.data(), sizeof v);
+    th->fast_fpcr = jit->GetFpcr();
+    th->fast_fpsr = jit->GetFpsr();
+  }
+
+  void sync_code() {
+    const u64 gen = g_gen.load(std::memory_order_acquire);
+    if (gen == seen_gen) return;
+    if (gen - seen_gen > kRing / 2) {
+      jit->ClearCache();
+    } else {
+      for (u64 g = seen_gen; g < gen; ++g) {
+        const Inval e = g_ring[g % kRing];
+        if (!e.len || e.len >= (1ull << 36)) {
+          jit->ClearCache();
+          break;
+        }
+        jit->InvalidateCacheRange(e.lo, e.len);
+      }
+    }
+    seen_gen = gen;
+  }
+
+  [[noreturn]] void run_loop() {
+    sigsetjmp(top, 0);
+    looping = true;
+    guest_ucontext_t* uc = &th->fast_uc;
+    for (;;) {
+      sync_code();
+      load();
+      exit = Exit::kNone;
+      in_run = 1;
+      jit->Run();
+      in_run = 0;
+      store();
+      switch (exit) {
+        case Exit::kSvc:
+          idroid_fast_svc_dispatch(th, uc);
+          continue;
+        case Exit::kException:
+          idroid_jit_exception(exc_sig, exc_code, exc_addr, uc);
+          break;
+        case Exit::kNone:
+          break;
+      }
+      idroid_jit_safepoint(th, uc);
+    }
+  }
+};
+
+thread_local Cpu* t_cpu __attribute__((tls_model("initial-exec"))) = nullptr;
+thread_local struct Owner {
+  ~Owner() {
+    Cpu* c = t_cpu;
+    t_cpu = nullptr;
+    delete c;
+  }
+} t_owner;
+
+[[noreturn]] void enter(ThreadHost* th) {
+  Cpu* c = t_cpu;
+  if (c && c->looping) {
+    c->th = th;
+    siglongjmp(c->top, 1);
+  }
+  if (!c) {
+    (void)&t_owner;
+    c = new Cpu();
+    t_cpu = c;
+  }
+  c->th = th;
+  c->run_loop();
+}
+
+struct sigaction g_dynarmic_segv, g_dynarmic_bus;
+thread_local int t_chained __attribute__((tls_model("initial-exec"))) = 0;
+
+// A fault in a memory callback, or one translated code cannot have resolved: the guest's.
+[[noreturn]] void guest_fault(Cpu* c, int sig, siginfo_t* si) {
+  c->in_access = 0;
+  c->in_run = 0;
+  c->store();
+  // The exact instruction is not known inside a block: the report has the block's pc.
+  idroid_jit_exception(sig, 0, reinterpret_cast<u64>(si->si_addr), &c->th->fast_uc);
+  logf("ikernel: guest fault in translated code could not be resumed");
+  trap::guest_crashed(sig);
+}
+
+[[noreturn]] void host_fault(int sig, siginfo_t* si, ucontext_t* hc) {
+  const auto& g = hc->uc_mcontext.gregs;
+  logf("ikernel: host fault signal %d code %d rip %#llx addr %#llx rsp %#llx", sig, si->si_code,
+       (unsigned long long)g[REG_RIP], (unsigned long long)reinterpret_cast<u64>(si->si_addr),
+       (unsigned long long)g[REG_RSP]);
+  u64 fp = g[REG_RBP];
+  for (int i = 0; i < 16 && fp && !(fp & 7); ++i) {
+    u64 f[2];
+    iovec l{f, 16}, r{reinterpret_cast<void*>(fp), 16};
+    if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 16) break;
+    logf("  host frame %d %#llx", i, (unsigned long long)f[1]);
+    if (f[0] <= fp) break;
+    fp = f[0];
+  }
+  if (Cpu* c = t_cpu) {
+    logf("  guest pc %#llx lr %#llx sp %#llx (in run %d, in access %d)", (unsigned long long)c->jit->GetPC(),
+         (unsigned long long)c->jit->GetRegister(30), (unsigned long long)c->jit->GetSP(), (int)c->in_run,
+         (int)c->in_access);
+  }
+  signal(sig, SIG_DFL);
+  sigset_t s;
+  sigemptyset(&s);
+  sigaddset(&s, sig);
+  pthread_sigmask(SIG_UNBLOCK, &s, nullptr);
+  raise(sig);
+  _exit(128 + sig);
+}
+
+}  // namespace
+
+void invalidate(uint64_t addr, uint64_t len) {
+  {
+    SpinHold h(g_ring_lock);
+    const u64 g = g_gen.load(std::memory_order_relaxed);
+    g_ring[g % kRing] = {addr, len};
+    g_gen.store(g + 1, std::memory_order_release);
+  }
+  // Code written in place (or an exec): threads in translated code leave it now.
+  SpinHold h(g_cpus_lock);
+  for (Cpu* c : g_cpus)
+    if (c && c != t_cpu && c->in_run) c->jit->HaltExecution(kHaltCode);
+}
+
+// Guest mappings changed: their old translations go (by each thread before it next runs).
+void note_mapping(uint64_t addr, uint64_t len) {
+  if (!len || addr >= vm::guest_hi() || addr + len <= vm::kGuestLo) return;
+  SpinHold h(g_ring_lock);
+  const u64 g = g_gen.load(std::memory_order_relaxed);
+  g_ring[g % kRing] = {addr, len};
+  g_gen.store(g + 1, std::memory_order_release);
+}
+
+}  // namespace idroid::jit
+
+using idroid::guest_ucontext_t;
+using idroid::ThreadHost;
+using idroid::jit::Cpu;
+using idroid::jit::t_cpu;
+
+// regs: x0..x7, sp, pc, x18
+extern "C" void idroid_enter_guest_regs(const uint64_t* regs) {
+  ThreadHost* th = idroid_thread_host_for_enter();
+  auto& m = th->fast_uc.uc_mcontext;
+  memset(m.regs, 0, sizeof m.regs);
+  for (int i = 0; i < 8; ++i) m.regs[i] = regs[i];
+  m.sp = regs[8];
+  m.pc = regs[9];
+  m.regs[18] = regs[10];
+  m.pstate = 0;
+  memset(th->fast_q, 0, sizeof th->fast_q);
+  th->fast_fpsr = 0;
+  th->fast_fpcr = 0;
+  idroid::jit::enter(th);
+}
+
+// state: arm_thread_state64 (x0..x28, fp, lr, sp, pc, cpsr)
+extern "C" void idroid_enter_guest_state(const uint64_t* s) {
+  ThreadHost* th = idroid_thread_host_for_enter();
+  auto& m = th->fast_uc.uc_mcontext;
+  for (int i = 0; i < 29; ++i) m.regs[i] = s[i];
+  m.regs[29] = s[29];
+  m.regs[30] = s[30];
+  m.sp = s[31];
+  m.pc = s[32];
+  m.regs[16] = m.pc;  // natively x16 carries the branch to pc
+  uint32_t cpsr;
+  memcpy(&cpsr, reinterpret_cast<const uint8_t*>(s) + 264, 4);
+  m.pstate = cpsr & 0xf0000000u;
+  memset(th->fast_q, 0, sizeof th->fast_q);
+  th->fast_fpsr = 0;
+  th->fast_fpcr = 0;
+  idroid::jit::enter(th);
+}
+
+// Every signal the kernel takes (installed where natively entry.S's idroid_signal_entry is).
+extern "C" void idroid_signal_entry(int sig, siginfo_t* si, void* ctx) {
+  auto* hc = static_cast<ucontext_t*>(ctx);
+  const uint64_t rip = static_cast<uint64_t>(hc->uc_mcontext.gregs[REG_RIP]);
+  const int saved_errno = errno;
+  Cpu* c = t_cpu;
+  if ((sig == SIGSEGV || sig == SIGBUS) && si->si_code > 0) {
+    const uint64_t a = reinterpret_cast<uint64_t>(si->si_addr);
+    if (idroid_jit_resolve_fault(sig, si->si_code, rip, a)) {
+      errno = saved_errno;
+      return;
+    }
+    if (rip >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
+        rip < reinterpret_cast<uint64_t>(idroid_guest_word_fault_hi)) {
+      hc->uc_mcontext.gregs[REG_RIP] = reinterpret_cast<greg_t>(idroid_guest_word_recover);
+      errno = saved_errno;
+      return;
+    }
+    if (c && c->in_access) idroid::jit::guest_fault(c, sig, si);
+    // Translated code's own accesses: dynarmic sends them to the memory callbacks, which
+    // fault again in host code (above) if the guest's address is bad.
+    if (!idroid::jit::t_chained && Dynarmic::Backend::IsJitCodeAddress(rip)) {
+      struct sigaction& d = sig == SIGSEGV ? idroid::jit::g_dynarmic_segv : idroid::jit::g_dynarmic_bus;
+      if (d.sa_flags & SA_SIGINFO && d.sa_sigaction) {
+        idroid::jit::t_chained = 1;
+        d.sa_sigaction(sig, si, ctx);
+        idroid::jit::t_chained = 0;
+        errno = saved_errno;
+        return;
+      }
+    }
+    idroid::jit::host_fault(sig, si, hc);
+  }
+  if ((sig == SIGILL || sig == SIGTRAP || sig == SIGFPE || sig == SIGSYS) && si->si_code > 0)
+    idroid::jit::host_fault(sig, si, hc);
+  // Asynchronous: recorded as for a thread outside guest code (its fast_uc frame is not
+  // current while it runs translated code); the safepoint after the run delivers it.
+  guest_ucontext_t outside;
+  memset(&outside.uc_mcontext, 0, offsetof(idroid::guest_mcontext_t, __reserved));
+  idroid_signal_dispatch(sig, si, &outside);
+  if (c && c->in_run) c->jit->HaltExecution(idroid::jit::kHaltAsync);
+  errno = saved_errno;
+}
+
+extern "C" void idroid_jit_init() {
+  using namespace idroid::jit;
+  // dynarmic installs its fault handler with its first Jit: make one now, then put the
+  // kernel's handler in front of it (translated code's faults are chained to dynarmic's).
+  { Cpu probe; }
+  struct sigaction sa{};
+  sa.sa_sigaction = idroid_signal_entry;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+  sigemptyset(&sa.sa_mask);
+  if (sigaction(SIGSEGV, &sa, &g_dynarmic_segv) != 0 || sigaction(SIGBUS, &sa, &g_dynarmic_bus) != 0)
+    idroid::fatal("jit: sigaction");
+  if (g_dynarmic_segv.sa_sigaction == idroid_signal_entry) g_dynarmic_segv = {};
+  if (g_dynarmic_bus.sa_sigaction == idroid_signal_entry) g_dynarmic_bus = {};
+  // In a forked child only the forking thread is left: the others' Cpus are not.
+  pthread_atfork(nullptr, nullptr, [] {
+    g_ring_lock.store(0);
+    g_cpus_lock.store(0);
+    for (Cpu*& p : g_cpus)
+      if (p != t_cpu) p = nullptr;
+  });
+}
+
+// Host mappings of guest memory, wrapped (-Wl,--wrap): a change drops the translations of
+// the range.
+extern "C" {
+void* __real_mmap(void* a, size_t len, int prot, int flags, int fd, off_t off);
+int __real_munmap(void* a, size_t len);
+int __real_mprotect(void* a, size_t len, int prot);
+void* __real_mremap(void* old, size_t old_len, size_t new_len, int flags, ...);
+
+void* __wrap_mmap(void* a, size_t len, int prot, int flags, int fd, off_t off) {
+  void* r = __real_mmap(a, len, prot, flags, fd, off);
+  if (r != MAP_FAILED) idroid::jit::note_mapping(reinterpret_cast<uint64_t>(r), len);
+  return r;
+}
+int __wrap_munmap(void* a, size_t len) {
+  int r = __real_munmap(a, len);
+  if (r == 0) idroid::jit::note_mapping(reinterpret_cast<uint64_t>(a), len);
+  return r;
+}
+int __wrap_mprotect(void* a, size_t len, int prot) {
+  int r = __real_mprotect(a, len, prot);
+  if (r == 0 && (prot & PROT_EXEC)) idroid::jit::note_mapping(reinterpret_cast<uint64_t>(a), len);
+  return r;
+}
+void* __wrap_mremap(void* old, size_t old_len, size_t new_len, int flags, ...) {
+  void* want = nullptr;
+  if (flags & MREMAP_FIXED) {
+    va_list ap;
+    va_start(ap, flags);
+    want = va_arg(ap, void*);
+    va_end(ap);
+  }
+  void* r = __real_mremap(old, old_len, new_len, flags, want);
+  if (r != MAP_FAILED) {
+    idroid::jit::note_mapping(reinterpret_cast<uint64_t>(old), old_len);
+    idroid::jit::note_mapping(reinterpret_cast<uint64_t>(r), new_len);
+  }
+  return r;
+}
+}
+
+#endif  // IDROID_JIT

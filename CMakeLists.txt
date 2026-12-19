@@ -3,20 +3,41 @@
 cmake_minimum_required(VERSION 3.22)
 project(idroid LANGUAGES CXX ASM)
 
-# Android arm64 only: configure with the NDK toolchain (scripts/build.sh).
+# Android arm64 (the NDK toolchain: scripts/build.sh) and arm64 Linux run guest code natively.
+# Any other host (x86-64 Linux) runs it under the dynarmic translator: kernel/jit.cpp, with
+# IDROID_DYNARMIC naming a dynarmic source tree with the A64 frontend (arm64e pointer
+# authentication with the keys off, as x86sim's fork has it).
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  set(IDROID_JIT OFF)
+else()
+  set(IDROID_JIT ON)
+  set(IDROID_DYNARMIC "${CMAKE_CURRENT_SOURCE_DIR}/work/src/dynarmic" CACHE PATH "dynarmic source tree")
+  set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
+  set(DYNARMIC_FRONTENDS A64 CACHE STRING "" FORCE)
+  set(DYNARMIC_USE_BUNDLED_EXTERNALS ON CACHE BOOL "" FORCE)
+  set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+  # Before the kernel's own compile options: dynarmic keeps its own.
+  add_subdirectory(${IDROID_DYNARMIC} dynarmic EXCLUDE_FROM_ALL)
+endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
                     -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 
-# Guest callbacks execute host text with the guest's TLS and reserved x18.
-# Atomic operations must not call host runtime dispatch helpers either.
-set_source_files_properties(kernel/avc.cpp PROPERTIES COMPILE_OPTIONS "-ffixed-x18;-mno-outline-atomics")
+if(IDROID_JIT)
+  set(IDROID_BACKEND kernel/jit.cpp)
+else()
+  # Guest callbacks execute host text with the guest's TLS and reserved x18.
+  # Atomic operations must not call host runtime dispatch helpers either.
+  set_source_files_properties(kernel/avc.cpp PROPERTIES COMPILE_OPTIONS "-ffixed-x18;-mno-outline-atomics")
+  set(IDROID_BACKEND kernel/avc.cpp kernel/entry.S)
+endif()
 
 add_executable(ikernel
   kernel/main.cpp
-  kernel/avc.cpp
+  ${IDROID_BACKEND}
   kernel/log.cpp
   kernel/darwin.cpp
   kernel/diskimage.cpp
@@ -31,7 +52,6 @@ add_executable(ikernel
   kernel/identity.cpp
   kernel/signals.cpp
   kernel/isa_compat.cpp
-  kernel/entry.S
   kernel/trap.cpp
   kernel/bsd.cpp
   kernel/bsd_aio.cpp
@@ -69,3 +89,10 @@ add_executable(ikernel
 )
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
+if(IDROID_JIT)
+  target_link_libraries(ikernel PRIVATE dynarmic)
+  # LDXP/STXP and CASP: 16-byte compare-and-swap (cmpxchg16b).
+  set_source_files_properties(kernel/jit.cpp PROPERTIES COMPILE_OPTIONS "-mcx16")
+  # Host mappings of guest memory drop the translations of what they replace (jit.cpp).
+  target_link_options(ikernel PRIVATE -Wl,--wrap=mmap -Wl,--wrap=munmap -Wl,--wrap=mprotect -Wl,--wrap=mremap)
+endif()

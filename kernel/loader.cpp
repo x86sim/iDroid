@@ -438,6 +438,9 @@ uint64_t alloc_trampoline_near(uint64_t lo, uint64_t hi, uint64_t len, uint64_t 
 //   +0x20..      : N * 16-byte per-site thunks (mrs x17,tpidr_el0; str x16,[x17,#72]; movz x16,#i; b +0)
 //   +pc_table_off: N * 8-byte return PCs (sites[i] + 4)
 bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<uint64_t>& sites) {
+  // Under the translator a guest `svc` leaves translated code by itself, as cheaply as
+  // a trampoline would, and guest code cannot branch into host code: no trampolines.
+  if (IDROID_JIT) return false;
   if (sites.empty() || sites.size() > 65535) return false;
   uint64_t pc_table_off = 0x20 + sites.size() * 16;
   uint64_t need = pc_table_off + sites.size() * 8;
@@ -451,8 +454,8 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   constexpr uint32_t kOffTmp15 = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, tmp_x15));
   constexpr uint32_t kOffTmp16 = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, tmp_x16));
   constexpr uint32_t kOffFastPc = static_cast<uint32_t>(__builtin_offsetof(ThreadHost, fast_uc) +
-                                                        __builtin_offsetof(ucontext_t, uc_mcontext) +
-                                                        __builtin_offsetof(mcontext_t, pc));
+                                                        __builtin_offsetof(guest_ucontext_t, uc_mcontext) +
+                                                        __builtin_offsetof(guest_mcontext_t, pc));
   uint32_t imm_adr = static_cast<uint32_t>(pc_table_off - 4);
   w[0] = 0xF9000000u | ((kOffTmp15 / 8) << 10) | (17u << 5) | 15u;  // str x15, [x17, #TH_TMP15]
   w[1] = 0x10000000u | ((imm_adr & 3u) << 29) | (((imm_adr >> 2) & 0x7FFFFu) << 5) | 15u;  // adr x15, pc_table

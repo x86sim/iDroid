@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "arch.h"
 #include "commpage.h"
 
 #include <cerrno>
@@ -10,13 +11,13 @@ namespace {
 
 uint64_t cntfrq() {
   uint64_t f;
-  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  f = idroid::arch::cntfrq();
   return f;
 }
 
 uint64_t cntvct() {
   uint64_t v;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+  v = idroid::arch::cntvct();
   return v;
 }
 

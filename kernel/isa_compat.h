@@ -6,6 +6,8 @@
 
 #include <cstdint>
 
+#include "arch.h"
+
 namespace idroid::isa_compat {
 
 void init();
@@ -16,7 +18,7 @@ bool emulates_generic_pac();
 const uint64_t* generic_key();
 void set_pacga_stubs(bool on);
 bool pacga_stubs();
-bool emulate(ucontext_t* uc);
+bool emulate(guest_ucontext_t* uc);
 
 // Code outside the shared cache: an image whose header was mapped at `header` with the `len` bytes
 // of its file after it, executable and private to this process. Its pages lose the instructions

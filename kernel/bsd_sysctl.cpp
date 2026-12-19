@@ -15,6 +15,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "arch.h"
 #include "bluetooth.h"
 #include "commpage.h"
 #include "cpu_topo.h"
@@ -59,8 +60,8 @@ struct Entry {
 };
 
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
-int hwcap(unsigned long bit) { return (getauxval(AT_HWCAP) & bit) != 0 ? 1 : 0; }
-int hwcap2(unsigned long bit) { return (getauxval(AT_HWCAP2) & bit) != 0 ? 1 : 0; }
+int hwcap(unsigned long bit) { return (idroid::arch::hwcap() & bit) != 0 ? 1 : 0; }
+int hwcap2(unsigned long bit) { return (idroid::arch::hwcap2() & bit) != 0 ? 1 : 0; }
 int64_t memsize() {
   struct sysinfo si;
   sysinfo(&si);

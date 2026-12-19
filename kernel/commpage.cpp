@@ -13,6 +13,7 @@
 #include <ctime>
 #include <initializer_list>
 
+#include "arch.h"
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "log.h"
@@ -35,7 +36,7 @@ void put(uint8_t* page, uint32_t off, T v) {
 
 uint64_t cntvct() {
   uint64_t v;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+  v = idroid::arch::cntvct();
   return v;
 }
 
@@ -69,7 +70,7 @@ Shared* g_shared = nullptr;
 
 // Host HWCAPs -> Darwin cpu_capabilities64.
 uint64_t capabilities(int ncpu) {
-  unsigned long hw = getauxval(AT_HWCAP), hw2 = getauxval(AT_HWCAP2);
+  unsigned long hw = idroid::arch::hwcap(), hw2 = idroid::arch::hwcap2();
   uint64_t c = 0x100 /*AdvSIMD*/ | 0x400 /*Vfp*/ | 0x1000 /*Event*/ | 0x2000 /*FMA*/ |
                0x20 /*Cache64*/ | 0x80 /*FastThreadLocalStorage*/ | 0x800 /*UCNormalMemory*/;
   c |= static_cast<uint64_t>(ncpu & 0xFF) << 16;
@@ -122,7 +123,7 @@ void update_fast_time(bool allow) {
 void quiescent_tick() {
   const auto now = [] {
     uint64_t v;
-    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    v = idroid::arch::cntvct();
     return v;
   };
   auto& counter = *reinterpret_cast<std::atomic<uint64_t>*>(g_shared->page + kQuiescentCounter);

@@ -4,7 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <pthread.h>
-#include <ucontext.h>
+#include "arch.h"
 
 namespace idroid {
 
@@ -24,7 +24,7 @@ struct ThreadHost {
   int32_t host_tid;     // +40
   int32_t in_handler;   // +44
   uint64_t host_tpidr;  // +48: bionic's TLS (entry.S)
-  ucontext_t* in_call;  // +56: the guest's registers while the thread is in a system call, else null
+  guest_ucontext_t* in_call;  // +56: the guest's registers while the thread is in a system call, else null
   uint64_t tmp_x15;     // +64: fast-svc scratch for guest x15 (entry.S / trampoline)
   uint64_t tmp_x16;     // +72: fast-svc scratch for guest x16 (entry.S / trampoline)
   uint32_t pending_sigs;   // +80: per-thread pending Darwin signals (checked in entry.S)
@@ -32,11 +32,11 @@ struct ThreadHost {
   int32_t suspend_count;   // +88: Mach thread_suspend outstanding count (checked in entry.S)
   uint32_t traps;          // +92: how many it has made (trap.cpp: when to look at the quiescent counter)
   alignas(16) uint64_t fast_q[64];  // +96: saved guest q0..q31 (512 bytes)
-  alignas(16) ucontext_t fast_uc;   // +608: guest register frame for userspace fast svc
+  alignas(16) guest_ucontext_t fast_uc;   // +608: guest register frame for userspace fast svc
   // Mach thread_suspend completion state from another thread of the process: whether the
   // thread stands still for suspends, with the guest registers it stands with. Futex words.
   int32_t stopped;
-  ucontext_t* stopped_uc;
+  guest_ucontext_t* stopped_uc;
   int32_t call_state;  // 1 in a system call, 2 once a suspender took the call's registers
   // Per-thread guest POSIX signal state (Darwin 32-bit signal masks, bit dsig-1).
   uint32_t sigsuspend_restore_mask;
@@ -79,11 +79,11 @@ static_assert(__builtin_offsetof(ThreadHost, suspend_count) == 88);
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 96);
 static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 608);
 static_assert(__builtin_offsetof(ThreadHost, fast_fpsr) == 5264);
-static_assert(__builtin_offsetof(ucontext_t, uc_mcontext) == 176);
-static_assert(__builtin_offsetof(mcontext_t, regs) == 8);
-static_assert(__builtin_offsetof(mcontext_t, sp) == 256);
-static_assert(__builtin_offsetof(mcontext_t, pc) == 264);
-static_assert(__builtin_offsetof(mcontext_t, pstate) == 272);
+static_assert(__builtin_offsetof(guest_ucontext_t, uc_mcontext) == 176);
+static_assert(__builtin_offsetof(guest_mcontext_t, regs) == 8);
+static_assert(__builtin_offsetof(guest_mcontext_t, sp) == 256);
+static_assert(__builtin_offsetof(guest_mcontext_t, pc) == 264);
+static_assert(__builtin_offsetof(guest_mcontext_t, pstate) == 272);
 static_assert(sizeof(ThreadHost) <= ThreadHost::kAltStackOffset);
 
 // Sets up the calling host thread to run guest code: alternate stack with its
@@ -146,16 +146,16 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 // and THREAD_EXTENDED_INFO priorities are fixed timeshare defaults (31/31/63).
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
 void set_dispatchqueue_offset(uint64_t off);
-bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd);
+bool try_heal_zero_x18_tsd_fault(guest_ucontext_t* uc, uint64_t faddr, uint64_t tsd);
 // Where a system call returns to guest code: stops there while the thread is suspended.
-void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
+void stop_if_suspended(ThreadHost* th, guest_ucontext_t* uc);
 
 // Guest POSIX signal disposition, mask, sigsuspend, sigaltstack, and sigreturn.
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr);
 int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_addr);
 int guest_sigsuspend(ThreadHost* th, uint32_t dmask);
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr);
-bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
+bool guest_sigreturn(ThreadHost* th, guest_ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
 bool guest_signal_is_caught(int dsig);
 bool guest_signal_has_pending(ThreadHost* th);
 bool guest_sigchld_autoreap();
@@ -204,3 +204,18 @@ extern "C" int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t d
 extern "C" char idroid_guest_word_fault_lo[];
 extern "C" char idroid_guest_word_fault_hi[];
 extern "C" char idroid_guest_word_recover[];
+
+#if IDROID_JIT
+// The translator backend (kernel/jit.cpp) and its hooks into the signal code.
+extern "C" void idroid_jit_init();
+extern "C" void idroid_jit_safepoint(idroid::ThreadHost* th, idroid::guest_ucontext_t* uc);
+extern "C" void idroid_jit_exception(int sig, int code, uint64_t addr, idroid::guest_ucontext_t* uc);
+extern "C" bool idroid_jit_resolve_fault(int sig, int code, uint64_t pc, uint64_t addr);
+extern "C" void idroid_fast_svc_dispatch(idroid::ThreadHost* th, idroid::guest_ucontext_t* uc);
+extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx);
+namespace idroid::jit {
+// Guest code at [addr, addr + len) may have changed: translations of it are dropped (in every
+// thread of this process, before it next runs guest code). len 0: all of them (exec).
+void invalidate(uint64_t addr, uint64_t len);
+}  // namespace idroid::jit
+#endif

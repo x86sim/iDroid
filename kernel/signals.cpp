@@ -2,7 +2,7 @@
 
 #include "signals.h"
 
-#include <asm/sigcontext.h>
+#include "arch.h"
 #include <climits>
 #include <cstdio>
 #include <cstdint>
@@ -101,7 +101,24 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
     if (lsig > 0) sigaddset(&set, lsig);
   }
   pthread_sigmask(SIG_BLOCK, &set, &old);
+#if IDROID_JIT
+  // Under the translator a guest thread's host stack carries the translator and every system
+  // call (natively they run on the guest's stack and the 256 KiB signal stack): give each
+  // thread at least 4 MiB of it (address space; what is touched is what is used).
+  pthread_attr_t own;
+  if (attr) {
+    own = *attr;
+  } else {
+    pthread_attr_init(&own);
+  }
+  size_t stack = 0;
+  pthread_attr_getstacksize(&own, &stack);
+  if (stack < (4u << 20)) pthread_attr_setstacksize(&own, 4u << 20);
+  int r = pthread_create(t, &own, main, arg);
+  if (!attr) pthread_attr_destroy(&own);
+#else
   int r = pthread_create(t, attr, main, arg);
+#endif
   pthread_sigmask(SIG_SETMASK, &old, nullptr);
   return r;
 }
@@ -234,7 +251,7 @@ int32_t load(const int32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
 // Stands still with the guest registers `uc` while the thread is suspended. Where it would
 // stand, a thread thread_terminate asked to end ends (the request is taken here, so the caller
 // can no longer take it back).
-void park(ThreadHost* th, ucontext_t* uc) {
+void park(ThreadHost* th, guest_ucontext_t* uc) {
   int saved = errno;
   for (;;) {
     int32_t asked = 1;
@@ -367,7 +384,7 @@ struct SigActHold {
   ~SigActHold() { g_sigact_lock.store(0, std::memory_order_release); }
 };
 
-fpsimd_context* find_fpsimd(mcontext_t& m) {
+fpsimd_context* find_fpsimd(guest_mcontext_t& m) {
   auto* p = m.__reserved;
   auto* end = p + sizeof m.__reserved;
   while (static_cast<size_t>(end - p) >= sizeof(_aarch64_ctx)) {
@@ -415,7 +432,7 @@ void apply_darwin_mask_to_sigset(uint32_t dmask, sigset_t* set) {
   }
 }
 
-bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const GuestSigAction& act,
+bool deliver_guest_signal_frame(ThreadHost* th, guest_ucontext_t* uc, int dsig, const GuestSigAction& act,
                                 const siginfo_t* lsi, int32_t sender_pid, uint32_t saved_dmask,
                                 bool from_host_signal) {
   if (act.handler <= 1 || !act.tramp || !vm::in_guest(act.tramp)) return false;
@@ -462,11 +479,16 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
 
   if (th && uc == &th->fast_uc) {
     memcpy(frame.mc.ns.v, th->fast_q, sizeof frame.mc.ns.v);
+#if IDROID_JIT
+    frame.mc.ns.fpsr = th->fast_fpsr;
+    frame.mc.ns.fpcr = th->fast_fpcr;
+#else
     uint64_t fpsr = 0, fpcr = 0;
     asm volatile("mrs %0, fpsr" : "=r"(fpsr));
     asm volatile("mrs %0, fpcr" : "=r"(fpcr));
     frame.mc.ns.fpsr = static_cast<uint32_t>(fpsr);
     frame.mc.ns.fpcr = static_cast<uint32_t>(fpcr);
+#endif
   } else if (fpsimd_context* fp = find_fpsimd(m)) {
     memcpy(frame.mc.ns.v, fp->vregs, sizeof frame.mc.ns.v);
     frame.mc.ns.fpsr = fp->fpsr;
@@ -502,7 +524,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
   return true;
 }
 
-__attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucontext_t* uc) {
+__attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, guest_ucontext_t* uc) {
   if (__atomic_exchange_n(&g_need_reap_children, 0, __ATOMIC_ACQ_REL) ||
       (g_sigchld_autoreap.load(std::memory_order_acquire) &&
        !g_sigchld_caught.load(std::memory_order_acquire) && proc::take_child_exited())) {
@@ -568,12 +590,12 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
 // The system call a thread is in: entered, and left (where it stops if suspended meanwhile).
 // call_state is 1 in a call, 2 once a suspender has taken the call's registers as the
 // thread's (the thread is then stopped without a signal, which would interrupt the call).
-inline void call_enter(ThreadHost* th, ucontext_t* uc) {
+inline void call_enter(ThreadHost* th, guest_ucontext_t* uc) {
   th->in_call = uc;
   __atomic_store_n(&th->call_state, 1, __ATOMIC_SEQ_CST);
 }
 
-inline void call_leave(ThreadHost* th, ucontext_t* uc) {
+inline void call_leave(ThreadHost* th, guest_ucontext_t* uc) {
   int32_t was = __atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST);
   if (__builtin_expect(was == 2 || load(&th->suspend_count) > 0, 0)) park(th, uc);
   th->in_call = nullptr;
@@ -590,7 +612,7 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
 
 }  // namespace
 
-void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
+void stop_if_suspended(ThreadHost* th, guest_ucontext_t* uc) {
   if (load(&th->suspend_count) > 0 || load(&th->terminating)) park(th, uc);
 }
 
@@ -710,7 +732,7 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
     *count = kExcWords;
     return 0;
   }
-  ucontext_t* uc = nullptr;
+  guest_ucontext_t* uc = nullptr;
   bool temp_suspended = false;
   if (th == g_tls_th) {
     uc = th->in_call;
@@ -1037,12 +1059,14 @@ ThreadHost* thread_prepare() {
   memset(th, 0, offsetof(ThreadHost, fast_q));
   th->fast_uc.uc_mcontext.fault_address = 0;
   th->magic = ThreadHost::kMagic;
+#if !IDROID_JIT
   uint64_t x18;
   asm volatile("mov %0, x18" : "=r"(x18));
   th->host_x18 = x18;
   uint64_t tpidr;
   asm volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
   th->host_tpidr = tpidr;
+#endif
   th->host_tid = static_cast<int32_t>(gettid());
   th->suspend_count = 0;
   th->terminating = 0;
@@ -1079,13 +1103,19 @@ ThreadHost* thread_prepare() {
   // A processor without PAuth has no keys (its PAC instructions trap: isa_compat.cpp); one
   // with them cannot run the cache with its keys on, which needs the key-control prctl
   // (Linux 5.13, or a backport such as Android 5.10 GKI) to turn off.
-  if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0 && (getauxval(AT_HWCAP) & HWCAP_PACA))
+  // (The translator runs every PAC* and AUT* as with the keys off: kernel/jit.cpp.)
+  if (!IDROID_JIT && prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0 &&
+      (idroid::arch::hwcap() & HWCAP_PACA))
     fatal("the processor has pointer authentication, and its keys cannot be turned off "
           "(PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later, or a kernel with the backport)");
   return th;
 }
 
 ThreadHost* current_thread() {
+#if IDROID_JIT
+  // Under the translator the kernel runs on the thread's own stack, never on the block's.
+  return g_tls_th;
+#endif
   uint64_t sp = reinterpret_cast<uint64_t>(__builtin_frame_address(0));
   auto* th = reinterpret_cast<ThreadHost*>(sp & ~(ThreadHost::kStackSize - 1));
   return th->magic == ThreadHost::kMagic ? th : nullptr;
@@ -1212,7 +1242,7 @@ bool is_branch(uint32_t i) {
          (i & 0xFE000000) == 0xD6000000;    // br, blr, ret (and the authenticated forms)
 }
 
-bool probe_hit(ucontext_t* uc) {
+bool probe_hit(guest_ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   // The configured addresses are immutable while guest threads run. Don't
   // turn an unrelated breakpoint into a retry if the probe happens to be busy.
@@ -1431,7 +1461,7 @@ void identify_tweak_culprit(uint64_t pc, uint64_t lr, uint64_t fp) {
 
 }  // namespace
 
-void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
+void crash_report(int sig, siginfo_t* si, guest_ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
@@ -1449,7 +1479,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
 
 // Apple implementation-defined system registers some cache code touches; emulated
 // here because the host CPU has none of them.
-bool emulate_sysreg(ucontext_t* uc) {
+bool emulate_sysreg(guest_ucontext_t* uc) {
   auto& m = uc->uc_mcontext;
   uint32_t insn;
   memcpy(&insn, reinterpret_cast<void*>(m.pc), 4);
@@ -1476,7 +1506,7 @@ bool emulate_sysreg(ucontext_t* uc) {
 
 // kDumpSignal. The thread the process's signal reaches sends it on to each of the others,
 // one at a time so that their lines do not mix, and then answers for itself.
-void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
+void dump_guest_threads(siginfo_t* si, guest_ucontext_t* uc) {
   int saved = errno;
   int self = static_cast<int>(gettid());
   if (si->si_code == SI_USER) {
@@ -1499,7 +1529,7 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
     if (fd >= 0) close(fd);
   }
   ThreadHost* th = current_thread();
-  ucontext_t* g = vm::in_guest(uc->uc_mcontext.pc) ? uc : th ? th->in_call : nullptr;
+  guest_ucontext_t* g = vm::in_guest(uc->uc_mcontext.pc) ? uc : th ? th->in_call : nullptr;
   if (!g) {
     logf("ikernel: thread %d (%s pid %d): not in guest code", self, g_exe_path, proc::self_pid());
   } else {
@@ -1522,13 +1552,13 @@ extern "C" ThreadHost* idroid_thread_host_for_enter() {
   return current_thread();
 }
 
-extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, ucontext_t* uc) {
+extern "C" void idroid_fast_svc_dispatch(ThreadHost* th, guest_ucontext_t* uc) {
   call_enter(th, uc);
   trap::dispatch(uc);
   call_leave(th, uc);
 }
 
-bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
+bool try_heal_zero_x18_tsd_fault(guest_ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
   if (!uc || !tsd || uc->uc_mcontext.regs[18] != 0 || faddr >= 0x1000) return false;
   const uint64_t pc = uc->uc_mcontext.pc;
   if ((pc & 3) || !vm::range_in_guest(pc, 4)) return false;
@@ -1582,7 +1612,7 @@ bool try_heal_zero_x18_tsd_fault(ucontext_t* uc, uint64_t faddr, uint64_t tsd) {
 }
 
 extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
-  auto* uc = static_cast<ucontext_t*>(ctx);
+  auto* uc = static_cast<guest_ucontext_t*>(ctx);
   uint64_t pc = uc->uc_mcontext.pc;
   if (sig == kDumpSignal) {
     dump_guest_threads(si, uc);
@@ -1683,7 +1713,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       for (auto& slot : g_live) {
         ThreadHost* lt = slot.load(std::memory_order_acquire);
         if (!lt) continue;
-        ucontext_t* guc = lt->in_call;
+        guest_ucontext_t* guc = lt->in_call;
         if (guc && vm::in_guest(guc->uc_mcontext.pc)) {
           logf("  guest tid %d pc %#llx lr %#llx", lt->host_tid,
                (unsigned long long)guc->uc_mcontext.pc,
@@ -1738,6 +1768,69 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   }
   trap::guest_crashed(sig);
 }
+
+#if IDROID_JIT
+// The translator's side (kernel/jit.cpp). Its guest registers are always the thread's fast_uc
+// frame (with fast_q, fast_fpsr and fast_fpcr), the one the native fast svc path fills.
+
+// Between two runs of translated code, outside any system call: where the native thread would
+// take a signal in guest code. A suspended thread stands here; pending guest signals are
+// delivered (as call_leave does after a call).
+extern "C" void idroid_jit_safepoint(ThreadHost* th, guest_ucontext_t* uc) {
+  if (load(&th->suspend_count) > 0 || load(&th->terminating)) park(th, uc);
+  const uint32_t work =
+      __atomic_load_n(&th->pending_sigs, __ATOMIC_RELAXED) |
+      __atomic_load_n(&g_pending_guest_sigs, __ATOMIC_RELAXED) |
+      static_cast<uint32_t>(__atomic_load_n(&g_need_reap_children, __ATOMIC_RELAXED)) |
+      static_cast<uint32_t>(g_sigchld_autoreap.load(std::memory_order_relaxed)) |
+      th->has_sigsuspend_restore;
+  th->can_restart = 0;
+  if (work) deliver_pending_guest_signal(th, uc);
+}
+
+// A synchronous exception of guest code at uc's pc (an undefined instruction, a breakpoint,
+// a fault the translator could not resolve): what the native signal of the same does. Returns
+// when it was handled (uc then says where the guest goes on); otherwise the process ends.
+extern "C" void idroid_jit_exception(int sig, int code, uint64_t addr, guest_ucontext_t* uc) {
+  siginfo_t si{};
+  si.si_signo = sig;
+  si.si_code = code;
+  si.si_addr = reinterpret_cast<void*>(addr);
+  proc::stay_if_ending();
+  switch (sig) {
+    case SIGILL:
+      if (isa_compat::emulate(uc)) return;
+      if (emulate_sysreg(uc)) return;
+      crash_report(sig, &si, uc, "illegal instruction");
+      break;
+    case SIGTRAP:
+      if (probe_hit(uc)) return;
+      crash_report(sig, &si, uc, "breakpoint (brk)");
+      break;
+    case SIGSEGV: {
+      ThreadHost* th = current_thread();
+      if (code == SEGV_MAPERR && th && try_heal_zero_x18_tsd_fault(uc, addr, th->tsd)) return;
+      crash_report(sig, &si, uc, "fault");
+      break;
+    }
+    default:
+      crash_report(sig, &si, uc, "fault");
+      break;
+  }
+  trap::guest_crashed(sig);
+}
+
+// Whether a fault at addr is one the kernel resolves (memory being made shareable, a lazily
+// realized remote mapping, a copy-on-write snapshot): the access then simply goes again.
+extern "C" bool idroid_jit_resolve_fault(int sig, int code, uint64_t pc, uint64_t addr) {
+  if (sig != SIGSEGV) return false;
+  const int saved_errno = errno;
+  const bool handled = vm::write_held(addr) || memobj::on_remote_fault(addr) ||
+                       memobj::handle_write_fault(sig, code, pc, addr);
+  errno = saved_errno;
+  return handled;
+}
+#endif
 
 void probe_add(uint64_t addr, int hits, int reg, int64_t off, int64_t off2) {
   if (g_nprobes < 64) g_probes[g_nprobes++] = {addr, 0, 0, hits, false, false, reg, off, off2};
@@ -1813,14 +1906,14 @@ void poke_add(uint64_t addr, uint32_t insn) {
 // Do not copy a half-restored instruction or another thread's held flag into a child.
 void probes_before_fork() {
   if (!g_nprobes && !g_npokes) return;
-  while (g_probe_busy.test_and_set(std::memory_order_acquire)) asm volatile("yield");
+  while (g_probe_busy.test_and_set(std::memory_order_acquire)) idroid::arch::relax();
 }
 void probes_after_fork() {
   if (g_nprobes || g_npokes) g_probe_busy.clear(std::memory_order_release);
 }
 
 void probes_arm() {
-  while (g_probe_busy.test_and_set(std::memory_order_acquire)) asm volatile("yield");
+  while (g_probe_busy.test_and_set(std::memory_order_acquire)) idroid::arch::relax();
   ReleaseProbe release;
   for (int k = 0; k < g_npokes; ++k)
     logf("ikernel: poke %#llx = %#x: %s", (unsigned long long)g_pokes[k].addr, g_pokes[k].insn,
@@ -1847,6 +1940,9 @@ void install_signal_handlers() {
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
   dump_signal_mask(SIG_BLOCK);
+#if IDROID_JIT
+  idroid_jit_init();
+#endif
 }
 
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
@@ -2030,7 +2126,7 @@ int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr) {
   return 0;
 }
 
-bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out) {
+bool guest_sigreturn(ThreadHost* th, guest_ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out) {
   *err_out = 0;
   if (uctx_addr == 0) {
     uint32_t style = static_cast<uint32_t>(infostyle);
@@ -2067,6 +2163,10 @@ bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int inf
 
   if (th && uc == &th->fast_uc) {
     memcpy(th->fast_q, dmc.ns.v, sizeof dmc.ns.v);
+#if IDROID_JIT
+    th->fast_fpsr = dmc.ns.fpsr;
+    th->fast_fpcr = dmc.ns.fpcr;
+#endif
   } else if (fpsimd_context* fp = find_fpsimd(m)) {
     memcpy(fp->vregs, dmc.ns.v, sizeof dmc.ns.v);
     fp->fpsr = dmc.ns.fpsr;
@@ -2170,6 +2270,8 @@ void guest_signals_on_exec(ThreadHost* th) {
 }
 
 void install_seccomp() {
+  // Translated guest code makes no host system calls: its svc leaves the translator.
+  if (IDROID_JIT) return;
   // Trap every syscall whose pc is in [kGuestLo, kGuestHi): the guest's code.
   struct sock_filter f[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),
