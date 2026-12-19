@@ -50,6 +50,7 @@
 
 #include "avc.h"
 #include "isa_compat.h"
+#include "jit.h"
 #include "log.h"
 #include "signals.h"
 #include "trap.h"
@@ -119,16 +120,21 @@ constexpr HaltReason kHaltException = HaltReason::UserDefined4;
 
 enum class Exit : u32 { kNone, kSvc, kException };
 
-// Code invalidations of this process, applied by each thread before it next runs.
+// Code invalidations of this process, applied to its translations by the first thread to run
+// guest code after them.
 constexpr u64 kRing = 4096;
 struct Inval {
   u64 lo, len;
 };
 Inval g_ring[kRing];
 std::atomic<u64> g_gen{0};
+std::atomic<u64> g_applied{0};
 std::atomic<int> g_ring_lock{0};
+std::atomic<int> g_apply_lock{0};
 
 struct Cpu;
+thread_local Cpu* t_cpu __attribute__((tls_model("initial-exec"))) = nullptr;
+bool fp16_fallback(Cpu& c, u64 pc, size_t n);
 // Every thread's Cpu (for halting them when code changes), under g_cpus_lock.
 constexpr int kMaxCpus = 4096;
 Cpu* g_cpus[kMaxCpus];
@@ -166,6 +172,8 @@ std::optional<u32> code_word(u64 a) {
   memcpy(&w, reinterpret_cast<const void*>(a & kTbi), 4);
   return w;
 }
+
+std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmic::A64::UserConfig& thread_cfg);
 
 struct Cpu final : Dynarmic::A64::UserCallbacks {
   Dynarmic::A64::UserConfig cfg;
@@ -215,9 +223,7 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
     std::array<u64, 2> key;
     memcpy(key.data(), isa_compat::generic_key(), sizeof key);
     c.ptrauth_generic_key = key;
-    c.code_cache_size = 64u << 20;
-    jit = std::make_unique<Dynarmic::A64::Jit>(c);
-    seen_gen = g_gen.load(std::memory_order_acquire);
+    jit = std::make_unique<Dynarmic::A64::Jit>(c, shared_code(c));
     SpinHold h(g_cpus_lock);
     for (int i = 0; i < kMaxCpus; ++i)
       if (!g_cpus[i]) {
@@ -282,7 +288,9 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
 
   // An instruction the translator leaves to its interpreter: the kernel's software forms
   // (isa_compat.cpp, Apple's system registers) take it, as natively they take its SIGILL.
-  void InterpreterFallback(u64 pc, size_t) override {
+  void InterpreterFallback(u64 pc, size_t n) override {
+    // FEAT_FP16 vector arithmetic, FJCVTZS, FRINTTS (jit_fp16.cpp): executed here, and on.
+    if (fp16_fallback(*this, pc, n)) return;
     jit->SetPC(pc);
     exc_sig = SIGILL;
     exc_code = ILL_ILLOPC;
@@ -311,6 +319,8 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
         jit->SetPC(pc + 4);
         return;
       default:
+        // An encoding the decoder does not know: the software forms may.
+        if (fp16_fallback(*this, pc, 1)) return;
         exc_sig = SIGILL;
         exc_code = ILL_ILLOPC;
         break;
@@ -342,6 +352,10 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
     jit->SetVectors(v);
     jit->SetFpcr(th->fast_fpcr);
     jit->SetFpsr(th->fast_fpsr);
+    // As natively: TPIDR_EL0 is the thread's block (the loader's TSD stubs read th->tsd
+    // through it; the guest's own reads of it were rewritten to zero), and the guest's thread
+    // pointer is x18, which its TPIDRRO_EL0 reads were rewritten to.
+    tpidr = reinterpret_cast<u64>(th);
     tpidrro = th->tsd;
   }
   void store() {
@@ -357,22 +371,25 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
     th->fast_fpsr = jit->GetFpsr();
   }
 
+  // The invalidations since they were last applied (to the shared translations, once).
   void sync_code() {
+    if (g_gen.load(std::memory_order_acquire) == g_applied.load(std::memory_order_acquire)) return;
+    SpinHold h(g_apply_lock);
     const u64 gen = g_gen.load(std::memory_order_acquire);
-    if (gen == seen_gen) return;
-    if (gen - seen_gen > kRing / 2) {
+    const u64 from = g_applied.load(std::memory_order_relaxed);
+    if (gen - from > kRing / 2) {
       jit->ClearCache();
     } else {
-      for (u64 g = seen_gen; g < gen; ++g) {
+      for (u64 g = from; g < gen; ++g) {
         const Inval e = g_ring[g % kRing];
-        if (!e.len || e.len >= (1ull << 36)) {
+        if (!e.len) {
           jit->ClearCache();
           break;
         }
         jit->InvalidateCacheRange(e.lo, e.len);
       }
     }
-    seen_gen = gen;
+    g_applied.store(gen, std::memory_order_release);
   }
 
   [[noreturn]] void run_loop() {
@@ -402,7 +419,72 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
   }
 };
 
-thread_local Cpu* t_cpu __attribute__((tls_model("initial-exec"))) = nullptr;
+// The callbacks translated code calls: shared by every thread of the process (translations are),
+// so they go on to the calling thread's Cpu.
+struct Forward final : Dynarmic::A64::UserCallbacks {
+  static Cpu& T() { return *t_cpu; }
+  std::optional<u32> MemoryReadCode(u64 a) override { return code_word(a); }
+  uint8_t MemoryRead8(u64 a) override { return T().MemoryRead8(a); }
+  uint16_t MemoryRead16(u64 a) override { return T().MemoryRead16(a); }
+  u32 MemoryRead32(u64 a) override { return T().MemoryRead32(a); }
+  u64 MemoryRead64(u64 a) override { return T().MemoryRead64(a); }
+  Dynarmic::A64::Vector MemoryRead128(u64 a) override { return T().MemoryRead128(a); }
+  void MemoryWrite8(u64 a, uint8_t v) override { T().MemoryWrite8(a, v); }
+  void MemoryWrite16(u64 a, uint16_t v) override { T().MemoryWrite16(a, v); }
+  void MemoryWrite32(u64 a, u32 v) override { T().MemoryWrite32(a, v); }
+  void MemoryWrite64(u64 a, u64 v) override { T().MemoryWrite64(a, v); }
+  void MemoryWrite128(u64 a, Dynarmic::A64::Vector v) override { T().MemoryWrite128(a, v); }
+  bool MemoryWriteExclusive8(u64 a, uint8_t v, uint8_t e) override { return T().MemoryWriteExclusive8(a, v, e); }
+  bool MemoryWriteExclusive16(u64 a, uint16_t v, uint16_t e) override { return T().MemoryWriteExclusive16(a, v, e); }
+  bool MemoryWriteExclusive32(u64 a, u32 v, u32 e) override { return T().MemoryWriteExclusive32(a, v, e); }
+  bool MemoryWriteExclusive64(u64 a, u64 v, u64 e) override { return T().MemoryWriteExclusive64(a, v, e); }
+  bool MemoryWriteExclusive128(u64 a, Dynarmic::A64::Vector v, Dynarmic::A64::Vector e) override {
+    return T().MemoryWriteExclusive128(a, v, e);
+  }
+  void InterpreterFallback(u64 pc, size_t n) override { T().InterpreterFallback(pc, n); }
+  void CallSVC(u32 swi) override { T().CallSVC(swi); }
+  void ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) override { T().ExceptionRaised(pc, e); }
+  void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, u64 value) override {
+    T().InstructionCacheOperationRaised(op, value);
+  }
+  void AddTicks(u64) override {}
+  u64 GetTicksRemaining() override { return ~0ull; }
+  u64 GetCNTPCT() override { return arch::cntvct(); }
+};
+
+// The process's translations, shared by its threads. A forked child keeps them (it has the same
+// memory); an exec drops what is not the shared cache's (note_mapping), whose code is the same
+// in every program.
+Dynarmic::A64::Jit::SharedCode* g_shared;
+std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmic::A64::UserConfig& thread_cfg) {
+  static std::shared_ptr<Dynarmic::A64::Jit::SharedCode> code = [&] {
+    Dynarmic::A64::UserConfig c = thread_cfg;
+    c.callbacks = new Forward;
+    c.shared_translations = true;
+    c.tpidr_el0 = nullptr;
+    c.tpidrro_el0 = nullptr;
+    // Reserved address space; what is translated is what is used.
+    c.code_cache_size = static_cast<size_t>(1536) << 20;
+    auto sc = Dynarmic::A64::Jit::MakeSharedCode(c);
+    g_shared = sc.get();
+    return sc;
+  }();
+  return code;
+}
+
+bool fp16_fallback(Cpu& c, u64 pc, size_t n) {
+  GuestThread g{c.jit.get()};
+  u64 at = pc;
+  for (size_t k = 0; k < n; ++k) {
+    const auto w = code_word(at);
+    if (!w || !fp16_interpret(g, *w)) break;
+    at += 4;
+  }
+  if (at == pc) return false;
+  c.jit->SetPC(at);
+  return true;
+}
+
 thread_local struct Owner {
   ~Owner() {
     Cpu* c = t_cpu;
@@ -428,6 +510,8 @@ thread_local struct Owner {
 
 struct sigaction g_dynarmic_segv, g_dynarmic_bus;
 thread_local int t_chained __attribute__((tls_model("initial-exec"))) = 0;
+// The translated block the last fault in translated code was in (its guest pc), 0 if none.
+thread_local u64 t_fault_block __attribute__((tls_model("initial-exec"))) = 0;
 
 // A fault in a memory callback, or one translated code cannot have resolved: the guest's.
 [[noreturn]] void guest_fault(Cpu* c, int sig, siginfo_t* si) {
@@ -435,6 +519,11 @@ thread_local int t_chained __attribute__((tls_model("initial-exec"))) = 0;
   c->in_run = 0;
   c->store();
   // The exact instruction is not known inside a block: the report has the block's pc.
+  if (t_fault_block) {
+    logf("ikernel: guest fault at %#llx in the translated block at %#llx",
+         (unsigned long long)reinterpret_cast<u64>(si->si_addr), (unsigned long long)t_fault_block);
+    c->th->fast_uc.uc_mcontext.pc = t_fault_block;
+  }
   idroid_jit_exception(sig, 0, reinterpret_cast<u64>(si->si_addr), &c->th->fast_uc);
   logf("ikernel: guest fault in translated code could not be resumed");
   trap::guest_crashed(sig);
@@ -558,6 +647,7 @@ extern "C" void idroid_signal_entry(int sig, siginfo_t* si, void* ctx) {
     if (!idroid::jit::t_chained && Dynarmic::Backend::IsJitCodeAddress(rip)) {
       struct sigaction& d = sig == SIGSEGV ? idroid::jit::g_dynarmic_segv : idroid::jit::g_dynarmic_bus;
       if (d.sa_flags & SA_SIGINFO && d.sa_sigaction) {
+        if (c) idroid::jit::t_fault_block = c->jit->GuestBlockAtHostAddress(rip).value_or(0);
         idroid::jit::t_chained = 1;
         d.sa_sigaction(sig, si, ctx);
         idroid::jit::t_chained = 0;
@@ -569,6 +659,23 @@ extern "C" void idroid_signal_entry(int sig, siginfo_t* si, void* ctx) {
   }
   if ((sig == SIGILL || sig == SIGTRAP || sig == SIGFPE || sig == SIGSYS) && si->si_code > 0)
     idroid::jit::host_fault(sig, si, hc);
+  if (sig == idroid::kDumpSignal && !(c && c->in_run)) {
+    // Where the kernel itself is (symbolize with addr2line -e ikernel).
+    const auto& g = hc->uc_mcontext.gregs;
+    char line[512];
+    int n = snprintf(line, sizeof line, "ikernel: host tid %d rip %#llx", static_cast<int>(gettid()),
+                     (unsigned long long)g[REG_RIP]);
+    uint64_t fp = g[REG_RBP];
+    for (int i = 0; i < 24 && fp && !(fp & 7) && n < static_cast<int>(sizeof line) - 24; ++i) {
+      uint64_t f[2];
+      iovec l{f, 16}, r{reinterpret_cast<void*>(fp), 16};
+      if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 16 || !f[1]) break;
+      n += snprintf(line + n, sizeof line - n, " %#llx", (unsigned long long)f[1]);
+      if (f[0] <= fp) break;
+      fp = f[0];
+    }
+    idroid::logf("%s", line);
+  }
   // Asynchronous: recorded as for a thread outside guest code (its fast_uc frame is not
   // current while it runs translated code); the safepoint after the run delivers it.
   guest_ucontext_t outside;
@@ -591,13 +698,23 @@ extern "C" void idroid_jit_init() {
     idroid::fatal("jit: sigaction");
   if (g_dynarmic_segv.sa_sigaction == idroid_signal_entry) g_dynarmic_segv = {};
   if (g_dynarmic_bus.sa_sigaction == idroid_signal_entry) g_dynarmic_bus = {};
-  // In a forked child only the forking thread is left: the others' Cpus are not.
-  pthread_atfork(nullptr, nullptr, [] {
-    g_ring_lock.store(0);
-    g_cpus_lock.store(0);
-    for (Cpu*& p : g_cpus)
-      if (p != t_cpu) p = nullptr;
-  });
+  // No thread is translating as the process forks (the child would find the translator's lock
+  // taken for good). In the child only the forking thread is left: the others' Cpus are not.
+  pthread_atfork(
+      [] {
+        if (g_shared) Dynarmic::A64::Jit::LockShared(*g_shared);
+      },
+      [] {
+        if (g_shared) Dynarmic::A64::Jit::UnlockShared(*g_shared);
+      },
+      [] {
+        if (g_shared) Dynarmic::A64::Jit::ResetSharedLockInChild(*g_shared);
+        g_ring_lock.store(0);
+        g_apply_lock.store(0);
+        g_cpus_lock.store(0);
+        for (Cpu*& p : g_cpus)
+          if (p != t_cpu) p = nullptr;
+      });
 }
 
 // Host mappings of guest memory, wrapped (-Wl,--wrap): a change drops the translations of

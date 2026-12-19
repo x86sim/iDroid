@@ -27,7 +27,9 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtt
                     -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 
 if(IDROID_JIT)
-  set(IDROID_BACKEND kernel/jit.cpp)
+  set(IDROID_BACKEND kernel/jit.cpp kernel/jit_fp16.cpp)
+  # Host backtraces in reports (jit.cpp walks the frame chain).
+  add_compile_options(-fno-omit-frame-pointer)
 else()
   # Guest callbacks execute host text with the guest's TLS and reserved x18.
   # Atomic operations must not call host runtime dispatch helpers either.
