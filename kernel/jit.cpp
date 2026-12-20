@@ -40,6 +40,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <sys/syscall.h>
+#include <malloc.h>
 #include <sys/uio.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -137,6 +138,9 @@ std::atomic<u64> g_applied{0};
 std::atomic<int> g_ring_lock{0};
 std::atomic<int> g_apply_lock{0};
 
+// Set while the idle helper drops this process's own translations: a thread about to run translated code waits.
+std::atomic<int> g_hold{0};
+
 struct Cpu;
 thread_local Cpu* t_cpu __attribute__((tls_model("initial-exec"))) = nullptr;
 bool fp16_fallback(Cpu& c, u64 pc, size_t n);
@@ -221,6 +225,7 @@ uint8_t g_cache_uuid[16];
 u64 g_cache_key = 0;
 thread_local u32 t_svcs __attribute__((tls_model("initial-exec"))) = 0;
 void cache_tick();
+void idle_helper_check();
 
 struct Cpu final : Dynarmic::A64::UserCallbacks {
   Dynarmic::A64::UserConfig cfg;
@@ -457,12 +462,21 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
       load();
       exit = Exit::kNone;
       in_run = 1;
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (__builtin_expect(g_hold.load(std::memory_order_seq_cst), 0)) {
+        in_run = 0;
+        while (g_hold.load(std::memory_order_acquire)) arch::relax();
+        continue;  // from the top: the dropped code's invalidations are this thread's to see
+      }
       jit->Run();
       in_run = 0;
       store();
       switch (exit) {
         case Exit::kSvc:
-          if (__builtin_expect(g_cache_on && ++t_svcs % 512 == 0, 0)) cache_tick();
+          if (__builtin_expect(++t_svcs % 512 == 0, 0)) {
+            idle_helper_check();
+            if (g_cache_on) cache_tick();
+          }
           idroid_fast_svc_dispatch(th, uc);
           continue;
         case Exit::kException:
@@ -694,6 +708,118 @@ void cache_tick() {
   cache_save();
   g_saves.fetch_add(1);
   g_saving.store(0);
+}
+}  // namespace
+
+// The idle helper: a native thread in each exec'd process. Every IDROID_IDLE_TICK seconds (20) it reads the process's
+// CPU time. A tick with under 1% of a core used is idle; after IDROID_IDLE_DROP_TICKS of them in a row (6: two
+// minutes) it drops the blocks the process translated itself (not the shared image's) and gives their memory back:
+// their code and its records, about as much again (IDROID_IDLE_DROP=0: off). Once per idle spell; a busy tick starts
+// over. The trainer keeps its translations until its image is saved. Guest threads are held out of translated code
+// for the drop (g_hold); one inside it means not idle after all, and the drop waits for the next tick.
+namespace {
+bool drop_live() {
+  if (!g_shared) return false;
+  g_hold.store(1, std::memory_order_seq_cst);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  bool busy = false;
+  {
+    SpinHold h(g_cpus_lock);
+    for (Cpu* c : g_cpus)
+      if (c && c->in_run) busy = true;
+  }
+  size_t bytes = 0;
+  if (!busy) bytes = Dynarmic::A64::Jit::DropLiveTranslations(*g_shared);
+  g_hold.store(0, std::memory_order_release);
+  static const bool log = getenv("IDROID_IDLE_LOG") && atoi(getenv("IDROID_IDLE_LOG")) == 1;
+  if (log) {
+    char name[17] = {};
+    prctl(PR_GET_NAME, name);
+    if (busy)
+      logf("jit: %s pid %d idle: a thread is in translated code, drop put off", name, getpid());
+    else
+      logf("jit: %s pid %d idle: dropped its own translations (%zu KB of code)", name, getpid(), bytes >> 10);
+  }
+  return !busy;
+}
+}  // namespace
+
+// Its last tick (coarse seconds); 0 before it starts. A process forked from one with a helper has none (fork keeps
+// only the forking thread) and the stale beat starts one.
+namespace {
+std::atomic<u64> g_idle_beat{0};
+
+void idle_helper_check() {
+  static const bool on = !(getenv("IDROID_IDLE_DROP") && atoi(getenv("IDROID_IDLE_DROP")) == 0);
+  static const long tick_s = [] {
+    const char* e = getenv("IDROID_IDLE_TICK");
+    return e && *e ? atol(e) : 20;
+  }();
+  if (!on) return;
+  const u64 now = coarse_now_s();
+  u64 beat = g_idle_beat.load(std::memory_order_relaxed);
+  if (beat && now < beat + 3 * static_cast<u64>(tick_s)) return;
+  if (!g_idle_beat.compare_exchange_strong(beat, now)) return;  // one starter
+  // create_host_thread: a stack of at least 4 MiB of address space (ikernel's static TLS alone is ~284 KiB)
+  pthread_t t;
+  const int err = create_host_thread(
+          &t, nullptr,
+          [](void*) -> void* {
+            sigset_t all;
+            sigfillset(&all);
+            pthread_sigmask(SIG_BLOCK, &all, nullptr);  // guest signals go to the guest's threads
+            if (getenv("IDROID_IDLE_LOG") && atoi(getenv("IDROID_IDLE_LOG")) == 1) {
+              char name[17] = {};
+              prctl(PR_GET_NAME, name);
+              logf("jit: %s pid %d idle helper started", name, getpid());
+            }
+            auto num = [](const char* n, long d) {
+              const char* e = getenv(n);
+              return e && *e ? atol(e) : d;
+            };
+            static const long tick = num("IDROID_IDLE_TICK", 20);
+            static const long need = num("IDROID_IDLE_DROP_TICKS", 6);
+            static const char* trainer = getenv("IDROID_JIT_CACHE_TRAINER");
+            auto cpu = [] {
+              timespec ts;
+              clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+              return static_cast<u64>(ts.tv_sec) * 1000000000ull + static_cast<u64>(ts.tv_nsec);
+            };
+            u64 last = cpu();
+            long idle = 0;
+            bool dropped = false;
+            for (;;) {
+              g_idle_beat.store(coarse_now_s(), std::memory_order_relaxed);
+              timespec d{tick, 0};
+              while (nanosleep(&d, &d) != 0 && errno == EINTR) {
+              }
+              const u64 now = cpu();
+              const bool quiet = now - last < static_cast<u64>(tick) * 10000000ull;  // under 1% of a core
+              last = now;
+              if (!quiet) {
+                idle = 0;
+                dropped = false;
+                continue;
+              }
+              if (++idle < need || dropped) continue;
+              if (g_cache_on && !g_image_loaded) {
+                char name[17] = {};
+                prctl(PR_GET_NAME, name);
+                if (strcmp(name, trainer && *trainer ? trainer : "SpringBoard") == 0) continue;
+              }
+              dropped = drop_live();
+            }
+            return nullptr;
+          },
+          nullptr);
+  if (err == 0) {
+    pthread_detach(t);
+    return;
+  }
+  g_idle_beat.store(0);
+  static std::atomic<int> said{0};  // the pid that said it: a fork's child says it again
+  if (said.exchange(getpid()) != getpid())
+    logf("jit: pid %d: the idle helper did not start: %s", getpid(), strerror(err));
 }
 }  // namespace
 
