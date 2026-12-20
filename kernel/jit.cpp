@@ -714,7 +714,8 @@ void cache_tick() {
 // The idle helper: a native thread in each exec'd process. Every IDROID_IDLE_TICK seconds (20) it reads the process's
 // CPU time. A tick with under 1% of a core used is idle; after IDROID_IDLE_DROP_TICKS of them in a row (6: two
 // minutes) it drops the blocks the process translated itself (not the shared image's) and gives their memory back:
-// their code and its records, about as much again (IDROID_IDLE_DROP=0: off). Once per idle spell; a busy tick starts
+// their code and its records, about as much again (IDROID_IDLE_DROP=0: off), then trims the host heap so the
+// records' memory leaves glibc's arenas too (IDROID_IDLE_TRIM=0: not). Once per idle spell; a busy tick starts
 // over. The trainer keeps its translations until its image is saved. Guest threads are held out of translated code
 // for the drop (g_hold); one inside it means not idle after all, and the drop waits for the next tick.
 namespace {
@@ -808,6 +809,8 @@ void idle_helper_check() {
                 if (strcmp(name, trainer && *trainer ? trainer : "SpringBoard") == 0) continue;
               }
               dropped = drop_live();
+              static const bool trim = num("IDROID_IDLE_TRIM", 1) != 0;
+              if (dropped && trim) malloc_trim(0);  // the dropped records' memory, back from glibc's arenas
             }
             return nullptr;
           },
