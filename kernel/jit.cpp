@@ -766,13 +766,34 @@ void cache_mapped(uint64_t base, uint64_t size) {
        (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
 }
 
+namespace {
+bool g_quiet_cache = false;
+}
+
+void quiet_cache_notes(bool on) { g_quiet_cache = on; }
+
 // Guest mappings changed: their old translations go (by each thread before it next runs).
 void note_mapping(uint64_t addr, uint64_t len) {
   if (!len || addr >= vm::guest_hi() || addr + len <= vm::kGuestLo) return;
+  // Quiet (a remap of the same cache as another variant): the cache's range is left out, the rest goes as before.
+  // vm::reset's PROT_NONE over the whole guest range is one such mapping: taken whole, it dropped every block of the
+  // shared image and unpatched every site into them, writing to all of the image's pages.
+  if (g_quiet_cache && g_cache_hi && addr < g_cache_hi && addr + len > g_cache_lo) {
+    if (addr < g_cache_lo) note_mapping(addr, g_cache_lo - addr);
+    if (addr + len > g_cache_hi) note_mapping(g_cache_hi, addr + len - g_cache_hi);
+    return;
+  }
   SpinHold h(g_ring_lock);
   const u64 g = g_gen.load(std::memory_order_relaxed);
   g_ring[g % kRing] = {addr, len};
   g_gen.store(g + 1, std::memory_order_release);
+}
+
+void cache_code_changed(uint64_t addr, uint64_t len) {
+  const bool q = g_quiet_cache;
+  g_quiet_cache = false;
+  note_mapping(addr, len);
+  g_quiet_cache = q;
 }
 
 }  // namespace idroid::jit

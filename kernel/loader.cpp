@@ -73,6 +73,9 @@ pacga::Region g_pacga_regions[kMaxPacgaRegions];
 int g_npacga_regions;
 vm::Range g_pacga_keep;  // code that checks its own bytes: never rewritten
 uint64_t g_pacga_sites;
+// The pages of the cache's code this mapping's variant patches wrote (restore_metal_compositor, apply_cache_words):
+// what differs between two mappings of the same cache (jit: cache_code_changed at a variant switch).
+std::vector<uint64_t> g_word_pages;
 std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
 
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
@@ -254,9 +257,11 @@ void restore_metal_compositor() {
       return;
     }
   }
-  for (const Word& w : kWords)
+  for (const Word& w : kWords) {
+    g_word_pages.push_back(vm::round_down(w.addr));
     if (*reinterpret_cast<uint32_t*>(w.addr) != w.original && !vm::write_code(w.addr, &w.original, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)w.addr, strerror(errno));
+  }
 }
 
 // The same for a cache whose patches fwprep keeps a list of its own for (a watch's: the
@@ -321,10 +326,12 @@ void apply_cache_words(const char* host_dir, const char* file) {
     words[count++] = {addr, static_cast<uint32_t>(w)};
     line = *end ? end + 1 : end;
   }
-  for (int i = 0; i < count; i++)
+  for (int i = 0; i < count; i++) {
+    g_word_pages.push_back(vm::round_down(words[i].addr));
     if (*reinterpret_cast<uint32_t*>(words[i].addr) != words[i].word &&
         !vm::write_code(words[i].addr, &words[i].word, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)words[i].addr, strerror(errno));
+  }
   logf("ikernel: %d cache words applied (%s)", count, p);
 }
 
@@ -811,6 +818,7 @@ const char* shared_cache_dir() {
 }
 
 void map_shared_cache(const char* guest_dir) {
+  g_word_pages.clear();
   g_nknown = 0;
   g_cache = SharedCache{};
   g_nwr_files = 0;
@@ -963,9 +971,26 @@ void reset_and_map_shared_cache(const char* guest_dir) {
          g_nro_ranges, g_nwr_maps, g_nwr_files);
     return;
   }
+  // The same cache, mapped as another variant (a program kept from the GPU, cameracaptured, after one that was not):
+  // its code is the file's but for the words either variant patches. Only those pages' translations go; dropping
+  // the whole cache's unlinked every block of the shared image and wrote to all its pages (84-207 MB per process).
+  // Anything else (another cache, code written into the cache, PACGA stubs) drops them all, as before.
+  const bool variant = g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0 &&
+                       g_pacga_sites == 0;
+  std::vector<uint64_t> before;
+  before.swap(g_word_pages);
+  if (variant) ::idroid::jit::quiet_cache_notes(true);
   vm::reset();
   vm::clear_ro_cache_dirty();
   map_shared_cache(guest_dir);
+  if (variant) {
+    ::idroid::jit::quiet_cache_notes(false);
+    before.insert(before.end(), g_word_pages.begin(), g_word_pages.end());
+    std::sort(before.begin(), before.end());
+    before.erase(std::unique(before.begin(), before.end()), before.end());
+    for (uint64_t p : before) ::idroid::jit::cache_code_changed(p, vm::kPage);
+    logf("ikernel: shared cache mapped as another variant: %zu pages of code changed", before.size());
+  }
 }
 
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {

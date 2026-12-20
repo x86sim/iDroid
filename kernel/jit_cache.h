@@ -17,7 +17,14 @@ namespace idroid::jit {
 #if defined(__aarch64__) || defined(__arm64__)
 inline void set_cache_dir(const char*) {}
 inline void cache_mapped(uint64_t, uint64_t) {}
+inline void quiet_cache_notes(bool) {}
+inline void cache_code_changed(uint64_t, uint64_t) {}
 #else
+// While on, mappings within the shared cache's range drop no translations (a remap of the same cache at exec, whose
+// words that differ are named after it with cache_code_changed).
+void quiet_cache_notes(bool on);
+// The shared cache's code at [addr, addr + len) changed: its translations go.
+void cache_code_changed(uint64_t addr, uint64_t len);
 void set_cache_dir(const char* dir);
 // The shared cache is mapped at [base, base + size): the first process loads the saved translations
 void cache_mapped(uint64_t base, uint64_t size);
