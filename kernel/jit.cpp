@@ -770,7 +770,7 @@ namespace {
 //   - every process writes the descriptors of the blocks it translated itself in the shared cache's range to
 //     <image>.live/<name>.<pid> once a minute while they grow (live_tick);
 //   - the trainer, on a boot that loaded the image, reads them 3 min after its start and every 10 min after: when they
-//     add at least IDROID_JIT_UNION_MIN (4000) blocks to the image's, a native thread of its own (nice 10) translates
+//     add at least IDROID_JIT_UNION_MIN blocks (a fiftieth of the image's, 4000 or more), a native thread of its own (nice 10) translates
 //     the image's blocks and theirs in a translator of its own and writes the union as the image, for the next boot
 //     (a running process keeps the file it mapped); the files it read go.
 bool union_on() {
@@ -859,10 +859,9 @@ void union_build(Dynarmic::A64::UserConfig cfg) {
     }
     closedir(d);
   }
-  static const long min_new = [] {
-    const char* e = getenv("IDROID_JIT_UNION_MIN");
-    return e && *e ? atol(e) : 4000;
-  }();
+  // a fiftieth of the image: made for less, a Mac's (3.9 million blocks) took a core for 23 s every 10 min of new apps
+  const char* e = getenv("IDROID_JIT_UNION_MIN");
+  const long min_new = e && *e ? atol(e) : std::max<long>(4000, static_cast<long>(old / 50));
   const size_t added = order.size() - old;
   if (static_cast<long>(added) < min_new || old == 0) {
     g_union_busy.store(0);
