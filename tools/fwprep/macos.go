@@ -817,6 +817,9 @@ var macCoreAgents = map[string]bool{
 //	com.apple.ScreenTimeAgent, com.apple.dmd, com.apple.ManagedSettingsAgent: the Screen Time
 //	widget's extension waits for the agent until chronod's watchdog ends it, over and over.
 //	com.apple.remindd: Reminders, its widget and Calendar.
+//	com.apple.amsaccountsd, com.apple.amsengagementd, com.apple.commerce, com.apple.itunescloudd:
+//	without them the App Store and Games show only that they cannot connect, Podcasts no shows.
+//	com.apple.bird: every Open panel, Preview and Shortcuts look it up.
 var macDisabledAgents = map[string]bool{
 	"dev.idroid.macos.desktop":                               true,
 	"com.apple.Siri":                                         true,
@@ -832,8 +835,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.softwareupdate_notify_agent":                  true,
 	"com.apple.sharingd":                                     true,
 	"com.apple.cloudd":                                       true,
-	"com.apple.bird":                                         true,
-	"com.apple.itunescloudd":                                 true,
 	"com.apple.findmydevice-user-agent":                      true,
 	"com.apple.findmylocateagent":                            true,
 	"com.apple.icloud.findmydeviced.findmydevice-user-agent": true,
@@ -851,8 +852,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
 	"com.apple.routined":                                     true,
-	"com.apple.amsaccountsd":                                 true,
-	"com.apple.amsengagementd":                               true,
 	"com.apple.appleaccountd":                                true,
 	"com.apple.parsecd":                                      true,
 	"com.apple.transparencyd":                                true,
@@ -874,7 +873,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.findmymacmessenger":                           true,
 	"com.apple.ScreenTimeSettingsAgent":                      true,
 	"com.apple.UsageTrackingAgent":                           true,
-	"com.apple.commerce":                                     true,
 	"com.apple.synapse.contentlinkingd":                      true,
 	"com.apple.ap.promotedcontentd":                          true,
 	"com.apple.appleseed.seedusaged":                         true,
@@ -937,7 +935,7 @@ func ensureMacHome(root string) error {
 	return nil
 }
 
-const macLaunchdPruneVersion = "mac-16\n"
+const macLaunchdPruneVersion = "mac-18\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
