@@ -58,4 +58,3 @@ bundle-include-the-padded-photo-plane-format-in-text.patch
 bundle-answer-the-texture-mipmap-generation-query.patch
 window-a-host-that-never-opens-the-window-takes-any-.patch
 device-choice-a-headless-build-takes-a-GPU-without-V.patch
-render-match-DrawKind-AttachmentRead-with-or-without.patch
