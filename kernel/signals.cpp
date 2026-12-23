@@ -2033,7 +2033,9 @@ static bool has_decoder_abi() {
     }
     avc::active = t;
     avc::active.mac_codecs = codecs;
-    avc::active.aerial = t.mac && !strcmp(g_exe_path, avc::kMacAerial);
+    // Android's decoder needs the wallpaper's own handshake to answer each sample with its picture. The
+    // translator's host answers every HEVC client so (x86Sim's video.rs).
+    avc::active.aerial = !IDROID_JIT && t.mac && !strcmp(g_exe_path, avc::kMacAerial);
     avc::active.panel_width = iokit::g_panel_width;
     avc::active.panel_height = iokit::g_panel_height;
     return true;
