@@ -30,12 +30,21 @@
 // on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
 // smaller, then halve down to one. Prefer the thread reporting the frame, then the window and
 // core translation/display threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`,
-// `gpu-service`, `display-link`), then frame-critical vGPU, display-reader, and GPU driver event
-// threads (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue-*`, `rvg-lane-*`,
-// `rvg-helper`, `rvg-surfaces-*`, `ImageReader-*`, `mali-event-hand`), then the host's own
+// `gpu-service`, `display-link`), then frame-critical vGPU, completion-handoff, staged-copy,
+// display-reader, and GPU driver event threads (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`,
+// `reims-vgpu.rt-h`, `rvg-queue-*`, `rvg-lane-*`, `rvg-helper`, `rvg-surfaces-*`, `rvg-views-*`,
+// `rvg-into-pages-`, `reims-vgpu.page`, `ImageReader-*`, `mali-event-hand`), then the host's own
 // threads, then the library's background workers (its shader compile pool and age timers): under
 // a cap of five or six neither early-TID vGPU/driver threads nor workers displace core frame
-// threads.
+// threads. Within `kVgpu`, sleeping daemon `rvg-queue-*` threads from boot can outnumber the
+// remaining slots of a 31-thread session and carry lower TIDs than late foreground `rvg-lane-*`,
+// `rvg-ring0-*`, `reims-vgpu.rt-h`, `rvg-into-pages-`, `reims-vgpu.page`, or replacement
+// `ImageReader-*` workers: rank active `kVgpu` threads (by `/proc/self/task/<tid>/stat`
+// `utime + stime` delta, with hysteresis against single-tick rollover) ahead of held and freshly
+// spawned `rvg-control`/`rvg-refresh`/`rvg-ring0-*`/`reims-vgpu.rt-h` and `rvg-lane-*` workers,
+// then held and freshly spawned support, staged-copy, display-reader, and driver-event threads
+// ahead of held sleeping `rvg-queue-*` threads, and finally remaining unheld idle threads so
+// `setThreads` does not ping-pong when rendering pauses.
 //
 // iOS's own threads carry the frame too, and on a phone's slower cores they are most of its time:
 // the compositor's render thread, and the main thread of the app the screen shows (SpringBoard
@@ -43,8 +52,12 @@
 // (Tensor G4), mostly on its middle cores at 0.6 to 2 GHz. ikernel names those threads
 // (kernel/gpu_link.h's kFrameThread): the thread that gives the compositor's swaps, and the main
 // thread of each process iOS spawned as an app, which XNU runs at user-interactive QoS. They go
-// in a second session, so that they displace none of this process's, with the same target and
-// reports: Android then holds SpringBoard's main thread and the thread that gives the swaps at a
+// in a second session, so that they displace none of this process's, with the same target.
+// An app can spend most of a refresh on its main thread before the compositor even swaps.
+// For the guest session only, the CPU time of the busiest participating app main thread
+// between reports bounds the reported work from below (guest_work.hpp). The original
+// swap-to-picture reports alone (--no-guest-work-hint) already held SpringBoard's main
+// thread and the thread that gives the swaps at a
 // uclamp_min of about 700 while frames run long, where both had 0. Swipes across the Home
 // Screen, App Library and Control Center on the Pixel 9's panel, held at 60 Hz, then showed a
 // scroll's first frame 121 ms after the touch at the median against 142 ms, and missed 1.6% of
@@ -60,10 +73,12 @@
 // advertised count if smaller, then halves down to one, for a session there is as for a first,
 // and one refused all the way down leaves the session as it was.
 //
-// Never hand over more than 32 ids, however many threads there are: a refusal is recoverable,
+// Never hand over more than 31 ids, however many threads there are: a refusal is recoverable,
 // but one vendor's powerhal copies the ids into a 128-byte field (32 ids) without checking the
-// count first, and a session of 45 overflowed it into a host kernel panic (#983). Over 32 the
-// preferred order is tried truncated, and a refusal still falls back as below.
+// count first, and a session of 45 overflowed it into a host kernel panic (#983), while MediaTek's
+// powerhal (`mtkpower@impl`) checks `size >= 32` instead of `> 32` (rejecting 32 on create and
+// silently dropping 32 on oneway `setThreads`). Over 31 the preferred order is tried truncated,
+// and a refusal still falls back as below.
 //
 // Guest processes come and go with their threads. Scan at most once every two seconds and
 // retry on a changed roster or a new reporter outside the accepted set. A refused handoff
@@ -79,6 +94,7 @@
 #pragma once
 #include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -92,8 +108,11 @@
 #include <algorithm>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "guest_work.hpp"
 
 class FrameHint {
   using GetManager = void* (*)();
@@ -112,9 +131,21 @@ class FrameHint {
   // host's other threads, and the library's background workers.
   enum class ThreadKind { kWindow, kFrame, kVgpu, kHost, kLibrary };
 
+  // Sub-roles within ThreadKind::kVgpu so foreground control/ring0, decoder lanes, and shared
+  // support/display-reader/driver-event threads outrank sleeping boot-time per-client queues
+  // under the 31-thread session cap.
+  enum class VgpuRole : uint8_t { kControl, kLane, kOther, kQueue };
+
   struct Thread {
     int32_t tid = 0;
     std::string comm;
+    uint64_t ticks = 0;
+    bool has_ticks = false;
+
+    Thread() = default;
+    Thread(int32_t id, std::string name) : tid(id), comm(std::move(name)) {}
+    Thread(int32_t id, std::string name, uint64_t cpu_ticks)
+        : tid(id), comm(std::move(name)), ticks(cpu_ticks), has_ticks(true) {}
   };
 
   // Includes 30 Hz animation and excludes the idle Home Screen's ~100 ms updates.
@@ -128,23 +159,83 @@ class FrameHint {
 
   // Accept numbered workers and the unnumbered names proposed in #1802.
   static ThreadKind classify_comm(const char* comm) {
-    const auto matches_worker = [comm](const char* prefix, size_t length) {
-      return strncmp(comm, prefix, length) == 0 &&
-             (comm[length] == '-' || comm[length] == '\n' || comm[length] == '\0');
-    };
     if (strncmp(comm, "reims-vgpu.wind", 15) == 0) return ThreadKind::kWindow;
     if (strncmp(comm, "m2v-submit", 10) == 0 || strncmp(comm, "m2v-complete", 12) == 0 ||
         strncmp(comm, "gpu-service", 11) == 0 || strncmp(comm, "display-link", 12) == 0)
       return ThreadKind::kFrame;
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
-        strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker("rvg-queue", 9) ||
-        matches_worker("rvg-lane", 8) || matches_worker("rvg-helper", 10) ||
-        strncmp(comm, "rvg-surfaces-", 13) == 0 || strncmp(comm, "ImageReader-", 12) == 0 ||
+        strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker(comm, "rvg-queue", 9) ||
+        matches_worker(comm, "rvg-lane", 8) || matches_worker(comm, "rvg-helper", 10) ||
+        strncmp(comm, "rvg-surfaces-", 13) == 0 || matches_indexed(comm, "rvg-views-", 10) ||
+        strncmp(comm, "rvg-into-pages-", 15) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0 ||
+        strncmp(comm, "reims-vgpu.page", 15) == 0 || strncmp(comm, "ImageReader-", 12) == 0 ||
         strncmp(comm, "mali-event-hand", 15) == 0)
       return ThreadKind::kVgpu;
     if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
       return ThreadKind::kLibrary;
     return ThreadKind::kHost;
+  }
+
+  static VgpuRole classify_vgpu_role(const char* comm) {
+    if (!comm) return VgpuRole::kOther;
+    if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
+        strncmp(comm, "rvg-ring0-", 10) == 0 || strncmp(comm, "reims-vgpu.rt-h", 15) == 0)
+      return VgpuRole::kControl;
+    if (matches_worker(comm, "rvg-lane", 8)) return VgpuRole::kLane;
+    if (matches_worker(comm, "rvg-queue", 9)) return VgpuRole::kQueue;
+    return VgpuRole::kOther;
+  }
+
+  // Extract comm (inside the outermost '(...)') and utime + stime (fields 14 and 15) from a
+  // Linux /proc/self/task/<tid>/stat record. Uses strrchr(')') so comms containing spaces or
+  // parentheses parse cleanly.
+  static bool parse_proc_stat(const char* text, std::string* comm, uint64_t* ticks) {
+    if (!text) return false;
+    const char* lparen = strchr(text, '(');
+    const char* rparen = lparen ? strrchr(lparen, ')') : nullptr;
+    if (!rparen || rparen <= lparen) return false;
+    const char* p = rparen + 1;
+    if (*p != ' ' && *p != '\t') return false;
+    uint64_t utime = 0, stime = 0;
+    for (int field = 3; field <= 15; ++field) {
+      while (*p == ' ' || *p == '\t') ++p;
+      if (!*p || *p == '\n' || *p == '\r') return false;
+      if (field == 14 || field == 15) {
+        if (*p < '0' || *p > '9') return false;
+        errno = 0;
+        char* end = nullptr;
+        const unsigned long long v = strtoull(p, &end, 10);
+        if (end == p || errno == ERANGE ||
+            (*end != ' ' && *end != '\t' && *end != '\n' && *end != '\r' && *end != '\0'))
+          return false;
+        (field == 14 ? utime : stime) = static_cast<uint64_t>(v);
+        p = end;
+      } else {
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') ++p;
+      }
+    }
+    if (comm) comm->assign(lparen + 1, static_cast<size_t>(rparen - lparen - 1));
+    if (ticks) *ticks = utime <= UINT64_MAX - stime ? utime + stime : UINT64_MAX;
+    return true;
+  }
+
+  static bool read_proc_stat(int32_t tid, std::string* comm, uint64_t* ticks) {
+    char path[48];
+    snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[512];
+    const ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    return parse_proc_stat(buf, comm, ticks);
+  }
+
+  // Whether `tid` is currently a live thread in this process (avoids VFS /proc access and
+  // rejects TIDs recycled into another process).
+  static bool proc_thread_alive(int32_t tid) {
+    return tid > 0 && syscall(SYS_tgkill, getpid(), static_cast<pid_t>(tid), 0) == 0;
   }
 
   // The hint service's functions, this process's threads and clock, and what each of those
@@ -154,9 +245,14 @@ class FrameHint {
     int64_t (*now)() = nullptr;
     int32_t (*self)() = nullptr;
     ThreadKind (*thread_kind)(int32_t tid) = nullptr;
+    VgpuRole (*vgpu_role)(int32_t tid) = nullptr;
+    bool (*thread_ticks)(int32_t tid, uint64_t* ticks) = nullptr;
+    // Whether a thread of this process still exists before handing a cached snapshot to ADPF.
+    bool (*thread_alive)(int32_t tid) = nullptr;
     // A guest thread's name, false where the thread is gone: one that is gone or now another's
     // leaves the guest's session.
     bool (*guest_comm)(int32_t tid, char (&comm)[64]) = nullptr;
+    GuestWork::Read guest_runtime = nullptr;  // empty for swap-to-picture reports alone
     CreateSession create = nullptr;
     UpdateTarget update_target = nullptr;
     ReportActual report = nullptr;
@@ -168,7 +264,10 @@ class FrameHint {
   };
 
   // `say` writes a line of the host's log.
-  explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say) { defaults(); }
+  explicit FrameHint(void (*say)(const char* fmt, ...), bool guest_work = true) : say_(say) {
+    defaults();
+    if (guest_work) seams_.guest_runtime = &GuestWork::runtime;
+  }
 
   // A test's: the service and the process as `seams` gives them, with `manager` its own.
   FrameHint(void (*say)(const char* fmt, ...), const Seams& seams, void* manager)
@@ -198,24 +297,47 @@ class FrameHint {
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || !load()) return;
     const int64_t now = seams_.now();
+    const int64_t effective_target = (period_ns * 3) / 4;
+    // Record the panel-derived target before session creation so APerformanceHint_createSession
+    // starts at the real refresh target (e.g. 6.25 ms at 120 Hz) rather than locking at 16.67 ms
+    // on Android PowerHAL implementations that anchor session target on create.
+    initial_target_ns_ = effective_target;
     if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) {
       // Start with a live scan. After idle, keep reporting on the old session
       // until a new placement scan arrives instead of walking /proc at resume.
       if (!placement_scans || threads_at_ < 0)
         update_threads(now, seams_.threads(), nullptr);
       else if (pending_at_ > threads_at_ && now - pending_at_ <= 500000000) {
+        // Drop threads that exited after the placement scan before handing the snapshot to ADPF.
+        if (seams_.thread_alive) {
+          const int32_t self = seams_.self();
+          pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
+                                        [&](const Thread& t) {
+                                          return t.tid != self && !seams_.thread_alive(t.tid);
+                                        }),
+                         pending_.end());
+        }
         std::vector<int32_t> ids;
         ids.reserve(pending_.size());
         for (const Thread& t : pending_) ids.push_back(t.tid);
-        update_threads(now, std::move(ids), pending_.data());
+        update_threads(now, std::move(ids), pending_.empty() ? nullptr : pending_.data());
       }
     }
     if (unsupported_) return;
     // iOS's threads keep a clock of their own: this process's, once due, can wait frames on end
     // for a placement scan's snapshot, and theirs are not read again at each of those frames.
-    if (guests_changed_ || guests_at_ < 0 || now - guests_at_ >= kThreadRefreshNs) update_guests(now);
+    if (guests_changed_ || guests_at_ < 0 || now - guests_at_ >= kThreadRefreshNs) {
+      update_guests(now);
+      if (seams_.guest_runtime) {
+        std::vector<int32_t> apps;
+        for (const auto& g : guests_)
+          if (!g.compositor && !is_shell_guest(g.comm) &&
+              std::binary_search(guest_tids_.begin(), guest_tids_.end(), g.tid))
+            apps.push_back(g.tid);
+        guest_work_.members(apps);
+      }
+    }
     if (!session_ && !guest_session_) return;
-    const int64_t effective_target = (period_ns * 3) / 4;
     if (session_ && effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
       target_ns_ = effective_target;
     if (guest_session_ && effective_target != guest_target_ns_ &&
@@ -236,21 +358,34 @@ class FrameHint {
       sparse_since_ = last_report_at_;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
-    for (void* session : {session_, guest_session_}) {
-      if (!session) continue;
+    auto send = [&](void* session, int64_t duration) {
+      if (!session) return 0;
       if (resume && seams_.notify_workload_increase)
         seams_.notify_workload_increase(session, true, true, "idroid-resume");
-      seams_.report(session, reported_ns);
+      return seams_.report(session, duration);
+    };
+    int64_t guest_ns = reported_ns;
+    if (guest_session_ && seams_.guest_runtime) {
+      const int64_t cpu = guest_work_.sample(now, period_ns, seams_.guest_runtime);
+      if (drawn && !resume && cpu > 0) {
+        guest_ns = std::max(guest_ns, cpu);
+        ++guest_samples_;
+        guest_cpu_ns_ += cpu;
+        if (cpu > reported_ns) ++guest_bounds_;
+      }
     }
+    send(session_, reported_ns);
+    if (send(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
     note(now, actual_ns, drawn);
   }
 
   // A thread of iOS's that carries the frame (kFrameThread), `compositor` where it is the one
   // that gives the compositor's swaps: it joins the guest's session at the next frame reported.
   // Named threads are kept for as long as they stand, kMaxGuests of them at most: past that the
-  // app's named longest ago goes, and never the compositor's, which is named once. A thread
-  // named again as what it is keeps its place, and the compositor's stays the compositor's; an
-  // app's thread named the compositor's is that from then on, before the apps' in rank.
+  // app's named longest ago goes, and never the compositor's (named once) or the newest
+  // SpringBoard thread. A thread named again as what it is keeps its place, and the compositor's
+  // stays the compositor's; an app's thread named the compositor's is that from then on, before
+  // the apps' in rank.
   void add_guest(int32_t tid, bool compositor = false) {
     char comm[64] = {};
     std::lock_guard<std::mutex> hold(lock_);
@@ -258,13 +393,25 @@ class FrameHint {
     for (auto it = guests_.begin(); it != guests_.end(); ++it) {
       if (it->tid != tid) continue;
       if (it->comm == comm && (it->compositor || !compositor)) return;  // nothing new
+      if (seams_.guest_runtime) guest_work_.forget(tid);
       guests_.erase(it);
       break;
     }
     guests_.push_back({tid, comm, compositor});
     if (guests_.size() > kMaxGuests) prune_guests();
     if (guests_.size() > kMaxGuests) {
-      auto app = std::find_if(guests_.begin(), guests_.end(), [](const Guest& guest) { return !guest.compositor; });
+      int32_t newest_shell = -1;
+      for (auto it = guests_.rbegin(); it != guests_.rend(); ++it) {
+        if (!it->compositor && is_shell_guest(it->comm)) {
+          newest_shell = it->tid;
+          break;
+        }
+      }
+      auto app = std::find_if(guests_.begin(), guests_.end(), [newest_shell](const Guest& guest) {
+        return !guest.compositor && guest.tid != newest_shell;
+      });
+      if (app == guests_.end())
+        app = std::find_if(guests_.begin(), guests_.end(), [](const Guest& guest) { return !guest.compositor; });
       guests_.erase(app != guests_.end() ? app : guests_.begin());
     }
     guests_changed_ = true;
@@ -275,18 +422,45 @@ class FrameHint {
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
-  // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
-  static constexpr size_t kMaxSessionThreads = 32;
+  // The most ids a session is ever handed (see the header): below MediaTek's `>= 32` check and
+  // within the 128-byte (32-id) vendor field.
+  static constexpr size_t kMaxSessionThreads = 31;
   // The most of iOS's threads kept as named: more than a session takes, so that one left out
   // of it is still there to take once others end.
   static constexpr size_t kMaxGuests = 128;
+  // Minimum /proc stat tick delta (utime + stime, 10 ms/tick at USER_HZ=100) over a refresh
+  // window for a non-held kVgpu thread to displace a sleeping held peer, and the lower floor
+  // that keeps an already-held active thread from dropping out on boundary jitter.
+  static constexpr uint64_t kPromoteTickDelta = 2;
+  static constexpr uint64_t kRetainTickDelta = 1;
+
+  static bool matches_worker(const char* comm, const char* prefix, size_t length) {
+    return strncmp(comm, prefix, length) == 0 &&
+           (comm[length] == '-' || comm[length] == '\n' || comm[length] == '\0');
+  }
+
+  // Matches `<prefix><digits>` (with optional trailing newline from /proc/.../comm), distinguishing
+  // indexed worker threads like `rvg-views-0` from background siblings like `rvg-views-age` and
+  // `rvg-views-let-g`.
+  static bool matches_indexed(const char* comm, const char* prefix, size_t length) {
+    if (strncmp(comm, prefix, length) != 0) return false;
+    const char* p = comm + length;
+    if (*p < '0' || *p > '9') return false;
+    while (*p >= '0' && *p <= '9') ++p;
+    return *p == '\0' || *p == '\n';
+  }
 
   // What a test leaves out: the platform's own.
   void defaults() {
+    const bool proc_threads = !seams_.thread_kind;
+    const bool live_proc_threads = !seams_.threads && proc_threads;
     if (!seams_.threads) seams_.threads = &FrameHint::process_threads;
     if (!seams_.now) seams_.now = &FrameHint::now_ns;
     if (!seams_.self) seams_.self = &FrameHint::self_tid;
     if (!seams_.thread_kind) seams_.thread_kind = &FrameHint::thread_kind;
+    if (proc_threads && !seams_.vgpu_role) seams_.vgpu_role = &FrameHint::proc_vgpu_role;
+    if (proc_threads && !seams_.thread_ticks) seams_.thread_ticks = &FrameHint::proc_thread_ticks;
+    if (live_proc_threads && !seams_.thread_alive) seams_.thread_alive = &FrameHint::proc_thread_alive;
     if (!seams_.guest_comm) seams_.guest_comm = &FrameHint::any_thread_comm;
   }
 
@@ -304,8 +478,13 @@ class FrameHint {
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     const ssize_t n = read(fd, comm, sizeof comm - 1);
+    const int err = n < 0 ? errno : (n == 0 ? ESRCH : 0);
     close(fd);
-    return n > 0;
+    if (n <= 0) {
+      errno = err;
+      return false;
+    }
+    return true;
   }
 
   // Any thread's name, by its id alone.
@@ -321,16 +500,28 @@ class FrameHint {
 
   // What `tid` is, from one comm read: `reims-vgpu.wind` draws the window; the translator's
   // submit and completion threads and this host's service and display threads carry the frame;
-  // `reims-vgpu.graphics-*` control, refresh, ring0, queue, lane, helper, and surface threads
-  // (shortened on Linux to `rvg-*` inside `thread_times.rs`), the `AImageReader` output listener
-  // (`ImageReader-*`), and the Mali CSF event handler (`mali-event-hand`, spawned internally by
-  // `libGLES_mali.so` during `vkCreateDevice`) form their own tier below core frame threads so
-  // early TIDs cannot evict them on capped devices; the rest of the library's `rvg-*` /
-  // `reims-vgpu*` threads are background workers.
+  // `reims-vgpu.graphics-*` control, refresh, ring0, queue, lane, helper, surface, views, and
+  // staged-copy (`rvg-into-pages-`) threads (shortened on Linux to `rvg-*` inside
+  // `thread_times.rs`), the completion-handoff queue (`reims-vgpu.rt-h`, truncated from
+  // `reims-vgpu.rt-handed-on`), the parallel page-copy pool (`reims-vgpu.page`, truncated from
+  // `reims-vgpu.page-copy.*`), the `AImageReader` output listener (`ImageReader-*`), and the
+  // Mali CSF event handler (`mali-event-hand`, spawned internally by `libGLES_mali.so` during
+  // `vkCreateDevice`) form their own tier below core frame threads so early TIDs cannot evict
+  // them on capped devices; the rest of the library's `rvg-*` / `reims-vgpu*` threads are
+  // background workers.
   static ThreadKind thread_kind(int32_t tid) {
     char comm[64] = {};
     if (!thread_comm(tid, comm)) return ThreadKind::kHost;
     return classify_comm(comm);
+  }
+
+  static VgpuRole proc_vgpu_role(int32_t tid) {
+    char comm[64] = {};
+    return thread_comm(tid, comm) ? classify_vgpu_role(comm) : VgpuRole::kOther;
+  }
+
+  static bool proc_thread_ticks(int32_t tid, uint64_t* ticks) {
+    return read_proc_stat(tid, nullptr, ticks);
   }
 
   // Whether the hint service's functions and manager are here: looked up once.
@@ -384,26 +575,92 @@ class FrameHint {
   }
 
   struct ClassifiedThread {
-    int32_t tid;
-    ThreadKind kind;
-    bool is_self;
+    int32_t tid = 0;
+    ThreadKind kind = ThreadKind::kHost;
+    VgpuRole role = VgpuRole::kOther;
+    uint64_t tick_delta = 0;
+    bool is_self = false;
+    bool fresh_vgpu = false;
   };
 
-  // Eligible threads for an ADPF session: classifies each TID once per scan and excludes
-  // ThreadKind::kLibrary background workers (shader compile pool, age timers).
-  std::vector<ClassifiedThread> classify_eligible(const std::vector<int32_t>& source,
-                                                   const Thread* snapshot = nullptr) const {
+  // Eligible threads for an ADPF session: classifies each TID once per scan, captures kVgpu
+  // sub-role, freshness and recent CPU tick delta, and excludes ThreadKind::kLibrary workers.
+  std::vector<ClassifiedThread> classify_eligible(
+      const std::vector<int32_t>& source, const std::vector<int32_t>& prev_all,
+      const Thread* snapshot, std::unordered_map<int32_t, uint64_t>* next_ticks, bool* saw_ticks,
+      bool* tick_source) const {
+    if (next_ticks) next_ticks->clear();
+    if (saw_ticks) *saw_ticks = false;
+    const bool direct_proc_stat = !snapshot && seams_.thread_kind == &FrameHint::thread_kind &&
+                                  seams_.vgpu_role == &FrameHint::proc_vgpu_role &&
+                                  seams_.thread_ticks == &FrameHint::proc_thread_ticks;
+    if (tick_source) *tick_source = direct_proc_stat || (!snapshot && seams_.thread_ticks != nullptr);
     std::vector<ClassifiedThread> eligible;
     eligible.reserve(source.size());
     const int32_t self = seams_.self();
     for (size_t i = 0; i < source.size(); ++i) {
+      if (snapshot && snapshot[i].has_ticks && tick_source) *tick_source = true;
       const int32_t tid = source[i];
       if (tid == self) {
-        eligible.push_back({tid, ThreadKind::kWindow, true});
+        eligible.push_back({tid, ThreadKind::kWindow, VgpuRole::kOther, 0, true, false});
         continue;
       }
-      const ThreadKind kind = snapshot ? classify_comm(snapshot[i].comm.c_str()) : seams_.thread_kind(tid);
-      if (kind != ThreadKind::kLibrary) eligible.push_back({tid, kind, false});
+      ThreadKind kind = ThreadKind::kHost;
+      VgpuRole role = VgpuRole::kOther;
+      uint64_t ticks = 0;
+      bool has_ticks = false;
+      auto from_comm = [&](const char* comm) {
+        kind = classify_comm(comm);
+        if (kind == ThreadKind::kVgpu) role = classify_vgpu_role(comm);
+      };
+      if (snapshot) {
+        from_comm(snapshot[i].comm.c_str());
+        if (kind == ThreadKind::kVgpu && snapshot[i].has_ticks) {
+          ticks = snapshot[i].ticks;
+          has_ticks = true;
+        }
+      } else if (direct_proc_stat) {
+        std::string comm;
+        char raw_comm[64] = {};
+        if (read_proc_stat(tid, &comm, &ticks)) {
+          from_comm(comm.c_str());
+          has_ticks = (kind == ThreadKind::kVgpu);
+        } else if (thread_comm(tid, raw_comm)) {
+          from_comm(raw_comm);
+        } else if ((errno == ENOENT || errno == ESRCH) && seams_.thread_alive &&
+                   !seams_.thread_alive(tid)) {
+          continue;
+        }
+      } else {
+        kind = seams_.thread_kind(tid);
+        if (kind == ThreadKind::kVgpu) {
+          if (seams_.vgpu_role) role = seams_.vgpu_role(tid);
+          has_ticks = seams_.thread_ticks && seams_.thread_ticks(tid, &ticks);
+        }
+      }
+      if (kind == ThreadKind::kLibrary) continue;
+      uint64_t delta = 0;
+      const bool in_prev_all =
+          !prev_all.empty() && std::find(prev_all.begin(), prev_all.end(), tid) != prev_all.end();
+      bool fresh_vgpu = kind == ThreadKind::kVgpu && !prev_all.empty() && !in_prev_all;
+      if (kind == ThreadKind::kVgpu && has_ticks) {
+        if (saw_ticks) *saw_ticks = true;
+        if (next_ticks) (*next_ticks)[tid] = ticks;
+        if (has_tick_baseline_) {
+          const auto it = vgpu_ticks_.find(tid);
+          if (it != vgpu_ticks_.end()) {
+            fresh_vgpu = ticks < it->second;
+            delta = !fresh_vgpu ? ticks - it->second : ticks;
+          } else if (!in_prev_all) {
+            fresh_vgpu = true;
+            delta = ticks;
+          }
+        }
+      } else if (kind == ThreadKind::kVgpu && next_ticks) {
+        const auto it = vgpu_ticks_.find(tid);
+        if (it != vgpu_ticks_.end()) (*next_ticks)[tid] = it->second;
+      }
+      eligible.push_back({tid, kind, role, delta, false, fresh_vgpu});
     }
     return eligible;
   }
@@ -418,11 +675,21 @@ class FrameHint {
   // Rank eligible threads (excluding kLibrary) using the already-captured classification: the
   // thread reporting the frame, the window thread that draws it, the core translation/display
   // threads, the frame-critical vGPU, display-reader, and driver-event threads, then the host's
-  // other threads. Within each group keep current members ahead of new arrivals, so a new thread
-  // of a tier can replace a lower tier without displacing a peer.
+  // other threads. Within kVgpu, rank recently active workers (with hysteresis), then held
+  // foreground control/ring0/handoff and lane threads, then freshly arrived 0-tick
+  // control/ring0/handoff and lane threads, then held support/staged-copy/display-reader/
+  // driver-event threads, then freshly arrived 0-tick support/staged-copy/display-reader/
+  // driver-event threads, then held sleeping queue workers, and finally remaining unheld idle
+  // threads by role and TID.
   std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified) const {
-    std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_vgpu,
-        fresh_vgpu, held_host, fresh_host;
+    struct VgpuCandidate {
+      int32_t tid;
+      VgpuRole role;
+      uint64_t tick_delta;
+      bool held, active, fresh;
+    };
+    std::vector<int32_t> held_window, fresh_window, held_frame, fresh_frame, held_host, fresh_host;
+    std::vector<VgpuCandidate> vgpu;
     std::vector<int32_t> chosen;
     for (const ClassifiedThread& entry : classified) {
       if (entry.is_self) {
@@ -439,8 +706,10 @@ class FrameHint {
           list = held ? &held_frame : &fresh_frame;
           break;
         case ThreadKind::kVgpu:
-          list = held ? &held_vgpu : &fresh_vgpu;
-          break;
+          vgpu.push_back({entry.tid, entry.role, entry.tick_delta, held,
+                          entry.tick_delta >= (held ? kRetainTickDelta : kPromoteTickDelta),
+                          entry.fresh_vgpu});
+          continue;
         case ThreadKind::kLibrary:
           continue;
         case ThreadKind::kHost:
@@ -449,8 +718,28 @@ class FrameHint {
       }
       list->push_back(entry.tid);
     }
-    for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame, &held_vgpu,
-                             &fresh_vgpu, &held_host, &fresh_host})
+    std::sort(vgpu.begin(), vgpu.end(), [](const VgpuCandidate& a, const VgpuCandidate& b) {
+      const auto band = [](const VgpuCandidate& c) {
+        const bool fg = (c.role == VgpuRole::kControl || c.role == VgpuRole::kLane);
+        if (c.active) return 0;
+        if (c.held && fg) return 1;
+        if (c.fresh && fg) return 2;
+        if (c.held && c.role != VgpuRole::kQueue) return 3;
+        if (c.fresh && c.role != VgpuRole::kQueue) return 4;
+        if (c.held) return 5;
+        return 6;
+      };
+      const int ba = band(a), bb = band(b);
+      if (ba != bb) return ba < bb;
+      if (ba == 0 && a.tick_delta != b.tick_delta) return a.tick_delta > b.tick_delta;
+      if (a.role != b.role) return a.role < b.role;
+      if (a.held != b.held) return a.held > b.held;
+      return a.tid < b.tid;
+    });
+    for (const auto* list : {&held_window, &fresh_window, &held_frame, &fresh_frame})
+      chosen.insert(chosen.end(), list->begin(), list->end());
+    for (const VgpuCandidate& c : vgpu) chosen.push_back(c.tid);
+    for (const auto* list : {&held_host, &fresh_host})
       chosen.insert(chosen.end(), list->begin(), list->end());
     return chosen;
   }
@@ -462,7 +751,9 @@ class FrameHint {
     if (session_) {
       if (seams_.set_threads(session_, want.data(), count) != 0) return false;
     } else {
-      session_ = seams_.create(manager_, want.data(), count, target_ns_ ? target_ns_ : kSecondNs / 60);
+      const int64_t create_target =
+          target_ns_ ? target_ns_ : (initial_target_ns_ ? initial_target_ns_ : kSecondNs / 60);
+      session_ = seams_.create(manager_, want.data(), count, create_target);
       if (!session_) return false;
     }
     tids_.assign(want.begin(), want.begin() + count);
@@ -485,22 +776,67 @@ class FrameHint {
     const int32_t self = seams_.self();
     const bool new_reporter = self != reporter_;
     reporter_ = self;
-    if (all == all_) {
-      if (!session_ || !new_reporter || !seams_.set_threads ||
-          std::binary_search(tids_.begin(), tids_.end(), self) ||
-          !std::binary_search(all.begin(), all.end(), self)) return;
-      // A different connection can report frames without changing the roster.
-      // Retain the accepted size and old session if the hint service refuses.
-      auto classified = classify_eligible(all, snapshot);
-      if (tids_.size() <= classified.size()) try_threads(preferred(classified), tids_.size());
-      return;
-    }
-    all_ = std::move(all);
-    std::vector<ClassifiedThread> classified = classify_eligible(all_, snapshot);
+    const bool same_tids = (all == all_);
+    const bool reporter_handoff =
+        same_tids && session_ && new_reporter && seams_.set_threads &&
+        !std::binary_search(tids_.begin(), tids_.end(), self) &&
+        std::binary_search(all.begin(), all.end(), self);
+    const bool track_ticks = same_tids && session_ && (snapshot || seams_.thread_ticks);
+    if (same_tids && !reporter_handoff && !track_ticks) return;
+    const std::vector<int32_t> prev_all = all_;
+    if (!same_tids) all_ = std::move(all);
+
+    std::unordered_map<int32_t, uint64_t> next_ticks;
+    bool saw_ticks = false, has_tick_source = false;
+    std::vector<ClassifiedThread> classified =
+        classify_eligible(all_, prev_all, snapshot, &next_ticks, &saw_ticks, &has_tick_source);
+    struct CommitTicks {
+      FrameHint* self;
+      std::unordered_map<int32_t, uint64_t>* next;
+      bool *saw, *tick_source;
+      ~CommitTicks() {
+        if (*saw) self->has_tick_baseline_ = true;
+        if (*saw || (self->has_tick_baseline_ && *tick_source)) self->vgpu_ticks_ = std::move(*next);
+      }
+    } commit_ticks{this, &next_ticks, &saw_ticks, &has_tick_source};
+
     if (classified.empty()) return;
     std::vector<int32_t> eligible = extract_tids(classified);
     if (matches_current_session(eligible)) return;
-    if (session_ && eligible.size() > kMaxSessionThreads && tids_.size() == kMaxSessionThreads) {
+    size_t n = 0;
+    std::vector<int32_t> ranked;
+    if (same_tids) {
+      // Keep an accepted smaller cap while TIDs stand; rotate on a new reporter handoff
+      // (including equal-sized handoffs after a worker rename) or when active kVgpu overtakes idle.
+      std::vector<int32_t> promoted_vgpu;
+      if (reporter_handoff) {
+        if (eligible.size() < tids_.size()) return;
+      } else {
+        if (eligible.size() <= tids_.size()) return;
+        for (const ClassifiedThread& e : classified) {
+          if (e.kind != ThreadKind::kVgpu || std::binary_search(tids_.begin(), tids_.end(), e.tid))
+            continue;
+          if (e.tick_delta >= kPromoteTickDelta || (e.fresh_vgpu && e.role != VgpuRole::kQueue))
+            promoted_vgpu.push_back(e.tid);
+        }
+        if (promoted_vgpu.empty()) return;
+      }
+      ranked = preferred(classified);
+      n = std::min(tids_.size(), ranked.size());
+      if (reporter_handoff) {
+        if (matches_current_session({ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(n)}))
+          return;
+      } else {
+        // Only rotate if an independently promoted kVgpu worker actually enters the final capped
+        // selection; otherwise activity below the cutoff would keep retrying a refused handoff.
+        std::sort(promoted_vgpu.begin(), promoted_vgpu.end());
+        const bool enters_cap = std::any_of(
+            ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(n), [&](int32_t tid) {
+              return std::binary_search(promoted_vgpu.begin(), promoted_vgpu.end(), tid);
+            });
+        if (!enters_cap) return;
+      }
+    } else if (session_ && eligible.size() > kMaxSessionThreads && tids_.size() == kMaxSessionThreads) {
       // Skip a Binder update or API 33 rebuild when only workers outside the cap changed.
       auto selected = preferred(classified);
       selected.resize(kMaxSessionThreads);
@@ -524,20 +860,23 @@ class FrameHint {
       return try_threads(src, n);
     };
 
-    size_t n = 0;
-    std::vector<int32_t> ranked;
-    if (try_initial(classified, eligible, ranked, n)) return;
+    if (same_tids ? try_threads(ranked, n) : try_initial(classified, eligible, ranked, n)) return;
 
     // A transient thread exit between /proc/self/task scan and create/setThreads can cause
     // EINVAL. Re-read live TIDs once and retry the filtered set before shrinking the session.
     auto fresh = seams_.threads();
     if (!fresh.empty() && fresh != all_) {
       all_ = std::move(fresh);
-      classified = classify_eligible(all_);
+      classified = classify_eligible(all_, prev_all, nullptr, &next_ticks, &saw_ticks, &has_tick_source);
       if (classified.empty()) return;
       eligible = extract_tids(classified);
       if (matches_current_session(eligible)) return;
       if (try_initial(classified, eligible, ranked, n)) return;
+    } else if (same_tids && session_) {
+      // Live TIDs did not change and the previous session is still intact: keep its
+      // accepted size instead of halving down on a refused same-TID rotation or handoff.
+      refused(n);
+      return;
     }
 
     const size_t first = n;  // the largest count actually handed over, for the refusal line
@@ -582,14 +921,31 @@ class FrameHint {
     }
   }
 
+  // Whether a guest thread name matches SpringBoard (with or without /proc's trailing newline).
+  static bool is_shell_guest(const std::string& comm) {
+    return comm == "SpringBoard" || comm == "SpringBoard\n";
+  }
+
   // The order the guest's session takes iOS's threads in where it takes fewer than all: the
-  // compositor's, which every frame crosses, then the apps' from the one named last.
+  // compositor's, which every frame crosses; then at most one SpringBoard main thread (the
+  // newest), which drives Dynamic Island, Home Screen and the app switcher; then all remaining
+  // app threads from the one named last. Capping shell priority at one slot keeps at least 29 of
+  // the 31 ADPF slots available to other apps.
   std::vector<int32_t> ranked_guests() const {
     std::vector<int32_t> ranked;
     ranked.reserve(guests_.size());
-    for (bool compositor : {true, false})
-      for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
-        if (it->compositor == compositor) ranked.push_back(it->tid);
+    for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
+      if (it->compositor) ranked.push_back(it->tid);
+    int32_t shell_tid = -1;
+    for (auto it = guests_.rbegin(); it != guests_.rend(); ++it) {
+      if (!it->compositor && is_shell_guest(it->comm)) {
+        shell_tid = it->tid;
+        ranked.push_back(it->tid);
+        break;
+      }
+    }
+    for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
+      if (!it->compositor && it->tid != shell_tid) ranked.push_back(it->tid);
     return ranked;
   }
 
@@ -603,12 +959,15 @@ class FrameHint {
     if (guest_session_ && seams_.set_threads) {
       if (seams_.set_threads(guest_session_, take.data(), take.size()) != 0) return false;
     } else {
-      const int64_t target = guest_target_ns_ ? guest_target_ns_ : target_ns_ ? target_ns_ : kSecondNs / 60;
+      const int64_t target = guest_target_ns_     ? guest_target_ns_
+                             : target_ns_         ? target_ns_
+                             : initial_target_ns_ ? initial_target_ns_
+                                                  : kSecondNs / 60;
       void* session = seams_.create(manager_, take.data(), take.size(), target);
       if (!session) return false;
       if (guest_session_) seams_.close(guest_session_);
       guest_session_ = session;
-      guest_target_ns_ = target;
+      guest_target_ns_ = guest_target_ns_ ? guest_target_ns_ : target_ns_;
     }
     guest_tids_ = std::move(take);
     guest_refused_ = false;
@@ -629,7 +988,7 @@ class FrameHint {
     guests_changed_ = false;
     guests_at_ = now;
     prune_guests();
-    const std::vector<int32_t> ranked = ranked_guests();
+    std::vector<int32_t> ranked = ranked_guests();
     if (ranked == guest_asked_) return;
     guest_asked_ = ranked;
     if (ranked.empty()) {
@@ -639,16 +998,38 @@ class FrameHint {
       return;
     }
     size_t n = std::min(ranked.size(), kMaxSessionThreads);
-    const size_t first = n;  // the largest count handed over, for the refusal line
-    const size_t cap = platform_limit();
-    while (!try_guests(ranked, n)) {
-      if (n <= 1) {
-        if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", first);
-        guest_refused_ = true;
+    if (try_guests(ranked, n)) return;
+
+    // A transient guest exit between prune_guests() and create/setThreads can cause EINVAL.
+    // Re-prune once and retry the surviving set before shrinking the session.
+    prune_guests();
+    std::vector<int32_t> fresh = ranked_guests();
+    if (fresh != ranked) {
+      const size_t fresh_n = std::min(fresh.size(), kMaxSessionThreads);
+      const bool prefix_changed =
+          fresh_n != n ||
+          !std::equal(fresh.begin(), fresh.begin() + static_cast<std::ptrdiff_t>(fresh_n),
+                      ranked.begin());
+      ranked = std::move(fresh);
+      guest_asked_ = ranked;
+      if (ranked.empty()) {
+        if (guest_session_) seams_.close(guest_session_);
+        guest_session_ = nullptr;
+        guest_tids_.clear();
         return;
       }
-      n = cap && cap < n ? cap : (n + 1) / 2;
+      n = fresh_n;
+      if (prefix_changed && try_guests(ranked, n)) return;
     }
+
+    const size_t first = n;  // the largest count handed over, for the refusal line
+    const size_t cap = platform_limit();
+    while (n > 1) {
+      n = cap && cap < n ? cap : (n + 1) / 2;
+      if (try_guests(ranked, n)) return;
+    }
+    if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", first);
+    guest_refused_ = true;
   }
 
   // The log's one line for a refused session, for as long as none is taken.
@@ -682,6 +1063,12 @@ class FrameHint {
     if (timed_out_)
       say_("the frame hint: %zu presents timed out waiting for the window's draw in %.2f s",
            timed_out_, seconds);
+    if (guest_samples_ || guest_errors_) {
+      say_("guest work: %u samples, %u above copy, %lld us mean CPU, %u errors",
+           guest_samples_, guest_bounds_,
+           static_cast<long long>(guest_samples_ ? guest_cpu_ns_ / guest_samples_ / 1000 : 0), guest_errors_);
+      guest_cpu_ns_ = guest_samples_ = guest_bounds_ = guest_errors_ = 0;
+    }
     times_.clear();
     timed_out_ = 0;
     since_ = now;
@@ -708,6 +1095,9 @@ class FrameHint {
   std::vector<int32_t> guest_asked_;  // those standing when it was last asked for, in rank
   int64_t guest_target_ns_ = 0;
   bool guest_refused_ = false;
+  GuestWork guest_work_;
+  int64_t guest_cpu_ns_ = 0;
+  unsigned guest_samples_ = 0, guest_bounds_ = 0, guest_errors_ = 0;
   std::vector<int32_t> all_;   // this process's, as last read
   int32_t reporter_ = 0;  // last reporter observed at the normal scan interval
   std::vector<Thread> pending_;
@@ -715,8 +1105,11 @@ class FrameHint {
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
   int64_t sparse_since_ = -1;
+  int64_t initial_target_ns_ = 0;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;
   std::vector<int64_t> times_;
   size_t timed_out_ = 0;
+  std::unordered_map<int32_t, uint64_t> vgpu_ticks_;  // live kVgpu TIDs' last cumulative stat ticks
+  bool has_tick_baseline_ = false;
 };

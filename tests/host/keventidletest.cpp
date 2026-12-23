@@ -37,9 +37,10 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
 }
 
 namespace ipc {
-bool peek(uint32_t, uint32_t*, uint32_t*) { return false; }
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) { return 0; }
-void set_ready_hook(uint32_t, ReadyHook, uint64_t) {}
+bool peek(uint32_t, uint32_t*, uint32_t*, uint64_t) { return false; }
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t) { return 0; }
+uint64_t ready_hook_key(uint32_t) { return 1; }
+uint64_t set_ready_hook(uint32_t, ReadyHook, uint64_t) { return 1; }
 void set_ready_batch_hook(ReadyBatchHook) {}
 void clear_ready_hook(uint32_t, uint64_t) {}
 }  // namespace ipc
@@ -64,6 +65,20 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
   *exited = false;
   *status = 0;
   return true;
+}
+// Registration and the watcher's batched reads, from the per-pid stubs above (the word above
+// stands in for this process's own; nothing follows a process here).
+bool watch_proc(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status, ExitWatch** watch) {
+  return event_state(pid, execs, forks, exited, status, watch);
+}
+void unwatch_proc(int32_t) {}
+void event_states(EventState* st, int n) {
+  for (int i = 0; i < n; ++i)
+    st[i].found = event_state(st[i].pid, &st[i].execs, &st[i].forks, &st[i].exited, &st[i].status, &st[i].watch);
+}
+void signal_posts_all(int32_t pid, uint32_t (&out)[32]) {
+  out[0] = 0;
+  for (int s = 1; s < 32; ++s) out[s] = signal_posts(pid, s);
 }
 }  // namespace proc
 

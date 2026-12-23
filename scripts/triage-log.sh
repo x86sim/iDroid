@@ -2,23 +2,48 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Sorts what ended or troubled guest processes in an ikernel.log by kind, most frequent first,
 # so a boot's crashes are read as a table instead of a scroll:
-#   scripts/triage-log.sh ikernel.log
+#   scripts/triage-log.sh [--all-crashes] ikernel.log
+# --all-crashes lists every guest crash group instead of the first 30.
 # Kinds: guest crashes (a fault or a breakpoint: the guest's own code), aborts with a reason
 # (the guest gave up and said why), library messages (uncaught exceptions, libc's abort text),
-# host signal observations (the sender is unknown), faults that were only reported
+# processes ended by another guest's SIGKILL (launchd, RunningBoard: iOS's own housekeeping),
+# host signal observations (the sender is unknown: Android, a vendor's process manager), faults that were only reported
 # (os_fault_with_payload: often the cause of a crash that follows), and - for a screen that
 # stays empty or frozen without any crash - the display and GPU's own lines, memory pressure
 # (jetsam), and the links that did not come up.
 set -e
-L="${1:?usage: scripts/triage-log.sh ikernel.log}"
+crash_count=count
+if [ "${1-}" = --all-crashes ]; then
+  crash_count=rank
+  shift
+fi
+L="${1:?usage: scripts/triage-log.sh [--all-crashes] ikernel.log}"
 [ -f "$L" ] && [ -r "$L" ] || { echo "cannot read log: $L" >&2; exit 1; }
 export LC_ALL=C
+# Logs copied through Windows tools may have CRLF endings. Strip only a CR
+# at the end of a line, so exact event matches and grouped counts agree with
+# the same LF log. Leave ordinary logs and the input file untouched.
+cr=$(printf '\r')
+if grep -aq "${cr}$" < "$L"; then
+  normalized=$(mktemp)
+  trap 'rm -f "$normalized"' EXIT
+  trap 'exit 1' HUP INT TERM
+  sed "s/${cr}$//" < "$L" > "$normalized"
+  L=$normalized
+fi
 section() { printf '\n== %s\n' "$1"; }
-count() { sort | uniq -c | sort -rn | head -n "${1:-30}"; }
+rank() { sort | uniq -c | sort -rn; }
+count() { rank | head -n "${1:-30}"; }
 
 section "guest crashes (program, signal, pc)"
 grep -aE '^ikernel: guest .* pid [0-9]+\): signal .* pc ' "$L" |
-  sed -E 's/^ikernel: guest (fault|breakpoint \(brk\)|illegal instruction) \((.*) pid [0-9]+\): (signal [0-9]+) code -?[0-9]+ pc (0x[0-9a-f]+|0).*/\2  \3  pc \4/' | count
+  sed -E 's/^ikernel: guest (fault|breakpoint \(brk\)|illegal instruction) \((.*) pid [0-9]+\): (signal [0-9]+) code -?[0-9]+ pc (0x[0-9a-f]+|0).*/\2  \3  pc \4/' | "$crash_count"
+
+# signals.cpp records faults outside guest code separately. The address and
+# link register can vary between occurrences at the same program counter.
+section "host faults (program, signal, pc)"
+word='(0x[0-9a-f]+|0)'
+sed -nE "s/^ikernel: host fault (signal [0-9]+) pc $word lr $word addr $word \\((.*)\\)$/\\5  \\1  pc \\2/p" "$L" | count
 
 section "aborts with a reason (program, reason)"
 grep -aE '^ikernel: abort_with_payload' "$L" |
@@ -27,16 +52,23 @@ grep -aE '^ikernel: abort_with_payload' "$L" |
 section "library messages (uncaught exceptions, abort text)"
 grep -aE "^  [A-Za-z0-9_.+-]+'s message: " "$L" | sed -E 's/^  //' | count 20
 
+# Guest diagnostics can quote host signals. Match the process exit record itself.
+host_exit='^ikernel: pid [0-9]+ \((.*), host [0-9]+\) ended without notice: '
+host_sigkill="${host_exit}(host signal 9)$"
+host_signal="${host_exit}(host signal [0-9]+)$"
+guest_signal='^ikernel: pid [0-9]+ \((.*), host [0-9]+\) ended by pid [0-9]+ \((.*)\): (signal [0-9]+)$'
+
+section "ended by a guest's signal (program, sender)"
+sed -nE "s/$guest_signal/\1  by \2  \3/p" "$L" | count
+
 section "host signal 9 (sender unknown)"
-grep -aE 'ended without notice: host signal 9$' "$L" |
-  sed -E 's/^ikernel: pid [0-9]+ \((.*), host [0-9]+\) ended without notice: (host signal [0-9]+)$/\1  \2/' | count
+sed -nE "s/$host_sigkill/\1  \2/p" "$L" | count
 
 section "other host signal observations"
-grep -aE 'ended without notice: host signal' "$L" | grep -avE 'host signal 9$' |
-  sed -E 's/^ikernel: pid [0-9]+ \((.*), host [0-9]+\) ended without notice: (host signal [0-9]+)$/\1  \2/' | count
+sed -nE "s/$host_signal/\1  \2/p" "$L" | grep -avE 'host signal 9$' | count
 
 section "host exits without notice (program, exit status)"
-sed -nE 's/^ikernel: pid [0-9]+ \((.*), host [0-9]+\) ended without notice: (exit status [0-9]+)$/\1  \2/p' "$L" | count
+sed -nE "s/${host_exit}(exit status [0-9]+)$/\1  \2/p" "$L" | count
 
 section "faults only reported (os_fault_with_payload)"
 grep -aE '^ikernel: os_fault_with_payload' "$L" | sed -E 's/^ikernel: os_fault_with_payload //' | count 15
@@ -69,10 +101,11 @@ grep -aE '^ikernel: (panel|audio|volume|torch|battery|wifi) link: ' "$L" |
   sed -E 's/^ikernel: //' | count 10
 
 section "totals"
-printf 'crashes %s  aborts %s  host SIGKILL reports %s  reported faults %s\n' \
+printf 'crashes %s  aborts %s  host SIGKILL reports %s  ended by a guest %s  reported faults %s\n' \
   "$(grep -acE '^ikernel: guest .* pid [0-9]+\): signal .* pc ' "$L" || true)" \
   "$(grep -acE '^ikernel: abort_with_payload' "$L" || true)" \
-  "$(grep -acE 'ended without notice: host signal 9$' "$L" || true)" \
+  "$(grep -acE "$host_sigkill" "$L" || true)" \
+  "$(grep -acE "$guest_signal" "$L" || true)" \
   "$(grep -acE '^ikernel: os_fault_with_payload' "$L" || true)"
 printf 'CPU-only window server %s  jetsam %s  reboots %s\n' \
   "$(grep -acE '^ikernel: .*the window server stays on the CPU$' "$L" || true)" \

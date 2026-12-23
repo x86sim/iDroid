@@ -143,6 +143,8 @@ func migrateRegistry(dir string) error {
 				battery = true
 			case name == vStr("gamepad"):
 				replace = gamepadService
+			case name == vStr("stylus"):
+				replace = stylusService
 			case name == vStr("mouse"):
 				replace = mouseService
 			default:
@@ -158,7 +160,7 @@ func migrateRegistry(dir string) error {
 		if !battery {
 			services = append(services, nodeValue(batteryService(next)))
 		}
-		for _, n := range append(motionServices(&ids{}), ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{})) {
+		for _, n := range append(motionServices(&ids{}), stylusService(&ids{}), ringerService(&ids{}), keyboardService(&ids{}), gamepadService(&ids{}), mouseService(&ids{}), lightService(&ids{})) {
 			if !names[vStr(n.name)] {
 				n.id = next.take()
 				services = append(services, nodeValue(n))
@@ -168,6 +170,9 @@ func migrateRegistry(dir string) error {
 		platform.set("children", services)
 		singleFramebufferLayer(v)
 		addBacklightControl(v, next)
+		clampBacklightEDR(v)
+		removeDeviceTreeNodes(v)
+		wrapBlockStorageDevice(v, next)
 		return writeRegistryAndStamp(dir, v, registryVersion)
 	}
 	return fmt.Errorf("registry has no AppleARMPE node")
@@ -236,5 +241,93 @@ func addBacklightControl(v value, next *ids) {
 	}
 	for _, child := range children {
 		addBacklightControl(child, next)
+	}
+}
+
+// clampBacklightEDR clamps EDR headroom properties on the DeviceTree backlight node
+// in legacy registries migrated without a retained DeviceTree.
+func clampBacklightEDR(v value) {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	if name, _ := node.get("name"); name == vStr("backlight") {
+		if props, i := node.get("props"); i >= 0 {
+			if d, ok := props.(vDict); ok {
+				clampBacklightEDRHeadroom(&d)
+				node[i].v = d
+			}
+		}
+		return
+	}
+	for _, child := range children {
+		clampBacklightEDR(child)
+	}
+}
+
+// removeDeviceTreeNodes strips removed DeviceTree nodes (e.g. ane) from legacy
+// registries migrated without a retained DeviceTree.
+func removeDeviceTreeNodes(v value) {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	var kept vArray
+	for i, child := range children {
+		if cn, _, ok := registryNodes(child); ok {
+			if planes, _ := cn.get("planes"); planes == vNum(2) {
+				if name, _ := cn.get("name"); name != nil {
+					if s, ok := name.(vStr); ok && removed[string(s)] {
+						if kept == nil {
+							kept = append(make(vArray, 0, len(children)-1), children[:i]...)
+						}
+						continue
+					}
+				}
+			}
+		}
+		removeDeviceTreeNodes(child)
+		if kept != nil {
+			kept = append(kept, child)
+		}
+	}
+	if kept != nil {
+		node.set("children", kept)
+	}
+}
+
+// wrapBlockStorageDevice places the physical whole disk (APPLE SSD, disk0) beneath an
+// IOBlockStorageDevice parent in legacy registries, matching buildRegistryWithIdentity.
+func wrapBlockStorageDevice(v value, next *ids) {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	if class, _ := node.get("class"); class == vStr("IOBlockStorageDevice") {
+		return
+	}
+	for i, child := range children {
+		cnode, _, _ := registryNodes(child)
+		if class, _ := cnode.get("class"); class == vStr("IOMedia") {
+			if props, _ := cnode.get("props"); props != nil {
+				if d, ok := props.(vDict); ok {
+					bsd, _ := d.get("BSD Name")
+					whole, _ := d.get("Whole")
+					if bsd == vStr("disk0") && whole == vBool(true) {
+						blk := nodeValue(&regNode{
+							name:   "IOBlockStorageDevice",
+							class:  "IOBlockStorageDevice",
+							chain:  []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+							planes: 1,
+							id:     next.take(),
+						}).(vDict)
+						blk.set("children", vArray{child})
+						children[i] = blk
+						return
+					}
+				}
+			}
+		}
+		wrapBlockStorageDevice(child, next)
 	}
 }

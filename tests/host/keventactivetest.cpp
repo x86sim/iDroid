@@ -34,7 +34,8 @@ void logf(const char*, ...) {}
 static ThreadHost g_test_thread{};
 static ThreadHost* g_cur_thread = nullptr;
 ThreadHost* current_thread() { return g_cur_thread; }
-bool thread_ending() { return false; }
+static thread_local bool ending;
+bool thread_ending() { return ending; }
 
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   return pthread_create(t, attr, main, arg);
@@ -74,6 +75,13 @@ void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
+// The process watcher's batched reads and EVFILT_PROC subscriptions (it never runs here).
+bool watch_proc(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
+void unwatch_proc(int32_t) {}
+void event_states(EventState*, int) {}
+void signal_posts_all(int32_t, uint32_t (&out)[32]) {
+  for (auto& n : out) n = 0;
+}
 }  // namespace proc
 
 namespace threads {
@@ -126,7 +134,16 @@ static void mock_set_msgs(uint32_t port, int n) {
 
 void set_ready_batch_hook(ReadyBatchHook) {}
 
-void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
+static void (*on_identity)();
+uint64_t ready_hook_key(uint32_t name) {
+  if (auto step = on_identity) {
+    on_identity = nullptr;
+    step();
+  }
+  return name < kMaxMockPorts ? static_cast<uint64_t>(name) + 1 : 0;
+}
+
+uint64_t set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
   bool ready = false;
   {
     std::lock_guard<std::mutex> g(g_ipc_mu);
@@ -137,6 +154,7 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
     }
   }
   if (ready && hook) hook(cookie);
+  return ready_hook_key(name);
 }
 
 void clear_ready_hook(uint32_t name, uint64_t cookie) {
@@ -147,7 +165,8 @@ void clear_ready_hook(uint32_t name, uint64_t cookie) {
   }
 }
 
-bool peek(uint32_t name, uint32_t* size, uint32_t* member) {
+bool peek(uint32_t name, uint32_t* size, uint32_t* member, uint64_t key) {
+  if (key && key != ready_hook_key(name)) return false;
   std::lock_guard<std::mutex> g(g_ipc_mu);
   if (name >= kMaxMockPorts || g_ports[name].msgs <= 0) return false;
   if (size) *size = kMockMsgSize;
@@ -156,7 +175,11 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member) {
 }
 
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t cap,
-                      uint32_t* out_size, uint32_t* out_member, bool* out_more) {
+                      uint32_t* out_size, uint32_t* out_member, bool* out_more, uint64_t key) {
+  if (key && key != ready_hook_key(name)) {
+    if (out_more) *out_more = false;
+    return MACH_RCV_INVALID_NAME;
+  }
   std::lock_guard<std::mutex> g(g_ipc_mu);
   if (name >= kMaxMockPorts || g_ports[name].msgs <= 0) {
     if (out_more) *out_more = false;
@@ -881,6 +904,54 @@ void test_workq_and_workloop() {
   check_active_invariants(wkq, 0, "wl: removed on delete");
 }
 
+void test_ending_workloop_waiter() {
+  KevHold h;
+  int kq = find_workloop(0x7f00014, true);
+  check(kq >= 0, "exec: allocate workloop");
+  if (kq < 0) return;
+  Kev wait{};
+  wait.ident = 91;
+  wait.filter = EVFILT_WORKLOOP;
+  wait.flags = EV_ADD;
+  wait.fflags = NOTE_WL_SYNC_WAIT;
+  ending = true;
+  int err = apply_workloop(kq, wait);
+  ending = false;
+  check(err == d::EINTR_ && find(kq, wait.ident, wait.filter, 0, false) < 0,
+        "exec: synchronous waiter leaves without a stale knote");
+}
+
+void test_readd_pins_workloop() {
+  constexpr uint64_t id = 0x7f00013;
+  ipc::mock_set_msgs(91, 0);
+  KevHold h;
+  int kq = find_workloop(id, true);
+  check(kq >= 0, "re-add: allocate idle workloop");
+  if (kq < 0) return;
+  Kev add{};
+  add.ident = 91;
+  add.filter = EVFILT_MACHPORT;
+  add.flags = EV_ADD;
+  check(!apply(kq, add), "re-add: register port");
+  ipc::on_identity = [] {
+    KevHold nested;
+    int slot = find_workloop(id, false);
+    if (slot < 0) return;
+    int old = find(slot, 91, EVFILT_MACHPORT, 0, false);
+    check(old >= 0, "re-add: original registration exists");
+    if (old < 0) return;
+    drop(old);
+    reclaim_workloops();
+    check(find_workloop(id, false) == slot, "re-add: empty workloop keeps its index during lookup");
+  };
+  check(!apply(kq, add) && !ipc::on_identity, "re-add: install after concurrent delete");
+  int fresh = find(kq, 91, EVFILT_MACHPORT, 0, false);
+  check(fresh >= 0 && !g_kqs[kq].active_refs, "re-add: release pin after registration");
+  if (fresh >= 0) drop(fresh);
+  reclaim_workloops();
+  check(find_workloop(id, false) < 0, "re-add: empty workloop can be reclaimed again");
+}
+
 void test_reset_after_fork() {
   auto kr = kqueue_create();
   check(!kr.err && kr.v0 > 0, "fork-reset: parent kqueue_create");
@@ -926,6 +997,84 @@ void test_reset_after_fork() {
   close(kq_fd);
 }
 
+void test_udata_and_user_data() {
+  ipc::mock_reset();
+  auto kr = kqueue_create();
+  check(!kr.err && kr.v0 > 0, "udata-touch: kqueue_create");
+  int kq_fd = static_cast<int>(kr.v0);
+  int kq = kq_slot_of(kq_fd);
+  Event64 ev{};
+
+  // EVFILT_USER registered with udata=0, then triggered via flags=0 NOTE_TRIGGER with new udata/data.
+  Event64 reg{301, EVFILT_USER, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, 0, {}};
+  check(kevent64_call(kq_fd, &reg, 1, nullptr, 0, 0) == 0, "udata-touch: add user");
+  Event64 trig1{301, EVFILT_USER, 0, NOTE_TRIGGER, 42, 0x1234, {}};
+  check(kevent64_call(kq_fd, &trig1, 1, &ev, 1, 0) == 1 && ev.ident == 301 &&
+            ev.udata == 0x1234 && ev.data == 42,
+        "udata-touch: flags=0 NOTE_TRIGGER updates udata and data");
+  Event64 trig2{301, EVFILT_USER, 0, NOTE_TRIGGER, -7, 0x5678, {}};
+  check(kevent64_call(kq_fd, &trig2, 1, &ev, 1, 0) == 1 && ev.ident == 301 &&
+            ev.udata == 0x5678 && ev.data == -7,
+        "udata-touch: second trigger replaces udata and data");
+  Event64 trig3{301, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0, {}};
+  check(kevent64_call(kq_fd, &trig3, 1, &ev, 1, 0) == 1 && ev.ident == 301 &&
+            ev.udata == 0 && ev.data == 0,
+        "udata-touch: zero trigger clears udata and data");
+
+  // Initial EV_ADD | NOTE_TRIGGER delivers its attach-time data and udata.
+  Event64 init_u{302, EVFILT_USER, EV_ADD | EV_CLEAR, NOTE_TRIGGER, 99, 0xabcd, {}};
+  check(kevent64_call(kq_fd, &init_u, 1, &ev, 1, 0) == 1 && ev.ident == 302 &&
+            ev.udata == 0xabcd && ev.data == 99,
+        "udata-touch: attach-time EVFILT_USER delivers data and udata");
+
+  // EV_UDATA_SPECIFIC keeps its udata key immutable on touch and distinguishes knotes by udata.
+  Event64 spec_a{303, EVFILT_USER, EV_ADD | EV_CLEAR | EV_UDATA_SPECIFIC, 0, 0, 0xbeef, {}};
+  Event64 spec_b{303, EVFILT_USER, EV_ADD | EV_CLEAR | EV_UDATA_SPECIFIC, 0, 0, 0xcafe, {}};
+  check(kevent64_call(kq_fd, &spec_a, 1, nullptr, 0, 0) == 0 &&
+            kevent64_call(kq_fd, &spec_b, 1, nullptr, 0, 0) == 0,
+        "udata-touch: add two udata-specific knotes");
+  Event64 spec_miss{303, EVFILT_USER, EV_UDATA_SPECIFIC, NOTE_TRIGGER, 12, 0xdead, {}};
+  check(kevent64_call(kq_fd, &spec_miss, 1, nullptr, 0, 0) == -d::ENOENT_,
+        "udata-touch: mismatched EV_UDATA_SPECIFIC returns ENOENT");
+  Event64 spec_ta{303, EVFILT_USER, EV_UDATA_SPECIFIC, NOTE_TRIGGER, 11, 0xbeef, {}};
+  check(kevent64_call(kq_fd, &spec_ta, 1, &ev, 1, 0) == 1 && ev.ident == 303 &&
+            ev.udata == 0xbeef && ev.data == 11,
+        "udata-touch: udata-specific delivers matching udata and data");
+  Event64 spec_tb{303, EVFILT_USER, EV_UDATA_SPECIFIC, NOTE_TRIGGER, 22, 0xcafe, {}};
+  check(kevent64_call(kq_fd, &spec_tb, 1, &ev, 1, 0) == 1 && ev.ident == 303 &&
+            ev.udata == 0xcafe && ev.data == 22,
+        "udata-touch: sibling udata-specific knote stays distinct");
+
+  // EV_DISPATCH preserves updated data and udata across EV_ENABLE redelivery.
+  Event64 disp{304, EVFILT_USER, EV_ADD | EV_DISPATCH, NOTE_TRIGGER, 77, 0x777, {}};
+  check(kevent64_call(kq_fd, &disp, 1, &ev, 1, 0) == 1 && ev.ident == 304 &&
+            ev.udata == 0x777 && ev.data == 77,
+        "udata-touch: EV_DISPATCH initial data and udata");
+  Event64 disp_en{304, EVFILT_USER, EV_ENABLE, 0, 88, 0x888, {}};
+  check(kevent64_call(kq_fd, &disp_en, 1, &ev, 1, 0) == 1 && ev.ident == 304 &&
+            ev.udata == 0x888 && ev.data == 88,
+        "udata-touch: EV_DISPATCH EV_ENABLE updates data and udata");
+  Event64 disp_del{304, EVFILT_USER, EV_DELETE, 0, 0, 0, {}};
+  check(kevent64_call(kq_fd, &disp_del, 1, nullptr, 0, 0) == 0, "udata-touch: delete dispatch");
+
+  // Non-EVFILT_USER filter also updates udata on non-EV_ADD touch (e.g. EV_ENABLE).
+  int p[2];
+  check(pipe(p) == 0 && write(p[1], "x", 1) == 1, "udata-touch: pipe setup");
+  Event64 r_add{static_cast<uint64_t>(p[0]), EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0x11, {}};
+  check(kevent64_call(kq_fd, &r_add, 1, &ev, 1, 1000) == 1 && ev.udata == 0x11,
+        "udata-touch: pipe initial udata");
+  Event64 r_en{static_cast<uint64_t>(p[0]), EVFILT_READ, EV_ENABLE, 0, 0, 0x22, {}};
+  check(kevent64_call(kq_fd, &r_en, 1, &ev, 1, 1000) == 1 && ev.udata == 0x22,
+        "udata-touch: EV_ENABLE updates non-EV_UDATA_SPECIFIC udata");
+  check_active_invariants(kq, 0, "udata-touch: drained");
+
+  fd_closed(p[0]);
+  close(p[0]);
+  close(p[1]);
+  fd_closed(kq_fd);
+  close(kq_fd);
+}
+
 }  // namespace
 }  // namespace kevent
 }  // namespace idroid
@@ -935,7 +1084,10 @@ int main() {
   idroid::kevent::test_large_sparse_and_truncation();
   idroid::kevent::test_flags_and_mutations();
   idroid::kevent::test_workq_and_workloop();
+  idroid::kevent::test_ending_workloop_waiter();
+  idroid::kevent::test_readd_pins_workloop();
   idroid::kevent::test_reset_after_fork();
+  idroid::kevent::test_udata_and_user_data();
   if (idroid::kevent::g_failures) return 1;
   puts("keventactivetest: all ok");
   return 0;

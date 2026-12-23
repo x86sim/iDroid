@@ -51,6 +51,7 @@ add_executable(ikernel
   kernel/counter.cpp
   kernel/path.cpp
   kernel/device_id.cpp
+  kernel/rlimit.cpp
   kernel/identity.cpp
   kernel/signals.cpp
   kernel/isa_compat.cpp
@@ -62,6 +63,7 @@ add_executable(ikernel
   kernel/bsd_sysctl.cpp
   kernel/bsd_proc.cpp
   kernel/bsd_fs.cpp
+  kernel/sysv_sem.cpp
   kernel/bsd_net.cpp
   kernel/bsd_if.cpp
   kernel/bsd_misc.cpp

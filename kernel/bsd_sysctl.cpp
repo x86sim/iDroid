@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <vector>
 
 #include "arch.h"
 #include "bluetooth.h"
@@ -21,6 +22,7 @@
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "identity.h"
+#include "iokit.h"
 #include "panel_clients.h"
 #include "loader.h"
 #include "log.h"
@@ -119,6 +121,9 @@ const Entry kEntries[] = {
     {"kern.wq_max_threads", {0}, [] { return i32(512); }},
     {"kern.uuid", {0}, [] { return str("2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27"); }},
     {"kern.bootsessionuuid", {0}, [] { return str(boot_session_uuid()); }},
+    // The booted volume's UUID: apfs_boot_util finds the boot device by it, and AppSSODaemon
+    // aborts where it is missing (+[NSString stringWithUTF8String:]: NULL cString).
+    {"kern.bootuuid", {0}, [] { return str(iokit::boot_volume_uuid()); }},
     {"kern.osvariant_status", {0}, [] { return i64(0); }},
     {"kern.dyld_system_flags", {0}, [] { return i64(0); }},
     {"kern.monotonicclock", {0}, [] { return i32(1); }},
@@ -302,6 +307,8 @@ const Entry* by_oid(const int* oid, unsigned n) {
 
 Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
   Value v = e.get();
+  // A string with no value: the name is not there on this system (XNU answers ENOENT).
+  if (v.type == T::kStr && !v.s) return Sys::fail(d::ENOENT_);
   int32_t i32v = static_cast<int32_t>(v.i);
   const void* src;
   size_t len;
@@ -391,32 +398,33 @@ Sys motion_value(const uint64_t* a) {
 constexpr char kLocationName[] = "net.idroid.location";
 constexpr char kLocationWaitName[] = "net.idroid.location.wait";
 
+pthread_mutex_t g_location_reader_mu = PTHREAD_MUTEX_INITIALIZER;
+char g_location_reader_checked[sizeof g_exe_path];
+bool g_location_reader_allowed = false;
+
+__attribute__((constructor)) void register_location_reader_atfork() {
+  pthread_atfork(nullptr, nullptr, []() {
+    pthread_mutex_init(&g_location_reader_mu, nullptr);
+    g_location_reader_checked[0] = 0;
+    g_location_reader_allowed = false;
+  });
+}
+
 // Whether this process's program may read net.idroid.location: its signature carries
 // sensors::kReaderEntitlement. Asked again only after an exec has put another program here.
 bool location_reader() {
-  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-  static char checked[sizeof g_exe_path];
-  static bool allowed;
-  static bool atfork_registered = []() {
-    pthread_atfork(nullptr, nullptr, []() {
-      pthread_mutex_init(&mu, nullptr);
-      checked[0] = 0;
-      allowed = false;
-    });
-    return true;
-  }();
-  (void)atfork_registered;
-  pthread_mutex_lock(&mu);
+  pthread_mutex_lock(&g_location_reader_mu);
   struct Unlock {
     pthread_mutex_t* m;
     ~Unlock() { pthread_mutex_unlock(m); }
-  } guard{&mu};
-  if (strcmp(checked, g_exe_path) != 0) {
+  } guard{&g_location_reader_mu};
+  if (strcmp(g_location_reader_checked, g_exe_path) != 0) {
     char value[8];
-    allowed = trap::entitlement(g_exe_path, sensors::kReaderEntitlement, value, sizeof value);
-    std::snprintf(checked, sizeof checked, "%s", g_exe_path);
+    g_location_reader_allowed =
+        trap::entitlement(g_exe_path, sensors::kReaderEntitlement, value, sizeof value);
+    std::snprintf(g_location_reader_checked, sizeof g_location_reader_checked, "%s", g_exe_path);
   }
-  return allowed;
+  return g_location_reader_allowed;
 }
 
 // net.idroid.location: the host's last location fix (kernel/sensors.h) for guest/location,
@@ -519,9 +527,37 @@ namespace {
 // as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
 // the pid, the name (powerlogd runs only if its parent's is launchd's), the parent, the ids.
 // A pid not in the table reads as no process: length 0.
+constexpr size_t kKinfoProcSize = 648;
+// One process's struct kinfo_proc into b (kKinfoProcSize bytes, zeroed by the caller).
+void fill_kinfo_proc(const proc::Info& info, uint8_t* b) {
+  auto put = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
+  // p_un.__p_starttime (struct timeval): ps reckons ELAPSED and STARTED from it.
+  int64_t sec;
+  int32_t usec;
+  if (proc::start_time_of(info.pid, &sec, &usec)) {
+    memcpy(b, &sec, 8);
+    memcpy(b + 8, &usec, 4);
+  }
+  put(32, 0x4);                   // p_flag: P_LP64
+  b[36] = info.exited ? 5 : 2;    // p_stat: SZOMB until its parent reaps it, else SRUN
+  put(40, static_cast<uint32_t>(info.pid));
+  memcpy(b + 243, info.comm, sizeof info.comm);  // p_comm
+  const proc::Cred& cr = info.cred;
+  put(392, cr.ruid);  // e_pcred
+  put(396, cr.svuid);
+  put(400, cr.rgid);
+  put(404, cr.svgid);
+  put(420, cr.euid);  // e_ucred.cr_uid
+  const uint16_t group_count = 1;
+  memcpy(b + 424, &group_count, sizeof group_count);  // e_ucred.cr_ngroups
+  put(428, cr.egid);  // e_ucred.cr_groups[0]
+  put(560, static_cast<uint32_t>(info.ppid));  // e_ppid
+  put(564, static_cast<uint32_t>(info.pgid));  // e_pgid
+}
+
 Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
-  constexpr size_t kSize = 648;
+  constexpr size_t kSize = kKinfoProcSize;
   proc::Info info;
   uint64_t len = proc::info_of_pid(pid, &info) ? kSize : 0;
   if (oldp && len) {
@@ -533,22 +569,7 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
       return Sys::fail(d::ENOMEM_);
     }
     uint8_t b[kSize] = {};
-    auto put = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
-    put(32, 0x4);                   // p_flag: P_LP64
-    b[36] = info.exited ? 5 : 2;    // p_stat: SZOMB until its parent reaps it, else SRUN
-    put(40, static_cast<uint32_t>(pid));
-    memcpy(b + 243, info.comm, sizeof info.comm);  // p_comm
-    const proc::Cred& cr = info.cred;
-    put(392, cr.ruid);  // e_pcred
-    put(396, cr.svuid);
-    put(400, cr.rgid);
-    put(404, cr.svgid);
-    put(420, cr.euid);  // e_ucred.cr_uid
-    const uint16_t group_count = 1;
-    memcpy(b + 424, &group_count, sizeof group_count);  // e_ucred.cr_ngroups
-    put(428, cr.egid);  // e_ucred.cr_groups[0]
-    put(560, static_cast<uint32_t>(info.ppid));  // e_ppid
-    put(564, proc::pgid_of(pid));               // e_pgid
+    fill_kinfo_proc(info, b);
     if (!copy_out(oldp, b, kSize)) return Sys::fail(d::EFAULT_);
   }
   if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
@@ -589,7 +610,56 @@ Sys oid_meta(int which, const int* oid, unsigned n, uint64_t oldp, uint64_t oldl
   return err ? Sys::fail(err) : Sys::ok();
 }
 
-// KERN_PROCARGS2: int argc, executable path, NUL, argv[0], NUL, trailing NUL.
+// KERN_PROC_ALL, _PGRP, _UID and _RUID: a kinfo_proc for each process that matches, as
+// XNU's sysctl_prochandle gives them (ps, pgrep, killall, top read the list so), unreaped
+// ones included (SZOMB). Without a buffer the length asked is the list's with room for five
+// more processes (KERN_PROCSLOP); a buffer too small for all of them is ENOMEM with a
+// length of 0, as XNU answers. The session and terminal selections match none here
+// (ikernel keeps neither of a process). A non-root iOS process sees itself alone, as
+// proc_listpids keeps it (bsd_proc.cpp, tests/guest/fork.c).
+Sys kern_proc_list(int op, uint32_t arg, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return Sys::fail(d::EFAULT_);
+  int type = 0;  // proc::procs_matching's selection
+  switch (op) {
+    case 0: type = 1; break;  // KERN_PROC_ALL
+    case 2: type = 2; break;  // KERN_PROC_PGRP
+    case 5: type = 4; break;  // KERN_PROC_UID
+    case 6: type = 5; break;  // KERN_PROC_RUID
+    default: break;           // KERN_PROC_SESSION, KERN_PROC_TTY, ...: none
+  }
+  std::vector<proc::Info> procs(type ? proc::kMaxProcs : 0);
+  int count = type ? proc::procs_matching(type, arg, procs.data(), proc::kMaxProcs) : 0;
+  if (identity::ios() && proc::cred().euid != 0) {
+    const int32_t self = proc::self_pid();
+    int kept = 0;
+    for (int i = 0; i < count; i++)
+      if (procs[i].pid == self) procs[kept++] = procs[i];
+    count = kept;
+  }
+  if (!oldp) {
+    const uint64_t needed = static_cast<uint64_t>(count + 5) * kKinfoProcSize;
+    if (!copy_out(oldlenp, &needed, sizeof needed)) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
+  uint64_t cap;
+  if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
+  uint64_t done = 0;
+  bool short_of_room = false;
+  for (int i = 0; i < count; i++) {
+    if (cap - done < kKinfoProcSize) { short_of_room = true; break; }
+    uint8_t b[kKinfoProcSize] = {};
+    fill_kinfo_proc(procs[i], b);
+    if (!copy_out(oldp + done, b, kKinfoProcSize)) return Sys::fail(d::EFAULT_);
+    done += kKinfoProcSize;
+  }
+  if (short_of_room) done = 0;
+  if (!copy_out(oldlenp, &done, sizeof done)) return Sys::fail(d::EFAULT_);
+  return short_of_room ? Sys::fail(d::ENOMEM_) : Sys::ok();
+}
+
+// KERN_PROCARGS2: int argc, the executable path padded with NULs to a multiple of 8 bytes,
+// the arguments (each NUL-ended), trailing NUL. ps shows them and pkill -f matches them. The environment, which
+// XNU gives after them, is not kept.
 // Matches XNU's sysctl_procargsx: read-only, live process only, and caller must
 // be root or match the target's effective UID.
 Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
@@ -605,14 +675,28 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
   if (pid <= 0 || !proc::info_of_pid(pid, &info) || info.exited) return Sys::fail(d::EINVAL_);
   const proc::Cred& caller = proc::cred();
   if (caller.euid != 0 && info.cred.euid != caller.euid) return Sys::fail(d::EINVAL_);
-  char data[4 + path::kMax * 2 + 1];
-  if (!proc::path_of(pid, data + 4, path::kMax)) return Sys::fail(d::EINVAL_);
-  int32_t argc = 1;
+  // argc, the path and its padding, then the kept arguments (proc::exec_of: up to 1 KiB) or
+  // the path again, and the last NUL.
+  static_assert(path::kMax >= 1024);
+  char data[4 + path::kMax + 8 + path::kMax + 1] = {};
+  // The path and the arguments of one exec, read together: XNU's come from the one image.
+  char kept_args[1024];
+  uint32_t kept = 0;
+  size_t args = 0;
+  if (!proc::exec_of(pid, data + 4, path::kMax, &kept, kept_args, sizeof kept_args, &args))
+    return Sys::fail(d::EINVAL_);
+  // XNU pads the path with NULs to a multiple of 8 bytes (none where its NUL ends one).
+  const size_t at = 4 + ((strlen(data + 4) + 1 + 7) & ~size_t{7});
+  memcpy(data + at, kept_args, args);
+  int32_t argc = static_cast<int32_t>(kept);
+  if (!args) {
+    // None kept (a process that has not been through exec here): the path as argv[0].
+    args = strlen(data + 4) + 1;
+    memcpy(data + at, data + 4, args);
+    argc = 1;
+  }
   memcpy(data, &argc, sizeof argc);
-  size_t len = strlen(data + 4) + 1;
-  memcpy(data + 4 + len, data + 4, len);
-  uint64_t size = 4 + 2 * len + 1;
-  data[size - 1] = 0;
+  uint64_t size = at + args + 1;
   if (!oldp) return copy_out(oldlenp, &size, sizeof size) ? Sys::ok() : Sys::fail(d::EFAULT_);
   uint64_t out_len = cap < size ? cap : size;
   if (!copy_out(oldp, data, out_len)) return Sys::fail(d::EFAULT_);
@@ -623,7 +707,6 @@ Sys kern_procargs2(int32_t pid, uint64_t oldp, uint64_t oldlenp, uint64_t newp) 
 
 // sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 Sys sysctl(Ctx& c, const uint64_t* a) {
-  if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const int* name = reinterpret_cast<const int*>(a[0]);
   unsigned n = static_cast<unsigned>(a[1]);
   if (n >= 2 && name[0] == 0 && name[1] == 3) {
@@ -713,8 +796,10 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       return net_mib(name, n, a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
-    if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
-      ILOG(kMissing, "sysctl kern.proc %d", n > 2 ? name[2] : -1);
+    if (n >= 3 && name[0] == 1 && name[1] == 14)  // KERN_PROC: the list of a selection
+      return kern_proc_list(name[2], n > 3 ? static_cast<uint32_t>(name[3]) : 0, a[2], a[3]);
+    if (n == 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC with no selection
+      ILOG(kMissing, "sysctl kern.proc %d", -1);
       if (a[3]) { uint64_t z = 0; memcpy(reinterpret_cast<void*>(a[3]), &z, 8); }
       return Sys::ok();
     }
@@ -727,7 +812,6 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
 
 // sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 Sys sysctlbyname(Ctx& c, const uint64_t* a) {
-  if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);
@@ -765,12 +849,18 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   return read_value(*e, a[2], a[3]);
 }
 
-void init_boot_session_uuid() {
+void init_boot_session() {
   if (g_boot_session_uuid[0]) return;
+  // A quick guest restart must not backdate the new boot by a fixed minute.
+  // Use the same epoch as mach_absolute_time, including its initial offset.
+  timespec ts{};
+  clock_gettime(CLOCK_REALTIME, &ts);
+  const int64_t uptime_us = commpage::ticks_to_ns_saturating(commpage::absolute_time()) / 1000;
+  const int64_t boot_us = ts.tv_sec * 1000000LL + ts.tv_nsec / 1000 - uptime_us;
+  g_boottime = {boot_us / 1000000, static_cast<int32_t>(boot_us % 1000000), 0};
+
   uint8_t b[16]{};
   if (getrandom(b, sizeof b, 0) != static_cast<ssize_t>(sizeof b)) {
-    struct timespec ts{};
-    clock_gettime(CLOCK_REALTIME, &ts);
     uint64_t s1 = static_cast<uint64_t>(ts.tv_nsec) ^ (static_cast<uint64_t>(getpid()) << 32);
     uint64_t s2 = static_cast<uint64_t>(ts.tv_sec) ^ 0x9e3779b97f4a7c15ULL;
     memcpy(b, &s1, 8);

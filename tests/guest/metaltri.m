@@ -11,6 +11,7 @@
 #import <Metal/Metal.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <objc/message.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -123,6 +124,13 @@ int main(void) {
       rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
       id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
       [re setRenderPipelineState:pipelines[i]];
+      // cameracaptured sends this Metal SPI to the installed bundle (#3579).
+      // With alpha testing disabled the reference must leave the pixels unchanged.
+      if (i == 0) {
+        SEL reference = NSSelectorFromString(@"setAlphaTestReferenceValue:");
+        if (![re respondsToSelector:reference]) return fail("missing setAlphaTestReferenceValue:", nil);
+        ((void (*)(id, SEL, float))objc_msgSend)(re, reference, 0.25f);
+      }
       [re setVertexBuffer:vb offset:0 atIndex:0];
       [re setFragmentBuffer:ub offset:0 atIndex:0];
       [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -172,6 +180,11 @@ int main(void) {
     id<MTLTexture> upload_tex = [device newTextureWithDescriptor:up_td];
     id<MTLBuffer> readback = [device newBufferWithLength:16 * 16 * 4 options:MTLResourceStorageModeShared];
     if (!upload_tex || !readback) return fail("no upload test texture", nil);
+    // AppleMetalGLRenderer queries this SPI when starting a game (#4389).
+    SEL canGenerate = NSSelectorFromString(@"canGenerateMipmapLevels");
+    if (![upload_tex respondsToSelector:canGenerate]) return fail("missing canGenerateMipmapLevels", nil);
+    if (((BOOL (*)(id, SEL))objc_msgSend)(upload_tex, canGenerate))
+      return fail("unexpected mipmap generation capability", nil);
     uint32_t src_px[16 * 16];
     int bad_upload = 0;
     for (uint32_t iter = 0; iter < 32; ++iter) {

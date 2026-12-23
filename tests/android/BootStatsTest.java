@@ -58,13 +58,39 @@ public class BootStatsTest {
 
     public static void main(String[] args) {
         slowBoot();
+        String display = "--carplay";
+        java.util.List<String> withDisplay = new java.util.ArrayList<>(java.util.Arrays.asList(
+                "--serial", display, "--carplay-bluetooth", display, display));
+        if (!BootStats.takeCarPlay(withDisplay) || !BootStats.takeCarPlayBluetooth(withDisplay)
+                || !withDisplay.equals(java.util.Arrays.asList("--serial", display))
+                || BootStats.takeCarPlay(withDisplay))
+            throw new AssertionError("only a standalone display option should enable CarPlay");
+        withDisplay.add(0, display);
+        withDisplay.add("/bin/test");
+        if (BootStats.takeCarPlay(withDisplay))
+            throw new AssertionError("a custom guest command may not enable CarPlay");
+        String iap = "--carplay-bluetooth";
+        java.util.List<String> opts = new java.util.ArrayList<>(java.util.Arrays.asList(
+                "--serial", iap, "--keyboard", "0", "1", "2", "3", "4", iap, "/bin/test", iap));
+        if (BootStats.takeCarPlayBluetooth(opts) || opts.size() != 11)
+            throw new AssertionError("an argument must not enable an RFCOMM listener");
+        opts.add(0, iap);
+        if (BootStats.takeCarPlayBluetooth(opts) || opts.size() != 11)
+            throw new AssertionError("a custom guest command may not open the listener");
+        opts.subList(9, 11).clear();
+        opts.add(0, iap);
+        opts.add(1, iap);
+        if (BootStats.optionWidth(iap) != 1 || !BootStats.takeCarPlayBluetooth(opts)
+                || opts.size() != 9 || !iap.equals(opts.get(1)) || !iap.equals(opts.get(8)))
+            throw new AssertionError("consume only explicit RFCOMM options");
         java.util.List<String> filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
                 "--sileo", "--guest-env", "VALUE=--tweaks", "--tweaks", "--gpu", "@host",
                 "/bin/example", "--sileo"));
         if (!filtered.equals(java.util.Arrays.asList("--guest-env", "VALUE=--tweaks",
                 "--gpu", "@host", "/bin/example", "--sileo")))
             throw new AssertionError("phone-only flags must not leak to iPad or consume option values");
-        for (String flag : new String[]{"--avc-decoder", "--hevc-decoder", "--vp9-decoder", "--av1-decoder", "--pacga-trap"}) {
+        for (String flag : new String[]{"--avc-decoder", "--hevc-decoder", "--vp9-decoder", "--av1-decoder",
+                "--pacga-trap", "--home-cores"}) {
             filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
                     flag, "--sileo", "--tweaks", "--gpu", "@host"));
             if (!filtered.equals(java.util.Arrays.asList(flag, "--gpu", "@host")))
@@ -76,8 +102,10 @@ public class BootStatsTest {
             throw new AssertionError("GPU after package flag");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--tweaks", "--gpu", "@host")))
             throw new AssertionError("GPU after tweak flag");
-        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder",
-                "--vp9-decoder", "--av1-decoder"}) {
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--dynamic-island", "always", "--gpu", "@host")))
+            throw new AssertionError("GPU after the Dynamic Island's mode");
+        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--home-cores", "--adaptive-phase", "--no-frame-pace",
+                "--direct-lookup", "--avc-decoder", "--hevc-decoder", "--vp9-decoder", "--av1-decoder"}) {
             if (BootStats.optionWidth(flag) != 1) throw new AssertionError("expected width 1 for " + flag);
             if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", flag, "--gpu", "@host")))
                 throw new AssertionError("GPU host after " + flag);
@@ -144,6 +172,8 @@ public class BootStatsTest {
         checkPanelSpec(base, java.util.Arrays.asList(
                 "--sileo", "--panel", "1920x1080@160"), "1920x1080@160");
         checkPanelSpec(base, java.util.Arrays.asList(
+                "--home-cores", "--panel", "1920x1080@160"), "1920x1080@160");
+        checkPanelSpec(base, java.util.Arrays.asList(
                 "--only", "--panel", "1920x1080@160"), base);
         checkPanelSpec(base, java.util.Arrays.asList(
                 "/bin/example", "--panel", "1920x1080@160"), base);
@@ -161,6 +191,40 @@ public class BootStatsTest {
             throw new AssertionError("not running: open without a restart prompt");
         if (!BootStats.macDesktopRestartNeeded("", base))
             throw new AssertionError("unknown running spec: offer the restart prompt");
+
+        // Input-device options take six values; scanners must skip all of them.
+        for (String flag : new String[]{"--keyboard", "--mouse", "--gamepad"}) {
+            if (BootStats.optionWidth(flag) != 7) throw new AssertionError("width 7 for " + flag);
+            java.util.List<String> cmd = new java.util.ArrayList<>(java.util.Arrays.asList(
+                    "ikernel", flag, "0", "1", "2", "3", "uuid", "name", "--gpu", "@host"));
+            if (!BootStats.requestsGpu(cmd)) throw new AssertionError("GPU after " + flag);
+            java.util.List<String> deviceFiltered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                    flag, "0", "1", "2", "3", "uuid", "name", "--sileo", "--tweaks", "--gpu", "@host"));
+            if (!deviceFiltered.equals(java.util.Arrays.asList(
+                    flag, "0", "1", "2", "3", "uuid", "name", "--gpu", "@host")))
+                throw new AssertionError("device args after " + flag + ": " + deviceFiltered);
+            checkPanelSpec(base, java.util.Arrays.asList(
+                    flag, "0", "1", "2", "3", "uuid", "name", "--panel", "1920x1080@160"), "1920x1080@160");
+        }
+        if (!"off".equals(BootStats.resolveDynamicIslandMode(null, java.util.Collections.<String>emptyList()))
+                || !"off".equals(BootStats.resolveDynamicIslandMode("bogus", java.util.Collections.<String>emptyList()))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("always", java.util.Collections.<String>emptyList()))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("off", java.util.Arrays.asList("--dynamic-island", "always")))
+                || !"activities".equals(BootStats.resolveDynamicIslandMode("always",
+                        java.util.Arrays.asList("--dynamic-island", "always", "--dynamic-island", "activities")))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("always",
+                        java.util.Arrays.asList("--only", "--dynamic-island", "activities")))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("always",
+                        java.util.Arrays.asList("/bin/example", "--dynamic-island", "activities")))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("off",
+                        java.util.Arrays.asList("--keyboard", "0", "1", "2", "3", "uuid", "name", "--dynamic-island", "always")))
+                || !"always".equals(BootStats.resolveDynamicIslandMode("off",
+                        java.util.Arrays.asList("--no-frame-pace", "--dynamic-island", "always")))
+                || !"activities".equals(BootStats.resolveDynamicIslandMode("always",
+                        java.util.Arrays.asList("--adaptive-phase", "--dynamic-island", "activities")))
+                || BootStats.dynamicIslandOverride(java.util.Arrays.asList("--only", "--dynamic-island")) != null
+                || !"always".equals(BootStats.dynamicIslandOverride(java.util.Arrays.asList("--dynamic-island", "always"))))
+            throw new AssertionError("dynamic island mode resolution");
         System.out.println("BootStats OK");
     }
 }

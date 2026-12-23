@@ -28,16 +28,49 @@ int wait_helper(int pid, int* status, bool nohang = false);
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").
 void* shared_slot(const char* name, size_t size);
+// The owner of a pseudo-terminal's far end (/dev/ttysNNN, the host's /dev/pts/N): XNU's
+// grantpt (TIOCPTYGRANT) gives it to the caller's real user, with the group tty. Terminals
+// numbered kMaxPtys and above, and one not granted, are the caller's own.
+inline constexpr unsigned kMaxPtys = 1024;
+void set_pty_owner(unsigned n, uint32_t uid);
+// A new pair took number n (an open of /dev/ptmx): the grant of the pair that had it before
+// is gone with that pair.
+void forget_pty_owner(unsigned n);
+uint32_t pty_owner(unsigned n);
 
-// EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
-// process's counters. False if there is no such process.
+// The shared word this process's watcher (kevent's proc_main) sleeps on, bumped and
+// futex-woken after the events it follows: exec, fork and exit of the processes it has
+// EVFILT_PROC knotes on (watch_proc), and the signals posted to it while it has a signal
+// watch. Its own word, not one every process shares, so an event wakes only those it
+// concerns. Pid 1's is the table's word, which every process event bumps. Null before init.
 std::atomic<uint32_t>* events_word();
 struct ExitWatch;
 void unwatch_exit(ExitWatch* watch);
+// EVFILT_PROC: a process's counters. False if there is no such process.
 // A knote passes a null handle at registration and keeps the resulting
 // handle until detach. After collection, false still returns its exit status.
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
                  ExitWatch** watch = nullptr);
+// event_state for an EVFILT_PROC registration: also subscribes this process's watcher to
+// `pid`'s exec, fork and exit, in the same lock hold, so an event cannot slip between the
+// read and the subscription. Nothing is subscribed when it returns false.
+bool watch_proc(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
+                ExitWatch** watch);
+// This process has no EVFILT_PROC knote on `pid` any more: stop waking its watcher for it.
+// (A subscription left behind only costs spurious wakeups; it goes with either process's slot.)
+void unwatch_proc(int32_t pid);
+// event_state for a batch of knotes in one hold of the process table lock, so a watcher
+// scanning its EVFILT_PROC knotes after a process event takes that lock once, not once a
+// knote. `pid`, `watch` and `status` are event_state's arguments (status kept when nothing
+// is known); the rest are its results, `found` its return value.
+struct EventState {
+  int32_t pid;
+  ExitWatch* watch;
+  uint32_t execs, forks;
+  int32_t status;
+  bool found, exited;
+};
+void event_states(EventState* st, int n);
 
 // EVFILT_SIGNAL: a signal posted to guest process `pid`, counted per signal number so a
 // watching kevent gets it whether the signal is masked, ignored or handled. Only counted
@@ -45,6 +78,8 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // be called while it is held: post after releasing it.
 void post_signal(int32_t pid, int dsig);
 uint32_t signal_posts(int32_t pid, int dsig);
+// signal_posts of every signal number to `pid` in one lock hold (out[0] is 0).
+void signal_posts_all(int32_t pid, uint32_t (&out)[32]);
 // Whether this process has an EVFILT_SIGNAL watch (a posted signal then wakes its watcher).
 void set_signal_watched(bool on);
 // Sets the watch and returns its post count for `dsig` in one lock hold, so a post cannot
@@ -53,8 +88,10 @@ uint32_t watch_signal(int32_t dsig);
 
 // Resolves `guest_path` to its canonical guest path (falling back to `guest_path` if resolution
 // fails), opens and holds the executable for csops, and stores path, comm, and image under the
-// process table lock. Writes the stored path to `canonical_out` when non-null.
-void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap);
+// process table lock, with the exec's arguments (argv, argc of them: see exec_of). Writes the
+// stored path to `canonical_out` when non-null.
+void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap,
+                       int argc = 0, const char* const* argv = nullptr);
 
 // Read the 16-byte _posix_spawnattr prefix and the process type if present.
 // A zero size ignores attr. An absent type is zero, preserving the inherited type.
@@ -67,7 +104,8 @@ int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t
 // Returns 0 or a Darwin errno.
 int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
                        char* host_out, char* canonical_out,
-                       std::vector<uint8_t>* actions_out = nullptr);
+                       std::vector<uint8_t>* actions_out = nullptr,
+                       char* base_out = nullptr);
 
 // Replaces this process's guest image with `path` and enters it (dyld). The strings are
 // copied before the old image goes. Used by the first process, posix_spawn's child and
@@ -81,6 +119,8 @@ void on_exit(int status);
 // so the safe-mode fallback notice can report which tweak to remove in Sileo.
 void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 
+// Safe to check while holding a shared lock. Never park a thread with a lock held.
+bool ending();
 // Does not return on a thread of a process that another of its threads is ending.
 void stay_if_ending();
 
@@ -97,6 +137,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 [[noreturn]] void exec_replace(const char* path, const char* const* argv);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
+trap::Sys wait_id(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
 // proc_info(PROC_INFO_CALL_TERMINATE)'s action: send SIGKILL to a guest process (the
 // memorystatus clean-process path) and wake its parent's child-event waiters.
@@ -105,6 +146,11 @@ int terminate_process(int32_t pid);
 trap::Sys getppid();
 // The canonical guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
+// The executable's path (as path_of) and the arguments of the process's exec (the first
+// ones, whole, NUL-ended; argc counts them), of the one exec: for KERN_PROCARGS2. len is 0
+// where none were kept. false: no such process.
+bool exec_of(int32_t pid, char* path, size_t path_cap, uint32_t* argc, char* out, size_t cap,
+             size_t* len);
 // The file a process's executable was mapped from at exec. XNU ties a process's code
 // signature to that file (its vnode), not to whatever its path names later: an app
 // reinstalled while it runs keeps the old build's signature until it exits. The process
@@ -179,6 +225,36 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels);
 // restartable widget, poster and wallpaper extensions. Zero leaves them alone.
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                 int early_appex);
+// What was shed, by path, so that one iOS starts again at once is not killed in a loop. The
+// extension that draws the wallpaper is in use while it shows: shed, it comes straight back, and
+// killing it every 20 s for as long as memory stays low costs its whole launch each time and
+// gives nothing back. Each time a path is shed again soon after its wait ended, the wait doubles
+// (20 s up to 640 s); one that stayed away as long again starts over. Idle ones, which do not
+// come back, are shed as before, and below severe_pct the wait is 20 s whatever the history.
+// For one thread (pid 1's).
+class ShedHistory {
+ public:
+  static constexpr int64_t kBaseNs = 20000000000LL;
+  static constexpr int kMaxDoublings = 5;
+  // How long a path shed `again` times in a row is left alone.
+  static constexpr int64_t wait_ns(int again) {
+    return kBaseNs << (again < 0 ? 0 : again > kMaxDoublings ? kMaxDoublings : again);
+  }
+  // Whether path may be shed at now_ns.
+  bool may_shed(const char* path, int64_t now_ns, bool severe) const;
+  // path was shed at now_ns.
+  void shed(const char* path, int64_t now_ns);
+
+ private:
+  static constexpr int kCap = 512;  // more than the 320 a severe shortage sheds in 20 s
+  struct Entry {
+    uint64_t hash;  // 0: free
+    int64_t at_ns;
+    int again;
+  };
+  static uint64_t hash(const char* path);
+  Entry entries_[kCap] = {};
+};
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 inline constexpr int kMaxProcs = 512;
@@ -247,15 +323,64 @@ struct NetSnapshot {
 };
 int snapshot_net(NetSnapshot* out, int max_out);
 uint64_t start_abstime_of(int32_t pid);
+// When a process started, on the wall clock (XNU's p_start: kinfo_proc's p_starttime and
+// proc_bsdinfo's pbi_start_tvsec/usec, from which ps reckons ELAPSED and STARTED).
+// false: no such process.
+bool start_time_of(int32_t pid, int64_t* sec, int32_t* usec);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
   uint32_t ruid, euid, svuid, rgid, egid, svgid;
   bool sugid = false;  // issetugid(): a set-ID exec or inherited tainted process
+  // The groups setgroups/initgroups gave besides egid (login and loginwindow give the user's,
+  // admin among them), which a file's group is checked against too. Inherited as the rest.
+  uint32_t ngroups = 0;
+  uint32_t groups[16] = {};
+  // Odd while set_groups changes the list (under the process lock): a reader without the lock
+  // (group_list) reads again until it has read the list whole.
+  uint32_t groups_seq = 0;
 };
+// The groups getgroups answers and membership counts, as XNU's credential holds them: egid
+// first, then the groups set that differ from it, each once, 16 (NGROUPS) in all at most.
+// Read without the lock, and whole. Returns how many.
+inline uint32_t group_list(const Cred& cr, uint32_t out[16]) {
+  for (;;) {
+    const uint32_t seq = __atomic_load_n(&cr.groups_seq, __ATOMIC_ACQUIRE);
+    if (seq & 1) continue;
+    uint32_t stored[16];
+    uint32_t n = __atomic_load_n(&cr.ngroups, __ATOMIC_RELAXED);
+    if (n > 16) n = 16;
+    for (uint32_t i = 0; i < n; ++i) stored[i] = __atomic_load_n(&cr.groups[i], __ATOMIC_RELAXED);
+    const uint32_t egid = __atomic_load_n(&cr.egid, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&cr.groups_seq, __ATOMIC_RELAXED) != seq) continue;
+    out[0] = egid;
+    uint32_t k = 1;
+    for (uint32_t i = 0; i < n && k < 16; ++i) {
+      bool seen = false;
+      for (uint32_t j = 0; j < k; ++j) seen |= out[j] == stored[i];
+      if (!seen) out[k++] = stored[i];
+    }
+    return k;
+  }
+}
+// Whether cr is a member of gid: primary (the egid, or the rgid for access()) or one of the
+// groups group_list gives besides the egid.
+inline bool in_group(const Cred& cr, uint32_t gid, uint32_t primary) {
+  if (gid == primary) return true;
+  uint32_t list[16];
+  const uint32_t n = group_list(cr, list);
+  for (uint32_t i = 1; i < n; ++i)
+    if (list[i] == gid) return true;
+  return false;
+}
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
+// setgroups/initgroups: root's list replaces the groups, each kept once, under the process
+// lock (as set_ids), so fork and spawn copy the old list or the new one whole, and
+// groups_seq around the change, so group_list reads one or the other. 0 or an errno.
+int set_groups(const uint32_t* gids, uint32_t n);
 // Decide and commit under the process lock; result is the selected credential after commit.
 bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result);
 inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
@@ -271,6 +396,9 @@ bool assumed_identity();
 extern const char* g_guest_env[16];
 extern bool g_guest_env_all[16];
 extern int g_nguest_env;
+// Optional comma-separated executable names for cluster affinity.
+extern const char* g_p_core_programs;
+extern const char* g_e_core_programs;
 extern bool g_sileo_enabled;  // read-only boot decision for the installer
 extern bool g_tweaks_enabled;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
@@ -316,26 +444,45 @@ bool update_dyld_info(uint64_t addr, uint64_t size);
 bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
 // A targeted sandbox container extension takes effect only when the recipient consumes it.
 void issue_container(int32_t pid, const char* path);
-void consume_container(const char* path);
+// True if it is the process's own container now (or it has none); false if it keeps another.
+bool consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
 // RUSAGE_CHILDREN: the usage of the guest children this process's wait4 collected (Linux
 // layout). ikernel's own helper processes are not among them.
 void children_usage(struct rusage* out);
-// What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
+// What sysctl's KERN_PROC reports of a process, read at once (false: no such process).
 // An exited one stays in the table until its parent reaps it.
 struct Info {
+  int32_t pid;
   char comm[17];  // the executable's name (p_comm)
   int32_t ppid;
+  int32_t pgid;
   Cred cred;
   bool exited;
 };
 bool info_of_pid(int32_t pid, Info* out);
+// KERN_PROC's list: each process that matches a selection (filter_pids' types: 1 all, 2 a
+// process group, 4 an effective uid, 5 a real uid), unreaped ones included, selected and read
+// under one hold of the table lock, so what is given is what was selected. Returns how many
+// (at most cap).
+int procs_matching(int type, uint32_t arg, Info* out, int cap);
 // A process's task role, set by RunningBoard (PRIO_DARWIN_ROLE) and read by task_policy_get.
 trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role);
 trap::Sys get_darwin_role(int32_t pid);
 bool task_role_of_pid(int32_t pid, int32_t* role);
 bool set_task_role_of_pid(int32_t pid, int32_t role);
+struct TaskSuppressionPolicy {
+  int32_t active;
+  int32_t lowpri_cpu;
+  int32_t timer_throttle;
+  int32_t disk_throttle;
+  int32_t throughput_qos;
+  int32_t suppressed_cpu;
+  int32_t background_sockets;
+};
+bool task_suppression_of_pid(int32_t pid, TaskSuppressionPolicy* out);
+bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& policy);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
 // memorystatus, recorded for the host's jetsam where IDROID_JETSAM_DIR is set (jetsam.h; without
 // it these do nothing and succeed, as before). pid 0: this process. ESRCH: no such process.
