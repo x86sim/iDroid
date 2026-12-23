@@ -98,6 +98,22 @@ if(IDROID_JIT)
   target_link_libraries(ikernel PRIVATE dynarmic)
   # LDXP/STXP and CASP: 16-byte compare-and-swap (cmpxchg16b).
   set_source_files_properties(kernel/jit.cpp PROPERTIES COMPILE_OPTIONS "-mcx16")
+  # The video decoders' callbacks run as guest code: an image of their own, which jit.cpp maps into the guest.
+  # Any clang targets arm64, and lld links it. Freestanding, so no arm64 sysroot is needed.
+  find_program(IDROID_GUEST_CXX NAMES clang++ REQUIRED)
+  find_program(IDROID_OBJCOPY NAMES llvm-objcopy REQUIRED)
+  set(AVC_SRC ${CMAKE_CURRENT_SOURCE_DIR}/kernel)
+  add_custom_command(
+    OUTPUT avc_image.bin
+    COMMAND ${IDROID_GUEST_CXX} --target=aarch64-none-elf -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter
+            -ffreestanding -nostdlib -fno-exceptions -fno-rtti -fno-stack-protector -fno-asynchronous-unwind-tables
+            -ffixed-x18 -mno-outline-atomics -fuse-ld=lld -Wl,-e,0 -Wl,-T,${AVC_SRC}/avc_image.ld
+            ${AVC_SRC}/avc_image.cpp -o avc_image.elf
+    COMMAND ${IDROID_OBJCOPY} -O binary avc_image.elf avc_image.bin
+    DEPENDS ${AVC_SRC}/avc_image.cpp ${AVC_SRC}/avc_image.ld ${AVC_SRC}/avc.cpp ${AVC_SRC}/avc_guest.h
+    VERBATIM)
+  set_source_files_properties(kernel/jit.cpp PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/avc_image.bin
+                              INCLUDE_DIRECTORIES ${CMAKE_CURRENT_BINARY_DIR})
   # Host mappings of guest memory drop the translations of what they replace (jit.cpp).
   target_link_options(ikernel PRIVATE -Wl,--wrap=mmap -Wl,--wrap=munmap -Wl,--wrap=mprotect -Wl,--wrap=mremap)
 endif()

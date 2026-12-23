@@ -153,12 +153,28 @@ idroid_guest_word_recover:
     .text
 )");
 
+// The video decoders' guest callbacks (avc.cpp) as an image of guest code, linked at vm::kAvcImage (CMakeLists.txt).
+asm(R"(
+    .section .rodata
+    .p2align 4
+avc_image: .incbin "avc_image.bin"
+avc_image_end:
+    .text
+)");
+extern "C" const char avc_image[], avc_image_end[];
+
 namespace idroid::avc {
-// Guest callbacks into host code (the video decoders) need the guest's own instruction set.
-int create(unsigned, void*, void**) { return -12910; }
-int create_hevc(unsigned, void*, void**) { return -12910; }
-int register_ios_hevc(unsigned, void*, void*) { return -12910; }
-int mac_create_session(void*, void*, void*, void*, void*, void*, void*) { return -12910; }
+// The image's data is its last page: `active` is in it.
+bool install() {
+  void* at = reinterpret_cast<void*>(vm::kAvcImage);
+  const size_t len = avc_image_end - avc_image;
+  if (mmap(at, vm::kAvcImageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+    return false;
+  memcpy(at, avc_image, len);
+  memcpy(&entries, at, sizeof entries);
+  *entries.active = active;
+  return mprotect(at, vm::kAvcImageSize - vm::kPage, PROT_READ | PROT_EXEC) == 0;
+}
 }  // namespace idroid::avc
 
 namespace idroid::jit {

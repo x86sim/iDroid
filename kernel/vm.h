@@ -27,6 +27,9 @@ inline uint64_t guest_hi() { return g_guest_hi; }
 inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
 inline constexpr uint64_t kCommpage = 0xFFFFFC000ull;
 inline constexpr uint64_t kCommpageRo = 0xFFFFF4000ull;
+// The video decoders' image of guest code (avc_image.cpp), under the translator only.
+inline constexpr uint64_t kAvcImage = 0xFFFFE0000ull;
+inline constexpr uint64_t kAvcImageSize = 0x10000;
 inline constexpr uint64_t kNestingStart = 0xFC0000000ull;
 inline constexpr uint64_t kNestingEnd = 0x1000000000ull;
 // iOS user ranges (CONFIG_MAP_RANGES): allocations tagged with a heap VM tag
