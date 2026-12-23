@@ -310,7 +310,33 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 			},
 		},
 	}
-	services = append(services, physical)
+	// disk0 carries the volumes, as the disk APFS synthesizes on a Mac, so it lies on a physical
+	// store there: a partition of another disk. storagekitd looks for that store at each notice
+	// of a volume and asks itself for another notice 0.1 s later where there is none, for ever.
+	storeMedia := func(name, bsd, content string, whole bool, minor uint64, child *regNode) *regNode {
+		return &regNode{
+			name: name, class: "IOMedia", chain: media, planes: 1, id: id.take(),
+			props: vDict{
+				{"BSD Name", vStr(bsd)}, {"Whole", vBool(whole)}, {"Size", vNum(128 << 30)},
+				{"BSD Major", vNum(1)}, {"BSD Minor", vNum(minor)}, {"Preferred Block Size", vNum(4096)},
+				{"Content", vStr(content)}, {"Content Hint", vStr(content)}, {"BSD Unit", vNum(1)}, {"Leaf", vBool(false)},
+				{"Writable", vBool(true)}, {"Removable", vBool(false)}, {"Ejectable", vBool(false)},
+			},
+			children: []*regNode{child},
+		}
+	}
+	scheme := &regNode{
+		name: "AppleAPFSContainerScheme", class: "AppleAPFSContainerScheme",
+		chain:  []string{"AppleAPFSContainerScheme", "IOPartitionScheme", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: id.take(), children: []*regNode{physical},
+	}
+	store := storeMedia("Container", "disk1s1", strings.Replace(apfsContent, "41504653", "7C3457EF", 1), false, nextMinor+1, scheme)
+	services = append(services, &regNode{
+		name: "IOBlockStorageDevice", class: "IOBlockStorageDevice",
+		chain:  []string{"IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: id.take(),
+		children: []*regNode{storeMedia("APPLE SSD", "disk1", "GUID_partition_scheme", true, nextMinor, store)},
+	})
 
 	// HID services: desktop keyboard (0x01/0x06), trackpad pointer (0x01/0x02), consumer buttons (0x0C/0x01).
 	services = append(services,
