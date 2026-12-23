@@ -104,7 +104,7 @@ const Entry kEntries[] = {
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
     {"kern.maxprocperuid", {1, 30}, [] { return i32(1000); }},
     {"kern.usrstack64", {1, 59}, [] { return i64(0x170000000); }},
-    {"kern.osversion", {1, 65}, [] { return str(loader::is_macos() ? "26B131" : identity::get().os_build); }},
+    {"kern.osversion", {1, 65}, [] { return str(identity::get().os_build); }},
     {"kern.osproductversion", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},

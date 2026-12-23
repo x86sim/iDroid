@@ -2082,6 +2082,7 @@ std::vector<uint64_t> match_all(const Value& m) {
 
 struct Iterator {
   std::vector<uint64_t> items;  // objects as object_data gives them
+  std::vector<int> depth;       // a registry iterator's: each item's level below its start
   size_t pos = 0;
   bool live = false;
 
@@ -2183,11 +2184,13 @@ uint32_t object_port(int node) {
   return ipc::io_object_port(object_data(node));
 }
 
-uint32_t iterator_port(const std::vector<int>& nodes) {
+uint32_t iterator_port(const std::vector<int>& nodes, std::vector<int> depth = {}) {
   std::vector<uint64_t> objects;
   objects.reserve(nodes.size());
   for (int node : nodes) objects.push_back(object_data(node));
-  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(objects)));
+  Iterator it(std::move(objects));
+  it.depth = std::move(depth);
+  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(it)));
 }
 
 // ---- request reading ----------------------------------------------------------------------
@@ -5424,6 +5427,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (iter) iter->pos = 0;
       return true;
     }
+    case 2807: case 2808: {  // io_registry_iterator_enter_entry / _exit_entry
+      std::lock_guard<std::mutex> hold(g_iter_lock);
+      if (!iter || !iter->pos || iter->depth.empty()) { out.ret = kIOReturnNoDevice; return true; }
+      Iterator& it = *iter;
+      // Exit leaves the level of the last entry: the rest of it is passed over. Enter descends into
+      // the last entry, which a recursive iterator (the only kind asked for) does by itself.
+      const int level = it.depth[it.pos - 1];
+      if (rq.id == 2808) {
+        if (level == 0) { out.ret = kIOReturnNoDevice; return true; }
+        while (it.pos < it.items.size() && it.depth[it.pos] >= level) ++it.pos;
+      }
+      return true;
+    }
     case 2834:  // io_iterator_is_valid
       out.u32(1);
       return true;
@@ -5569,7 +5585,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // child / parent iterator (plane), create_iterator(plane, options), registry_create_iterator
       std::string plane = rd.cstr();
       int bit = plane_bit(plane);
-      std::vector<int> items;
+      std::vector<int> items, depth;
       if (rq.id == 2813 && node >= 0) items = children_in(node, bit);
       if (rq.id == 2814 && node >= 0 && g_nodes[node].parent >= 0) items.push_back(g_nodes[node].parent);
       if (rq.id == 2833 || rq.id == 2806) {
@@ -5578,22 +5594,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (start >= 0) {
           if (options & 2) {  // kIORegistryIterateParents
             for (int p = g_nodes[start].parent; p >= 0; p = g_nodes[p].parent) {
-              if (g_nodes[p].planes & bit) items.push_back(p);
+              if (g_nodes[p].planes & bit) {
+                depth.push_back(static_cast<int>(items.size()));
+                items.push_back(p);
+              }
               if (!(options & 1)) break;
             }
           } else {
-            std::vector<int> stack = children_in(start, bit);
-            while (!stack.empty()) {
-              int c = stack.front();
-              stack.erase(stack.begin());
-              items.push_back(c);
-              if (options & 1)
-                for (int k : children_in(c, bit)) stack.push_back(k);
-            }
+            auto add = [&](auto& self, int parent, int level) -> void {
+              for (int c : children_in(parent, bit)) {
+                items.push_back(c);
+                depth.push_back(level);
+                if (options & 1) self(self, c, level + 1);
+              }
+            };
+            add(add, start, 0);
           }
         }
       }
-      out.ports.push_back(iterator_port(items));
+      out.ports.push_back(iterator_port(items, std::move(depth)));
       return true;
     }
     case 2812: {  // io_registry_entry_get_property_bytes(name, dataCnt)
