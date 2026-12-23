@@ -809,6 +809,17 @@ var macCoreAgents = map[string]bool{
 // crash-loop in the guest even when poked on demand.
 // com.apple.chronod is deliberately absent: it is required by WidgetKit and lives in
 // macCoreAgents above.
+// Absent too, as on iOS (launchd.go says why), and started only when asked for:
+//
+//	com.apple.photolibraryd, com.apple.photoanalysisd: Photos opens its library through the first
+//	("The library could not be opened", 4103, without it); the Photos widget needs both and stays
+//	a grey placeholder without.
+//	com.apple.ScreenTimeAgent, com.apple.dmd, com.apple.ManagedSettingsAgent: the Screen Time
+//	widget's extension waits for the agent until chronod's watchdog ends it, over and over.
+//	com.apple.remindd: Reminders, its widget and Calendar.
+//	com.apple.amsaccountsd, com.apple.amsengagementd, com.apple.commerce, com.apple.itunescloudd:
+//	without them the App Store and Games show only that they cannot connect, Podcasts no shows.
+//	com.apple.bird: every Open panel, Preview and Shortcuts look it up.
 var macDisabledAgents = map[string]bool{
 	"dev.idroid.macos.desktop":                               true,
 	"com.apple.Siri":                                         true,
@@ -824,8 +835,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.softwareupdate_notify_agent":                  true,
 	"com.apple.sharingd":                                     true,
 	"com.apple.cloudd":                                       true,
-	"com.apple.bird":                                         true,
-	"com.apple.itunescloudd":                                 true,
 	"com.apple.findmydevice-user-agent":                      true,
 	"com.apple.findmylocateagent":                            true,
 	"com.apple.icloud.findmydeviced.findmydevice-user-agent": true,
@@ -836,7 +845,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.callservicesd":                                true,
 	"com.apple.telephonyutilities.callservicesd":             true,
 	"com.apple.CommCenter-osx":                               true,
-	"com.apple.remindd":                                      true,
 	"com.apple.suggestd":                                     true,
 	"com.apple.AppSSOAgent":                                  true,
 	"com.apple.CoreLocationAgent":                            true,
@@ -844,16 +852,11 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
 	"com.apple.routined":                                     true,
-	"com.apple.amsaccountsd":                                 true,
-	"com.apple.amsengagementd":                               true,
 	"com.apple.appleaccountd":                                true,
 	"com.apple.parsecd":                                      true,
 	"com.apple.transparencyd":                                true,
-	"com.apple.ScreenTimeAgent":                              true,
 	"com.apple.knowledge-agent":                              true,
-	"com.apple.photoanalysisd":                               true,
 	"com.apple.mediaanalysisd":                               true,
-	"com.apple.photolibraryd":                                true,
 	"com.apple.askpermissiond":                               true,
 	"com.apple.AskPermissionUI":                              true,
 	"com.apple.assistant_cdmd":                               true,
@@ -870,7 +873,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.findmymacmessenger":                           true,
 	"com.apple.ScreenTimeSettingsAgent":                      true,
 	"com.apple.UsageTrackingAgent":                           true,
-	"com.apple.commerce":                                     true,
 	"com.apple.synapse.contentlinkingd":                      true,
 	"com.apple.ap.promotedcontentd":                          true,
 	"com.apple.appleseed.seedusaged":                         true,
@@ -883,8 +885,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.SecureBackupDaemon":                           true,
 	"com.apple.coreservices.useractivityd":                   true,
 	"com.apple.coreservices.UASharedPasteboardProgressUI":    true,
-	"com.apple.dmd":                                          true,
-	"com.apple.ManagedSettingsAgent":                         true,
 	"com.apple.cmio.ContinuityCaptureAgent":                  true,
 	"com.apple.CryptoTokenKit.ahp.agent":                     true,
 	"com.apple.ctkd":                                         true,
@@ -906,7 +906,36 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-15\n"
+// ensureMacHome gives the user the folders macOS makes from its User Template (Photos, Music and TV
+// keep their libraries in them and don't make them). At every boot, for older roots.
+func ensureMacHome(root string) error {
+	home := filepath.Join(root, "Users/darwin")
+	for _, d := range []string{"Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Public/Drop Box"} {
+		p := filepath.Join(home, d)
+		if _, err := os.Stat(p); err == nil {
+			continue
+		}
+		mode := os.FileMode(0o700)
+		switch d {
+		case "Public":
+			mode = 0o755
+		case "Public/Drop Box":
+			mode = 0o733
+		}
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			return err
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(p, ".localized"), nil, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const macLaunchdPruneVersion = "mac-18\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
@@ -2445,9 +2474,6 @@ func prepareMacOSData(root string) error {
 		"private/var/root/Library/Preferences",
 		"private/var/root/Library/Caches",
 		"private/var/empty/Library/Preferences",
-		"Users/darwin/Desktop",
-		"Users/darwin/Documents",
-		"Users/darwin/Downloads",
 		"Users/darwin/Library/Preferences",
 		"Users/darwin/Library/Caches",
 		"Users/Shared",
@@ -2768,14 +2794,16 @@ func repairMacOSData(root string) error {
 		"Library", "Library/Keychains", "Library/LaunchAgents", "Library/LaunchDaemons",
 		"Library/Preferences", "Library/Preferences/FeatureFlags", "Library/Preferences/FeatureFlags/Domain",
 		"Library/Application Support",
-		"Users", "Users/Shared", "Users/darwin", "Users/darwin/Desktop", "Users/darwin/Documents",
-		"Users/darwin/Downloads", "Users/darwin/Library", "Users/darwin/Library/Preferences",
+		"Users", "Users/Shared", "Users/darwin", "Users/darwin/Library", "Users/darwin/Library/Preferences",
 		"Users/darwin/Library/Caches",
 	} {
 		p := filepath.Join(root, d)
 		if err := os.MkdirAll(p, 0o755); err == nil {
 			_ = os.Chmod(p, 0o755)
 		}
+	}
+	if err := ensureMacHome(root); err != nil {
+		return err
 	}
 	for _, d := range []string{"private/tmp", "private/var/tmp"} {
 		_ = os.Chmod(filepath.Join(root, d), 0o777|os.ModeSticky)

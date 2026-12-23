@@ -12,9 +12,11 @@
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -49,6 +51,7 @@ namespace idroid::hostlink {
 static pid_t g_audio_owner = 0;  // the process that opened the speaker (audiomxd)
 int g_port = kDefaultPort;
 const char* g_panel_socket = nullptr;
+const char* g_panel_ring = nullptr;
 const char* g_audio_socket = nullptr;
 DeviceInfo boot_keyboards[kKeyboards], boot_mice[kMice], boot_gamepads[kGamepads];
 int g_refresh_hz = 60;
@@ -71,6 +74,8 @@ bool peer_is_self(int fd) {
 int listen_unix(const char* path, const char* name, int backlog = 1);
 
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
+constexpr uint32_t kFrameInRingMagic = 0x52464449;  // 'IDFR': a frame went into --panel-ring
+constexpr uint32_t kRingWantedMagic = 0x4e464449;   // 'IDFN': --panel-ring has to be made for width x height
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kCursorImageMagic = 0x42434449;  // 'IDCB'
 constexpr uint32_t kCursorPosMagic = 0x50434449;  // 'IDCP'
@@ -472,6 +477,119 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   return hash ? hash : 1;
 }
 
+// The client's frame ring (--panel-ring; x86Sim's docs/protocols/SIMFB.md, version 2): the client
+// makes the file, each picture goes from the surface into its next slot. Through the socket a Mac's
+// 16 MB a picture were hashed, converted twice and copied three times: a dragged window at 30 fps.
+class Ring {
+ public:
+  enum Result { kNone, kSame, kPublished, kWanted };
+  ~Ring() { unmap(); }
+
+  // Whether a reader asked for frames lately (its want word); without a ring, yes.
+  bool watched() const {
+    return !m_ || __atomic_load_n(at<uint64_t>(48), __ATOMIC_RELAXED) > realtime_ns();
+  }
+
+  // A picture waits for a reader (the held word: a reader that finds it waits for that picture).
+  void hold(bool on) { __atomic_store_n(at<uint64_t>(56), on, __ATOMIC_RELEASE); }
+
+  // kWanted: no ring of this size there yet.
+  Result publish(uint32_t* width, uint32_t* height) {
+    auto lock = g_scanout_lock.load();
+    auto unlock = g_scanout_unlock.load();
+    Picture p;
+    if (!lock || !unlock || !lock(&p)) return kNone;
+    *width = p.width;
+    *height = p.height;
+    if (!map(p.width, p.height)) {
+      unlock();
+      return kWanted;
+    }
+    const uint32_t slots = *at<uint32_t>(8), bytes = *at<uint32_t>(12), latest = *at<uint32_t>(40);
+    const uint32_t slot = (latest + 1) % slots;
+    const size_t rec = 64 + 32 * slot;
+    const uint64_t seq = *at<uint64_t>(32);
+    const uint32_t* last = at<uint32_t>(4096 + size_t{latest} * bytes);
+    uint32_t* d = at<uint32_t>(4096 + size_t{slot} * bytes);
+    __atomic_store_n(at<uint64_t>(rec), 0, __ATOMIC_RELEASE);
+    uint32_t changed = seq == 0;
+    for (uint32_t y = 0; y < p.height; ++y, d += p.width, last += p.width) {
+      const uint8_t* s = p.pixels + y * p.bytes_per_row;
+      if (p.rgba16f) {
+        for (uint32_t x = 0; x < p.width; ++x) d[x] = from_half(s + size_t{x} * 8);
+      } else {
+        const uint32_t* v = reinterpret_cast<const uint32_t*>(s);
+        for (uint32_t x = 0; x < p.width; ++x) d[x] = v[x] | 0xff000000u;
+      }
+      // compared until a row differs: most pictures are new ones
+      if (!changed) changed = memcmp(d, last, size_t{p.width} * 4) != 0;
+    }
+    unlock();
+    if (!changed) {
+      hold(false);
+      return kSame;
+    }
+    *at<uint64_t>(rec + 8) = realtime_ns();
+    const uint32_t shape[4] = {p.width, p.height, p.width * 4, 0};
+    memcpy(at<uint8_t>(rec + 16), shape, sizeof shape);
+    __atomic_store_n(at<uint64_t>(rec), seq + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(at<uint32_t>(40), slot, __ATOMIC_RELEASE);
+    ++*at<uint64_t>(192);  // statistics: submits, copied
+    ++*at<uint64_t>(216);
+    __atomic_store_n(at<uint64_t>(32), seq + 1, __ATOMIC_RELEASE);
+    hold(false);
+    syscall(SYS_futex, m_ + 32, 1 /*FUTEX_WAKE*/, INT32_MAX, nullptr, nullptr, 0);
+    return kPublished;
+  }
+
+ private:
+  template <typename T>
+  T* at(size_t offset) const {
+    return reinterpret_cast<T*>(m_ + offset);
+  }
+  static uint64_t realtime_ns() {
+    timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+  }
+  static uint32_t from_half(const uint8_t* s) {
+    __fp16 ch[4];
+    memcpy(ch, s, sizeof ch);
+    uint32_t v = 0xff000000u;
+    for (int c = 0; c < 3; ++c) {
+      const float f = ch[c];
+      v |= static_cast<uint32_t>(f > 0 ? (f >= 1 ? 255 : static_cast<uint8_t>(f * 255 + 0.5f)) : 0) << (16 - 8 * c);
+    }
+    return v;
+  }
+  void unmap() {
+    if (m_) munmap(m_, len_);
+    m_ = nullptr;
+  }
+  bool map(uint32_t w, uint32_t h) {
+    if (m_ && *at<uint32_t>(16) == w && *at<uint32_t>(20) == h) return true;
+    unmap();
+    const int fd = open(g_panel_ring, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    void* m = fstat(fd, &st) == 0 && st.st_size > 4096
+                  ? mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+                  : MAP_FAILED;
+    close(fd);
+    if (m == MAP_FAILED) return false;
+    m_ = static_cast<uint8_t*>(m);
+    len_ = static_cast<size_t>(st.st_size);
+    if (memcmp(m_, "SFBR", 4) == 0 && *at<uint32_t>(4) == 2 && *at<uint32_t>(16) == w && *at<uint32_t>(20) == h &&
+        4096 + size_t{*at<uint32_t>(8)} * *at<uint32_t>(12) <= len_ && *at<uint32_t>(12) >= size_t{w} * h * 4)
+      return true;
+    unmap();
+    return false;
+  }
+
+  uint8_t* m_ = nullptr;
+  size_t len_ = 0;
+};
+
 // One client, on a thread of its own: it gets the picture as it is now, then every change of
 // it. Each client's input goes to the one sink.
 void* serve_client(void* arg) {
@@ -498,6 +616,7 @@ void* serve_client(void* arg) {
   }
   std::vector<uint8_t> out;
   uint64_t sent_hash = 0;
+  Ring ring;
   ScanPacer pacer;
   int sent_power = -1;
   uint32_t sent_brightness = 0;
@@ -510,6 +629,7 @@ void* serve_client(void* arg) {
   uint32_t sent_cursor_img = 0;
   uint32_t sent_cursor_pos = 0;
   uint32_t sent_color = 0;
+  uint64_t scanned_us = 0;
   auto sensor_changed = [&]() {
     for (int s = 1; s <= kSensors; ++s)
       if (sent_sensor_us[s] != desired_sensor_us(s)) return s;
@@ -551,7 +671,12 @@ void* serve_client(void* arg) {
       }
       const uint64_t now = now_us();
       const int cap_fps = g_refresh_hz > 0 && g_refresh_hz < kMaxFps ? g_refresh_hz : kMaxFps;
-      const uint64_t rem_us = pacer.wait_us(now, cap_fps);
+      uint64_t rem_us = pacer.wait_us(now, cap_fps);
+      // No one looks: one picture a second, and the newest at once when a reader comes.
+      if (g_panel_ring && now - scanned_us < 1000000 && !ring.watched()) {
+        ring.hold(true);
+        rem_us = std::max<uint64_t>(rem_us, 20000);
+      }
       if (rem_us > 0) {
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
@@ -655,8 +780,23 @@ void* serve_client(void* arg) {
         break;
       continue;
     }
-    pacer.note_scan(now_us(), scan_cap_fps);
+    pacer.note_scan(scanned_us = now_us(), scan_cap_fps);
     uint32_t w = 0, h = 0;
+    if (g_panel_ring) {
+      Ring::Result r = ring.publish(&w, &h);
+      if (r == Ring::kWanted) {
+        const uint32_t want[4] = {kRingWantedMagic, w, h, 0};
+        if (!write_all(fd, want, sizeof want)) break;
+        for (int i = 0; i < 200 && r == Ring::kWanted; ++i) {
+          usleep(1000);
+          r = ring.publish(&w, &h);
+        }
+      }
+      if (r != Ring::kPublished) continue;
+      const uint32_t done[4] = {kFrameInRingMagic, w, h, seen};
+      if (!write_all(fd, done, sizeof done)) break;
+      continue;
+    }
     uint64_t hash = scan(&out, &w, &h);
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
     sent_hash = hash;

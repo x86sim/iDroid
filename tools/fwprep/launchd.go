@@ -1037,6 +1037,9 @@ func jobCmd(args []string) (result error) {
 		if err := ensureMacGuestJobs(*root); err != nil {
 			return err
 		}
+		if err := ensureMacHome(*root); err != nil {
+			return err
+		}
 		if err := ensureMacDisplayOverride(*root); err != nil {
 			return err
 		}

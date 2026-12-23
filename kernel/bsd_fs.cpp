@@ -375,6 +375,10 @@ int copy_in_filesec(uint64_t addr) {
 // A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
 // ENAMETOOLONG where it does not end within MAXPATHLEN (1024). `out` holds that many bytes.
 constexpr size_t kDarwinPathMax = 1024;
+// Finder info (ATTR_CMN_FNDRINFO: a folder's package mark, a custom icon, the type and creator) is the extended
+// attribute of this name, as on macOS
+constexpr char kFinderInfoAttr[] = "user.com.apple.FinderInfo";
+constexpr size_t kFinderInfoSize = 32;
 int copy_in_path(uint64_t p, char* out) {
   size_t len = 0;
   while (len < kDarwinPathMax) {
@@ -911,7 +915,15 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x800: ts(st.st_ctim); break;
       case 0x1000: ts(st.st_atim); break;
       case 0x2000: { struct timespec z{}; ts(z); break; }
-      case 0x4000: { uint8_t z[32] = {}; o.put(z, 32); break; }
+      case 0x4000: {  // FNDRINFO: the extended attribute's, zeros without one
+        uint8_t info[kFinderInfoSize] = {};
+        const ssize_t got = fd >= 0 ? fgetxattr(fd, kFinderInfoAttr, info, sizeof info)
+                          : nofollow ? lgetxattr(host_path, kFinderInfoAttr, info, sizeof info)
+                                     : getxattr(host_path, kFinderInfoAttr, info, sizeof info);
+        if (got != sizeof info) memset(info, 0, sizeof info);
+        o.put(info, sizeof info);
+        break;
+      }
       case 0x8000: o.put32(st.st_uid); break;   // owner
       case 0x10000: o.put32(st.st_gid); break;  // group
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
@@ -1345,6 +1357,8 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   struct timespec crtime{};
   bool has_crtime = false;
   uint32_t new_uid = 0, new_gid = 0, new_mode = 0, new_flags = 0, dropped = 0;
+  uint8_t finder_info[kFinderInfoSize];
+  bool has_finder = false;
   for (int b = 0; b < 31; ++b) {
     if (!(common & (1u << b))) continue;
     uint32_t sz = (cmn_size(b) + 3) & ~3u;
@@ -1380,6 +1394,7 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
         has_times = true;
         dropped |= 1u << b;
         break;
+      case 0x4000: memcpy(finder_info, p, sizeof finder_info); has_finder = true; break;  // ATTR_CMN_FNDRINFO
       case 0x8000: memcpy(&new_uid, p, 4); has_uid = owner_given = true; break;     // ATTR_CMN_OWNERID
       case 0x10000: memcpy(&new_gid, p, 4); has_gid = owner_given = true; break;    // ATTR_CMN_GRPID
       case 0x20000: memcpy(&new_mode, p, 4); has_mode = mode_given = true; break;  // ATTR_CMN_ACCESSMASK
@@ -1427,6 +1442,8 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   // libsystem marks with FSOPT_UTIMES_NULL), and only on a file they may write.
   if (has_times && !owner && (!(options & kFsoptUtimesNull) || !guest_may_write(st, cr)))
     return Sys::fail(d::EACCES_);
+  if (is_link) has_finder = false;  // (Linux has no user.* attributes on one)
+  if (has_finder && !guest_may_write(st, cr)) return Sys::fail(d::EACCES_);
   new_mode &= 07777u;
   if (has_mode && new_mode == (st.st_mode & 07777u)) has_mode = false;
   if (has_mode && !owner) return Sys::fail(d::EACCES_);  // not EPERM: tests/abi/setattrlist.c
@@ -1460,7 +1477,7 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   // changes one of those flags. The host knows nothing of them: they are checked here.
   constexpr uint32_t kNoChange = 0x2u | 0x4u | 0x20000u | 0x40000u;
   if ((old_flags & kNoChange) && !(has_flags && ((new_flags ^ old_flags) & kNoChange)) &&
-      (has_times || has_mode || has_uid || has_gid || has_flags))
+      (has_times || has_mode || has_uid || has_gid || has_flags || has_finder))
     return Sys::fail(d::EPERM_);
 
   if ((has_uid || has_gid) && !is_link) {
@@ -1472,6 +1489,14 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   }
   if (has_flags) {
     if (int e = d::set_guest_flags(host_path, fd, new_flags, follow)) return Sys::fail(e);
+  }
+  if (has_finder) {
+    // As XNU: the extended attribute of that name, which all zeros take away.
+    static constexpr uint8_t kNone[kFinderInfoSize] = {};
+    const bool none = memcmp(finder_info, kNone, sizeof kNone) == 0;
+    if ((none ? removexattr(host_path, kFinderInfoAttr) : setxattr(host_path, kFinderInfoAttr, finder_info, sizeof finder_info, 0)) != 0 &&
+        !(none && errno == ENODATA))
+      return Sys::fail(d::err(errno));
   }
   // The times and the creation time, under the file's attribute stripe; the change time from
   // before is read under it as well.

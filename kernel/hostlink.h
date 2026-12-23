@@ -141,6 +141,7 @@ namespace idroid::hostlink {
 inline constexpr int kDefaultPort = 27042;
 extern int g_port;        // --panel-port; 0: no socket
 extern const char* g_panel_socket;  // --panel-socket: the panel's Unix socket, or nullptr
+extern const char* g_panel_ring;    // --panel-ring: the file frames go into (x86Sim's frame ring), or nullptr: the socket
 extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket, or nullptr
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
