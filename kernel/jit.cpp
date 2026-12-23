@@ -297,6 +297,18 @@ void idle_helper_check();
 void live_tick();
 void jit_stats();
 
+// A slot of the shared cache's import tables that is bound to code of the cache, for link_import_stubs: the stub that
+// jumps through it is linked to that code, and compares the slot each time. Without it every call from one library to
+// another went through the table of all blocks.
+std::optional<u64> bound_slot(u64 a) {
+  if (!g_cache_hi || a < g_cache_lo || a + 8 > g_cache_hi || (a & 7)) return std::nullopt;
+  u64 v = 0;
+  iovec l{&v, sizeof v}, r{reinterpret_cast<void*>(a), sizeof v};
+  if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != static_cast<ssize_t>(sizeof v)) return std::nullopt;
+  if (v < g_cache_lo || v >= g_cache_hi) return std::nullopt;
+  return v;
+}
+
 struct Cpu final : Dynarmic::A64::UserCallbacks {
   Dynarmic::A64::UserConfig cfg;
   std::unique_ptr<Dynarmic::A64::Jit> jit;
@@ -390,6 +402,7 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
   uint16_t MemoryRead16(u64 a) override { return rd<uint16_t>(a); }
   u32 MemoryRead32(u64 a) override { return rd<u32>(a); }
   u64 MemoryRead64(u64 a) override { return rd<u64>(a); }
+  std::optional<u64> MemoryReadConstant64(u64 a) override { return bound_slot(a); }
   Dynarmic::A64::Vector MemoryRead128(u64 a) override { return rd<Dynarmic::A64::Vector>(a); }
   void MemoryWrite8(u64 a, uint8_t v) override { wr(a, v); }
   void MemoryWrite16(u64 a, uint16_t v) override { wr(a, v); }
@@ -573,6 +586,7 @@ struct Forward final : Dynarmic::A64::UserCallbacks {
   uint16_t MemoryRead16(u64 a) override { return T().MemoryRead16(a); }
   u32 MemoryRead32(u64 a) override { return T().MemoryRead32(a); }
   u64 MemoryRead64(u64 a) override { return T().MemoryRead64(a); }
+  std::optional<u64> MemoryReadConstant64(u64 a) override { return bound_slot(a); }
   Dynarmic::A64::Vector MemoryRead128(u64 a) override { return T().MemoryRead128(a); }
   void MemoryWrite8(u64 a, uint8_t v) override { T().MemoryWrite8(a, v); }
   void MemoryWrite16(u64 a, uint16_t v) override { T().MemoryWrite16(a, v); }
@@ -818,6 +832,7 @@ struct BuildCallbacks final : Dynarmic::A64::UserCallbacks {
   uint16_t MemoryRead16(u64 a) override { return build_read<uint16_t>(a); }
   u32 MemoryRead32(u64 a) override { return build_read<u32>(a); }
   u64 MemoryRead64(u64 a) override { return build_read<u64>(a); }
+  std::optional<u64> MemoryReadConstant64(u64 a) override { return bound_slot(a); }
   Dynarmic::A64::Vector MemoryRead128(u64 a) override { return build_read<Dynarmic::A64::Vector>(a); }
   void MemoryWrite8(u64, uint8_t) override {}
   void MemoryWrite16(u64, uint16_t) override {}
