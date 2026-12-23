@@ -32,6 +32,7 @@ struct Target {
   uintptr_t factory;           // iOS built-in avc1 factory (0 on macOS: bundle fallback)
   uintptr_t hevc_factory;      // iOS built-in hvc1 factory (0 on macOS: bundle fallback)
   uintptr_t create_session;    // macOS VTDecompressionSessionCreateWithOptions (0 on iOS)
+  uintptr_t hardware_query;    // macOS VTIsHardwareDecodeSupported (0: not hooked)
   unsigned mac_codecs = 0;
   bool aerial = false;
   unsigned panel_width = 0, panel_height = 0;
@@ -48,14 +49,18 @@ int create_hevc(unsigned codec, void* allocator, void** decoder);
 // keeps the built-in decoder registered for HEIC/alpha/still-image fallback and adds
 // create_hevc alongside it at a higher VTRating for hardware video playback.
 int register_ios_hevc(unsigned codec, void* info, void* original_factory);
-// Called in guest context once on the first VTDecompressionSessionCreateWithOptions in macOS.
+// Called in guest context once each on the first VTDecompressionSessionCreateWithOptions and
+// VTIsHardwareDecodeSupported in macOS: whichever comes first registers the decoders. WebKit's
+// GPU process asks for VP9 and AV1 hardware before its first session, and keeps the answer.
 int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6);
+uint8_t mac_hardware_query(unsigned codec);
 
 // Where guest code finds the callbacks, and the target they read.
 struct Entries {
   decltype(&avc::create) create;
   decltype(&avc::register_ios_hevc) register_ios_hevc;
   decltype(&avc::mac_create_session) mac_create_session;
+  decltype(&avc::mac_hardware_query) mac_hardware_query;
   Target* active;
 };
 }  // namespace idroid::avc

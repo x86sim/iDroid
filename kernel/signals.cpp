@@ -1403,13 +1403,14 @@ bool probe_hit(guest_ucontext_t* uc) {
   // VTDecompressionSessionCreateWithOptions entry on macOS. Two threads can trap
   // before either restores the instruction. Update each saved context before
   // retrying, even if the other thread owns the patching step.
-  bool redirect_mac_create = false;
+  uintptr_t redirect_mac = 0;
   bool redirect_ios_hevc = false;
   if (g_decoder_registration) {
-    if (avc::active.create_session && m.pc == avc::active.create_session) {
-      redirect_mac_create = true;
+    if (avc::active.mac) {
+      if (m.pc == avc::active.create_session) redirect_mac = reinterpret_cast<uintptr_t>(avc::entries.mac_create_session);
+      if (m.pc == avc::active.hardware_query) redirect_mac = reinterpret_cast<uintptr_t>(avc::entries.mac_hardware_query);
       avc::registered.fetch_or(avc::active.mac_codecs);
-    } else if (!avc::active.create_session && m.pc == avc::active.registration) {
+    } else if (m.pc == avc::active.registration) {
       if ((avc::requested & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::active.factory) {
         m.regs[2] = reinterpret_cast<uintptr_t>(avc::entries.create);
         if (!(avc::registered.fetch_or(avc::kAvc) & avc::kAvc)) logf("ikernel: registered Android AVC decoder");
@@ -1423,7 +1424,7 @@ bool probe_hit(guest_ucontext_t* uc) {
     }
   }
   auto apply_redirect = [&]() {
-    if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(avc::entries.mac_create_session);
+    if (redirect_mac) m.pc = redirect_mac;
     else if (redirect_ios_hevc) m.pc = reinterpret_cast<uintptr_t>(avc::entries.register_ios_hevc);
   };
   if (g_probe_busy.test_and_set(std::memory_order_acquire)) {
@@ -1435,7 +1436,7 @@ bool probe_hit(guest_ucontext_t* uc) {
     Probe& p = g_probes[k];
     if (m.pc == p.addr && p.armed) {
       if (g_decoder_registration) {
-        if (redirect_mac_create) {
+        if (redirect_mac) {
           p.hits_left = 1;
           logf("ikernel: registering Android video decoder in %s", g_exe_path);
         } else if (avc::registered.load(std::memory_order_acquire) ==
@@ -2023,7 +2024,7 @@ static bool has_decoder_abi() {
     if (!t.mac && !(avc::requested & (avc::kAvc | avc::kHevc))) continue;
     unsigned codecs = avc::requested & avc::mac_codecs(g_exe_path);
     if (t.mac ? !codecs : strcmp(g_exe_path, avc::kService) != 0) continue;
-    for (uintptr_t pc : {t.registration, t.resolve, t.factory, t.hevc_factory, t.create_session}) {
+    for (uintptr_t pc : {t.registration, t.resolve, t.factory, t.hevc_factory, t.create_session, t.hardware_query}) {
       if (!pc) continue;
       if (pc == t.factory && !(avc::requested & avc::kAvc)) continue;
       if (pc == t.hevc_factory && !(avc::requested & avc::kHevc)) continue;
@@ -2062,6 +2063,7 @@ void probes_enable(bool on) {
     g_probes_on = false;
     probe_add(avc::active.create_session ? avc::active.create_session : avc::active.registration,
               avc::active.create_session ? 1 : 32);
+    if (avc::active.hardware_query) probe_add(avc::active.hardware_query, 1);
     probes_arm();
   }
 }

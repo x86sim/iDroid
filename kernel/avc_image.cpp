@@ -6,7 +6,7 @@
 
 namespace idroid::avc {
 [[gnu::section(".entries"), gnu::used]] extern const Entries kEntries = {create, register_ios_hevc,
-                                                                         mac_create_session, &active};
+                                                                         mac_create_session, mac_hardware_query, &active};
 }  // namespace idroid::avc
 
 // What the compiler calls for struct copies and rows of pixels.

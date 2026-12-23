@@ -716,7 +716,7 @@ int register_ios_hevc(unsigned type, Ref info, void* original_factory) {
   return rc;
 }
 
-int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6) {
+static void register_mac_decoders_once() {
   int expected = 0;
   if (__atomic_compare_exchange_n(&mac_reg_state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
     register_mac_decoders();
@@ -724,8 +724,17 @@ int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a
   } else {
     while (__atomic_load_n(&mac_reg_state, __ATOMIC_ACQUIRE) != 2) relax();
   }
+}
+
+int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6) {
+  register_mac_decoders_once();
   auto real_create =
       reinterpret_cast<int (*)(void*, void*, void*, void*, void*, void*, void*)>(active.create_session);
   return real_create(a0, a1, a2, a3, a4, a5, a6);
+}
+
+uint8_t mac_hardware_query(unsigned codec) {
+  register_mac_decoders_once();
+  return reinterpret_cast<uint8_t (*)(unsigned)>(active.hardware_query)(codec);
 }
 }  // namespace idroid::avc
