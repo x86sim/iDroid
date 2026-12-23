@@ -48,6 +48,8 @@ func main() {
 		err = extractCmd(os.Args[2:])
 	case "ota":
 		err = otaCmd(os.Args[2:])
+	case "vision-graphics":
+		err = visionGraphicsCmd(os.Args[2:])
 	case "tv-graphics":
 		err = tvGraphicsCmd(os.Args[2:])
 	case "dmg":
@@ -88,6 +90,7 @@ func usage() {
        fwprep extract IMAGE DEST [PATH]
        fwprep ota OTA.aea DEST [DEVICETREE]
        fwprep tv-graphics WATCH.bundle TV.bundle
+       fwprep vision-graphics WATCH.bundle VISION.bundle
        fwprep dmg IMAGE DEST
        fwprep mac-apps HOME NAME.dmg
        fwprep decrypt IMAGE.aea OUT

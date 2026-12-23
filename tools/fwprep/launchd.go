@@ -755,7 +755,11 @@ func productName(root string) string {
 func isWatch(root string) bool { return productName(root) == "Watch OS" }
 
 // isTV identifies tvOS from its SystemVersion.plist.
-func isTV(root string) bool { return productName(root) == "Apple TVOS" }
+// (x86sim: and visionOS, whose jobs are kept and whose daemons are left out by the same rules)
+func isTV(root string) bool { return productName(root) == "Apple TVOS" || isVision(root) }
+
+// isVision identifies visionOS, whose ProductName has been both of these.
+func isVision(root string) bool { n := productName(root); return n == "xrOS" || n == "visionOS" }
 
 // isMac says whether the root's firmware is macOS (SystemVersion.plist's ProductName).
 func isMac(root string) bool { return productName(root) == "macOS" }

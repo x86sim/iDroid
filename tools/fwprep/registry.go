@@ -296,6 +296,16 @@ var homeViewFills = map[string][]byte{
 	"board-id":          u32(0x02),
 }
 
+// Apple Vision Pro (RealityDevice14,1, N301AP). Chip and board IDs from the restore manifest; the serials are
+// placeholders.
+var visionFills = map[string][]byte{
+	"serial-number":     []byte("V1S10NPRN301\x00"),
+	"mlb-serial-number": []byte("C07N30100000000AB\x00"),
+	"region-info":       []byte("LL/A\x00"),
+	"chip-id":           u32(0x8112),
+	"board-id":          u32(0x42),
+}
+
 var deviceFills map[string][]byte
 var deviceAdded map[string][]kv
 
@@ -424,6 +434,9 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	tv := cstr(m) == "AppleTV14,1"
 	if tv {
 		deviceFills, deviceAdded = tvFills, doubleScaleAdded()
+	}
+	if strings.HasPrefix(cstr(m), "RealityDevice") {
+		deviceFills, deviceAdded = visionFills, doubleScaleAdded()
 	}
 	if devID != nil {
 		deviceFills = applyIdentityFills(deviceFills, devID)
@@ -1051,6 +1064,8 @@ func stampFor(dt *dtNode) string {
 		return "homeview-2\n"
 	} else if cstr(m) == "AppleTV14,1" {
 		return "tv-1\n"
+	} else if strings.HasPrefix(cstr(m), "RealityDevice") {
+		return "vision-1\n"
 	}
 	return registryVersion
 }

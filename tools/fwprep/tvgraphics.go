@@ -22,6 +22,7 @@ import (
 const (
 	platformTVOS    = 3
 	platformWatchOS = 4
+	platformVision  = 11
 
 	lcCodeSignature = 0x1d
 	lcBuildVersion  = 0x32
@@ -38,14 +39,24 @@ func tvGraphicsCmd(args []string) error {
 	return tvGraphics(args[0], args[1])
 }
 
+// visionGraphicsCmd makes visionOS's Metal client of the watch's, as tvGraphicsCmd makes tvOS's.
+func visionGraphicsCmd(args []string) error {
+	if len(args) != 2 {
+		usage()
+	}
+	return watchGraphicsFor(args[0], args[1], platformVision, "XROS")
+}
+
 // tvGraphics makes the bundle `to` of the watch's bundle `from`. Files that are as they
 // should be are left alone, so that the system's caches of them last.
-func tvGraphics(from, to string) error {
+func tvGraphics(from, to string) error { return watchGraphicsFor(from, to, platformTVOS, "AppleTVOS") }
+
+func watchGraphicsFor(from, to string, platform uint32, name string) error {
 	info, err := os.ReadFile(filepath.Join(from, "Info.plist"))
 	if err != nil {
 		return err
 	}
-	watch, tv := []byte("<string>WatchOS</string>"), []byte("<string>AppleTVOS</string>")
+	watch, tv := []byte("<string>WatchOS</string>"), []byte("<string>"+name+"</string>")
 	if bytes.Count(info, watch) != 1 {
 		return fmt.Errorf("%s is not a watch's bundle", from)
 	}
@@ -78,7 +89,7 @@ func tvGraphics(from, to string) error {
 			b = info
 		case "reims-graphics":
 			mode = 0o755
-			if err := retarget(b, platformWatchOS, platformTVOS, info); err != nil {
+			if err := retarget(b, platformWatchOS, platform, info); err != nil {
 				return fmt.Errorf("%s: %w", path, err)
 			}
 		}

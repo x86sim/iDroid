@@ -614,7 +614,8 @@ func TestApplyCodePatches(t *testing.T) {
 }
 
 // The list is an iPad's too, and fails on code it was not made for, so a patch known for the
-// iPhone's cache alone is left out of every other, and where the cache cannot be told.
+// iPhone's cache alone is left out of every other, and where the cache cannot be told. A cache
+// no list was made for gets none.
 func TestPhonePatchesAreTheIPhonesAlone(t *testing.T) {
 	old, active := codePatches, activePatches
 	defer func() { codePatches, activePatches = old, active }()
@@ -634,7 +635,7 @@ func TestPhonePatchesAreTheIPhonesAlone(t *testing.T) {
 		want int
 	}{
 		{"iPhone", header(phoneCacheUUID), 2},
-		{"another", header(strings.Repeat("ab", 16)), 1},
+		{"another", header(strings.Repeat("ab", 16)), 0},
 		{"truncated", header(phoneCacheUUID)[:0x60], 1},
 		{"missing", nil, 1},
 	} {
@@ -645,7 +646,7 @@ func TestPhonePatchesAreTheIPhonesAlone(t *testing.T) {
 			}
 		}
 		selectCodePatches(dir)
-		if len(activePatches) != c.want || activePatches[0].addr != 0x1000 {
+		if len(activePatches) != c.want || c.want > 0 && activePatches[0].addr != 0x1000 {
 			t.Errorf("%s: patches %v, want %d", c.name, activePatches, c.want)
 		}
 	}

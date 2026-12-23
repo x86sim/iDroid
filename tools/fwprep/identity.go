@@ -18,10 +18,14 @@ const identityFile = "identity"
 
 const phoneModel = "iPhone14,7"
 
+// The iPhone system ikernel answers as without the file (kernel/identity.h).
+const phoneBuild = "24B156"
+
 // The built-in panels, in pixels and pixels an inch, by model (Apple's published sizes).
 var panels = map[string][3]int{
 	"HomeAccessory17,1": {1088, 1088, 220},
 	"AppleTV14,1":       {3840, 2160, 160},
+	"RealityDevice14,1": {2732, 2048, 264},                            // x86sim: the one flat picture Apple's simulator draws, not the headset's two
 	"Watch7,1":          {352, 430, 326}, "Watch7,3": {352, 430, 326}, // Series 9, 41 mm
 	"Watch7,2": {396, 484, 326}, "Watch7,4": {396, 484, 326}, // Series 9, 45 mm
 	"Watch7,5":       {410, 502, 338},   // Ultra 2
@@ -36,7 +40,19 @@ func writeIdentity(dir string, dt *dtNode) error {
 	path := filepath.Join(dir, identityFile)
 	m, _ := dt.prop("model")
 	model := cstr(m)
-	if model == "" || model == phoneModel {
+	var sv struct {
+		ProductVersion      string
+		ProductBuildVersion string
+	}
+	root := filepath.Join(dir, "../../../..")
+	if b, err := os.ReadFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")); err == nil {
+		if _, err := plist.Unmarshal(b, &sv); err != nil {
+			return err
+		}
+	}
+	// x86sim: a phone's other system says which it is. launchd and a first boot's data migration compare
+	// kern.osversion with SystemVersion.plist: at 27.3.1 with 27.2.1's number SpringBoard waited for ever.
+	if model == "" || model == phoneModel && (sv.ProductBuildVersion == "" || sv.ProductBuildVersion == phoneBuild) {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -49,6 +65,8 @@ func writeIdentity(dir string, dt *dtNode) error {
 		lines = append(lines, "hostname=Apple-Watch")
 	} else if model == "HomeAccessory17,1" {
 		lines = append(lines, "hostname=HomeView")
+	} else if strings.HasPrefix(model, "RealityDevice") {
+		lines = append(lines, "hostname=Apple-Vision-Pro")
 	} else if strings.HasPrefix(model, "AppleTV") {
 		lines = append(lines, "hostname=Apple-TV")
 	} else if strings.HasPrefix(model, "Mac") {
@@ -57,15 +75,8 @@ func writeIdentity(dir string, dt *dtNode) error {
 	if strings.HasPrefix(model, "iPad") {
 		lines = append(lines, "hostname=iPad")
 	}
-	var sv struct {
-		ProductVersion      string
-		ProductBuildVersion string
-	}
-	root := filepath.Join(dir, "../../../..")
-	if b, err := os.ReadFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")); err == nil {
-		if _, err := plist.Unmarshal(b, &sv); err == nil {
-			lines = append(lines, "os_version="+sv.ProductVersion, "os_build="+sv.ProductBuildVersion)
-		}
+	if sv.ProductBuildVersion != "" {
+		lines = append(lines, "os_version="+sv.ProductVersion, "os_build="+sv.ProductBuildVersion)
 	}
 	if p, ok := panels[model]; ok {
 		lines = append(lines, fmt.Sprintf("panel_width=%d", p[0]), fmt.Sprintf("panel_height=%d", p[1]),
