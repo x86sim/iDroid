@@ -95,7 +95,7 @@ bool jscvt(guest_mcontext_t& m, uint32_t insn) {
 // FRINT{32,64}{Z,X} (FEAT_FRINTTS), scalar: round to an integral value that fits a 32- or 64-bit
 // integer, toward zero (Z) or as FPCR says (X); NaN, infinities and what does not fit give the most
 // negative such integer and Invalid. JavaScriptCore's JIT emits them where the CPU is Apple's.
-bool frintts(mcontext_t& m, uint32_t insn) {
+bool frintts(guest_mcontext_t& m, uint32_t insn) {
   auto* fp = fp_context(m);
   if (!fp || (fp->fpcr & 3)) return false;  // Alternate FP modes (AH/FIZ).
   const bool dbl = insn & (1u << 22), x = insn & (1u << 15), wide = insn & (1u << 16);
@@ -279,7 +279,7 @@ bool ldapr(guest_mcontext_t& m, uint32_t insn) {
 // store-release instructions introduced in Armv8.4-A. Apple Silicon binaries (such as
 // Firefox and Rustudio on macOS) emit these unconditionally, trapping with SIGILL on
 // hosts that have FEAT_LRCPC (HWCAP_LRCPC) but lack FEAT_LRCPC2 (HWCAP_ILRCPC).
-bool rcpc2(mcontext_t& m, uint32_t insn) {
+bool rcpc2(guest_mcontext_t& m, uint32_t insn) {
   const unsigned size_bits = insn >> 30;
   const unsigned opc = (insn >> 22) & 3u;
   // Unallocated encodings: size=10 opc=11, size=11 opc=10/11.

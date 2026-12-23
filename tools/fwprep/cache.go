@@ -935,6 +935,9 @@ func selectCodePatches(dir string) {
 			}
 		}
 	}
+	if _, ok := patchesByCache[id]; !ok && id != phoneCacheUUID && id != padCacheUUID {
+		activePatches = nil // x86sim: a cache no list was made for (27.3.1) is drawn by the GPU, as Apple TV's
+	}
 	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
 		if restoreForGPUByCache[id] {

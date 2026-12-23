@@ -396,7 +396,7 @@ bool spin_for_change(SpinSite site, uint32_t key, std::atomic<uint32_t>* w, uint
       return true;
     }
     if (t_signals.load(std::memory_order_relaxed) != signals) return true;
-    asm volatile("yield");
+    arch::relax();
   } while ((spent = ticks() - t0) < limit);
   slot.budget.watched(false);
   if (timeout_ns && *timeout_ns > 0) {

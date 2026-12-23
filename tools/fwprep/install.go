@@ -78,6 +78,33 @@ var firmwares = map[string]firmwareSet{
 	},
 }
 
+// x86sim: the same devices' 27.3.1 (2026-12-21), and a Vision Pro (M2), whose IPSW is laid out as the watch's.
+// install takes the one whose images are in the firmware directory.
+var firmwares2731 = map[string]firmwareSet{
+	phoneDevice:         {11565832408, "141-80802-107.dmg.aea", 8455716864, "141-81792-113.dmg.aea", 2483027968, "141-82350-115.dmg", appCryptexSize, deviceTree, 51568, "", 0},
+	"iPad14,1":          {11207080008, "141-81552-105.dmg.aea", 8120172544, "141-80839-113.dmg.aea", 2483027968, "141-82350-115.dmg", appCryptexSize, "DeviceTree.j310ap.im4p", 40080, "", 0},
+	"Watch7,1":          {5576062911, "141-82969-077.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39614, "", 0},
+	"HomeAccessory17,1": {8530893079, "141-74088-085.dmg.aea", 7449083904, "", 0, "", 0, "DeviceTree.j490ap.im4p", 48817, "", 0},
+	macDevice:           {25731481818, "141-78788-090.dmg.aea", 11274289152, "141-78703-092.dmg.aea", 2415919104, "141-78526-093.dmg", 52428800, "DeviceTree.j313ap.im4p", 43217, "", 0},
+	"RealityDevice14,1": {13022020566, "141-78498-080.dmg.aea", 12348030976, "", 0, "", 0, "DeviceTree.n301ap.im4p", 47085, "", 0},
+	tvDevice: {
+		deviceTree: "DeviceTree.j255ap.im4p",
+		ota:        "84644fe77a035fdeb2e3631d223cffde200c96a229137a13fcbcfa386e2284ae.aea",
+		otaSize:    4966055936,
+	},
+}
+
+// firmwareIn is the firmware of a device whose System volume (or update) is in dir, else the one upstream knows.
+func firmwareIn(device, dir string) (firmwareSet, bool) {
+	if fw, ok := firmwares2731[device]; ok {
+		if _, err := os.Stat(filepath.Join(dir, fw.systemImage+fw.ota)); err == nil {
+			return fw, true
+		}
+	}
+	fw, ok := firmwares[device]
+	return fw, ok
+}
+
 // members are what install reads of the firmware's IPSW, the device tree first; the
 // large AEA images are read in place, so they must be stored, not compressed.
 func (f firmwareSet) members() []ipswMember {
@@ -185,7 +212,7 @@ func install(args []string) error {
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
 	}
-	fw, ok := firmwares[*device]
+	fw, ok := firmwareIn(*device, *firmware)
 	if !ok {
 		return fmt.Errorf("no firmware known for %s", *device)
 	}

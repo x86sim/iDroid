@@ -9,6 +9,7 @@
 // On this arm64e cache CMBaseClassVersion is pointer-aligned. The emulator only
 // selects this implementation for the cache and registration in kernel/avc.h.
 #include "avc.h"
+#include "arch.h"
 #include "log.h"
 
 namespace idroid::avc {
@@ -186,7 +187,7 @@ struct Video {
   // never close a descriptor under a blocked reader or shut down a reused fd.
   bool cancelled() const { return __atomic_load_n(&stopped, __ATOMIC_ACQUIRE); }
   void lockFd() {
-    while (__atomic_test_and_set(&changingFd, __ATOMIC_ACQUIRE)) asm volatile("yield");
+    while (__atomic_test_and_set(&changingFd, __ATOMIC_ACQUIRE)) arch::relax();
   }
   void unlockFd() { __atomic_clear(&changingFd, __ATOMIC_RELEASE); }
   void stop() {
@@ -751,7 +752,7 @@ int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a
     register_mac_decoders();
     mac_reg_state.store(2, std::memory_order_release);
   } else {
-    while (mac_reg_state.load(std::memory_order_acquire) != 2) asm volatile("yield");
+    while (mac_reg_state.load(std::memory_order_acquire) != 2) arch::relax();
   }
   auto real_create =
       reinterpret_cast<int (*)(void*, void*, void*, void*, void*, void*, void*)>(active.create_session);

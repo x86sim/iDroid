@@ -78,12 +78,57 @@ asm(R"(
     .globl idroid_guest_word_recover
     .globl idroid_guest_store32
     .globl idroid_guest_cas32
+    .globl idroid_guest_write
+    .globl idroid_guest_load_acq
+    .globl idroid_guest_store_rel
+    .type idroid_guest_write, @function
+    .type idroid_guest_load_acq, @function
+    .type idroid_guest_store_rel, @function
     .type idroid_guest_store32, @function
     .type idroid_guest_cas32, @function
 idroid_guest_word_fault_lo:
 idroid_guest_store32:
     movl %esi, (%rdi)
     xorl %eax, %eax
+    ret
+idroid_guest_write:
+    movq %rdx, %rcx
+    rep movsb
+    xorl %eax, %eax
+    ret
+# x86-64's plain loads and stores have acquire and release order, aligned or not
+idroid_guest_load_acq:
+    cmpl $8, %edx
+    je 4f
+    cmpl $4, %edx
+    je 3f
+    cmpl $2, %edx
+    je 2f
+    movzbl (%rdi), %eax
+    jmp 5f
+2:  movzwl (%rdi), %eax
+    jmp 5f
+3:  movl (%rdi), %eax
+    jmp 5f
+4:  movq (%rdi), %rax
+5:  movq %rax, (%rsi)
+    xorl %eax, %eax
+    ret
+idroid_guest_store_rel:
+    cmpl $8, %edx
+    je 4f
+    cmpl $4, %edx
+    je 3f
+    cmpl $2, %edx
+    je 2f
+    movb %sil, (%rdi)
+    jmp 5f
+2:  movw %si, (%rdi)
+    jmp 5f
+3:  movl %esi, (%rdi)
+    jmp 5f
+4:  movq %rsi, (%rdi)
+5:  xorl %eax, %eax
     ret
 idroid_guest_cas32:
     movl (%rsi), %eax
