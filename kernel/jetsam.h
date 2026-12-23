@@ -34,9 +34,6 @@ struct Record {
   int32_t limit_mb = -1;
 };
 
-// proc_info DIRTYCONTROL's dirty flags, as proc_get_dirty reports them.
-inline constexpr uint32_t kTracked = 0x1, kAllowsIdleExit = 0x2, kIsDirty = 0x4;
-
 void write(int32_t host_pid, const Record& r);
 void exe(int32_t host_pid, const char* guest_path);
 void suspended(int32_t host_pid, bool suspended);

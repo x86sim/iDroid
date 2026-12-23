@@ -725,8 +725,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     }
     case 7: {  // PROC_INFO_CALL_TERMINATE: libproc's proc_terminate
       // XNU chooses SIGKILL for a tracked, clean process and SIGTERM otherwise, sends the
-      // signal, and returns it as proc_info's result. iDroid does not track memorystatus
-      // dirty state, so take the clean-process path launchd expects for the prelogin jobs.
+      // signal, and returns it as proc_info's result. Here it is SIGKILL for every process,
+      // as launchd expects for the prelogin jobs (proc::terminate_process).
       if (pid <= 0) return Sys::fail(d::EINVAL_);
       if (pid == caller) return Sys::fail(d::EPERM_);
       // XNU finds the process before checking whether the caller may signal it.
@@ -736,14 +736,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (error) return Sys::fail(error);
       return Sys::ok(SIGKILL);
     }
-    case 8: {  // DIRTYCONTROL (flavor; arg a[3]): dirty tracking, for the host's jetsam (jetsam.h)
-      Sys r = proc::dirty_control(pid > 0 ? pid : caller, static_cast<uint32_t>(flavor), a[3]);
-      if (!r.err && flavor == 3 && buf && cap >= 4) {
-        const uint32_t v = static_cast<uint32_t>(r.v0);
-        if (!idroid::trap::copy_out(buf, &v, 4)) return Sys::fail(d::EFAULT_);
-      }
-      return r;
-    }
+    case 8:   // PROC_INFO_CALL_DIRTYCONTROL
+      return proc::dirty_control(pid, flavor, static_cast<uint32_t>(a[3]));
     case 5:   // SETCONTROL
     case 0xe: // UDATA_INFO
       return Sys::ok();
