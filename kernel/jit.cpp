@@ -885,7 +885,11 @@ void union_tick() {
   if (strcmp(name, trainer && *trainer ? trainer : "SpringBoard") != 0) return;
   static u64 at = 0;
   const u64 now = coarse_now_s();
-  if (!at) at = now + 180;
+  static const long after = [] {
+    const char* e = getenv("IDROID_JIT_UNION_AFTER");
+    return e && *e ? atol(e) : 180;
+  }();
+  if (!at) at = now + after;
   if (now < at) return;
   int idle = 0;
   if (!g_union_busy.compare_exchange_strong(idle, 1)) return;
