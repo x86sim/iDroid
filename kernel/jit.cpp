@@ -851,7 +851,10 @@ void union_build(Dynarmic::A64::UserConfig cfg) {
     g_union_busy.store(0);
     return;
   }
-  cfg.callbacks = new BuildCallbacks;  // the translator's for its lifetime; kept (one per build)
+  // In ikernel's own memory: the prelude's thunks load this address, and a thread's heap (above 4 GB) takes a longer
+  // instruction than a process's callbacks (the main heap) do; an image with a prelude of another size is refused.
+  alignas(BuildCallbacks) static char callbacks[sizeof(BuildCallbacks)];
+  cfg.callbacks = new (callbacks) BuildCallbacks;
   cfg.shared_translations = true;
   cfg.tpidr_el0 = nullptr;
   cfg.tpidrro_el0 = nullptr;
