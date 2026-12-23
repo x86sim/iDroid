@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: designgears <bobby@designgears.com>
 Date: Wed, 23 Dec 2026 00:00:00 +0000
-Subject: [PATCH] rt platform: the runtime picks a pass's own-inputs form itself
+Subject: [PATCH] rt platform: the runtime picks a pass's own-inputs form
+ itself
 
 metal2vulkan's RenderPassDescriptor has no `prefer_own_inputs`: on the drivers
 that need a second subpass for reads of a colour in place
@@ -16,7 +17,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  1 file changed, 8 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
-index 8aa513b..11fb847 100644
+index 8aa513bbf948ef84fabc0f9c751edc6d93b5f37a..11fb8473de4a2dc50678116042b4ec27867737fb 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
 @@ -412,8 +412,6 @@ struct Pass {
@@ -55,4 +56,3 @@ index 8aa513b..11fb847 100644
  }
  
  /// `MTLRasterizationRateMapDescriptor`, unbuilt ([`Unbuilt::RateMap`]): no layer exists to set
--- 

@@ -60,5 +60,5 @@ Enable-RGB10_420_2P-543-over-two-plane-x420-xf20-sur.patch
 bundle-use-BT.601-for-unknown-video-matrix-names.patch
 window-a-host-that-never-opens-the-window-takes-any-.patch
 device-choice-a-headless-build-takes-a-GPU-without-V.patch
-rt-platform-the-runtime-picks-a-pass-s-own-inputs-form.patch
-rt-platform-metal2vulkan-s-dma-buf-lengths-and-indire.patch
+rt-platform-the-runtime-picks-a-pass-s-own-inputs-fo.patch
+rt-platform-metal2vulkan-s-dma-buf-lengths-and-indir.patch
