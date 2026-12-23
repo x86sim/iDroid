@@ -14,10 +14,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 3 insertions(+)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 1c8a4e667580b1aa91d49b1d470aab889920eeaa..38c919fb06c6a838ad204f897e607b37c9f2f85e 100644
+index 20aa8a0720ee2583577fab4df99816f6a698b53e..54fe75bb2b0cb1700b847dbe84f4424ae3555366 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -2585,8 +2585,11 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+@@ -2720,8 +2720,11 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
              let pci = lists(ash::ext::pci_bus_info::NAME);
              // The one device extension a display's window takes here, which rt's floor takes
              // too (the module's docs, "Its window system").
