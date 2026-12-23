@@ -214,6 +214,11 @@ survive losing its Android codec.
 
 ## How it works and where it stops
 
+* The callbacks (`kernel/avc.cpp`) run on guest threads. On an arm64 host they are
+  functions of `ikernel`. The translator's build (x86-64) also compiles them as a
+  freestanding image of guest code (`kernel/avc_image.cpp`) and maps it below the
+  commpages of the programs that decode. The other end of the link there is x86Sim's
+  (`tools/launcher/core/src/retail/video.rs`: NVDEC or VA-API through FFmpeg).
 * On iOS the existing process-local probe observes decoder registration in
   `videocodecd`. For `avc1` it substitutes the selected factory in place. For
   `hvc1` it redirects once into `avc::register_ios_hevc`, which keeps the
