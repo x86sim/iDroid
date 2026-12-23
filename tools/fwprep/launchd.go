@@ -1001,6 +1001,9 @@ func jobCmd(args []string) (result error) {
 	// The TV has no phone helpers, IPA migration or phone-specific cache updates.
 	if isTV(*root) {
 		clearSetAside(*root)
+		if err := seedManagedGlobalPrefs(*root, false); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: managed global preferences: %v\n", err)
+		}
 		if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), false); err != nil {
 			return err
 		}

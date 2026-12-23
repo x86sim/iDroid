@@ -2484,12 +2484,15 @@ func prepareMacOSData(root string) error {
 	// 4. First-login preferences (seeded only when absent so re-running fwprep data preserves
 	// user password, login settings, and Dock customizations), plus repeatable system flags.
 	prefsDir := filepath.Join(root, "Users/darwin/Library/Preferences")
+	// The version on the disk: with another's, the first login opens Setup Assistant ("Software
+	// Update Complete").
+	version, build := systemVersion(root)
 	lw := map[string]any{
-		"SystemVersionStampAsNumber": 453116160,
-		"BuildVersionStampAsNumber":  54595680,
-		"SystemVersionStampAsString": "27.2.1",
-		"BuildVersionStampAsString":  "26B131",
-		"MiniBuddyLaunchedForBuild":  "26B131",
+		"SystemVersionStampAsNumber": versionStamp(version),
+		"BuildVersionStampAsNumber":  buildStamp(build),
+		"SystemVersionStampAsString": version,
+		"BuildVersionStampAsString":  build,
+		"MiniBuddyLaunchedForBuild":  build,
 	}
 	if err := writePlistIfMissing(filepath.Join(prefsDir, "loginwindow.plist"), lw); err != nil {
 		return err
@@ -2507,8 +2510,8 @@ func prepareMacOSData(root string) error {
 		"DidSeeScreenTime":            true,
 		"DidSeeSiriSetup":             true,
 		"DidSeeTouchIDSetup":          true,
-		"LastSeenBuddyBuildVersion":   "26B131",
-		"LastSeenCloudProductVersion": "27.2.1",
+		"LastSeenBuddyBuildVersion":   build,
+		"LastSeenCloudProductVersion": version,
 		"RunNonInteractive":           true,
 	}
 	if err := writePlistIfMissing(filepath.Join(prefsDir, "com.apple.SetupAssistant.plist"), sa); err != nil {
@@ -2730,4 +2733,39 @@ func repairMacOSData(root string) error {
 		}
 	}
 	return nil
+}
+
+// systemVersion is SystemVersion.plist's version and build, or 27.2.1's where it cannot be read.
+func systemVersion(root string) (version, build string) {
+	var v struct {
+		ProductVersion      string
+		ProductBuildVersion string
+	}
+	b, err := os.ReadFile(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"))
+	if err == nil {
+		_, err = plist.Unmarshal(b, &v)
+	}
+	if err != nil || v.ProductVersion == "" || v.ProductBuildVersion == "" {
+		return "27.2.1", "26B131"
+	}
+	return v.ProductVersion, v.ProductBuildVersion
+}
+
+// versionStamp packs a version as loginwindow does: 27.2.1 is 0x1B020100.
+func versionStamp(version string) int {
+	var n [3]int
+	fmt.Sscanf(version, "%d.%d.%d", &n[0], &n[1], &n[2])
+	return n[0]<<24 | n[1]<<16 | n[2]<<8
+}
+
+// buildStamp packs a build number as loginwindow does: major, letter (A is 1), number, suffix.
+func buildStamp(build string) int {
+	var major, number int
+	var letter, suffix rune
+	fmt.Sscanf(build, "%d%c%d%c", &major, &letter, &number, &suffix)
+	n := major<<21 | int(letter-'A'+1)<<15 | number<<5
+	if suffix != 0 {
+		n |= int(suffix - 'a' + 1)
+	}
+	return n
 }

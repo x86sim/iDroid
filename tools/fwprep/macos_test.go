@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"encoding/hex"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"testing"
@@ -381,5 +383,28 @@ func TestPruneMacSystemLibraryTreeStateMalformed(t *testing.T) {
 		nil,
 	} {
 		pruneMacSystemLibraryTreeState(doc) // must not panic
+	}
+}
+
+func TestMacVersionStamps(t *testing.T) {
+	if got := versionStamp("27.2.1"); got != 453116160 {
+		t.Errorf("version stamp %d", got)
+	}
+	if got := buildStamp("26B131"); got != 54595680 {
+		t.Errorf("build stamp %d", got)
+	}
+	root := t.TempDir()
+	if v, b := systemVersion(root); v != "27.2.1" || b != "26B131" {
+		t.Errorf("no SystemVersion.plist: %s %s", v, b)
+	}
+	path := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(path, map[string]any{"ProductVersion": "27.3.1", "ProductBuildVersion": "26C91"}); err != nil {
+		t.Fatal(err)
+	}
+	if v, b := systemVersion(root); v != "27.3.1" || b != "26C91" {
+		t.Errorf("SystemVersion.plist: %s %s", v, b)
 	}
 }
