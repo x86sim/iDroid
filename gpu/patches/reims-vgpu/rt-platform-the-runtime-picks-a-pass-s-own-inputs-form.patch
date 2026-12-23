@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: designgears <bobby@designgears.com>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: [PATCH] rt platform: the runtime picks a pass's own-inputs form itself
+
+metal2vulkan's RenderPassDescriptor has no `prefer_own_inputs`: on the drivers
+that need a second subpass for reads of a colour in place
+(DriverBug::InputAttachmentReads) the runtime switches the pass at its first
+such read. The Vulkan platform takes the trait's default, which drops the hint;
+the pre-scan that finds it stays for the scissor bounds it finds beside it.
+
+Upstream-Status: Inappropriate [undoes a hint metal2vulkan no longer takes]
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs | 8 --------
+ 1 file changed, 8 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index 8aa513b..11fb847 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -412,8 +412,6 @@ struct Pass {
+     visibility_result_type: u64,
+     /// Optional Vulkan `renderArea` hint `[x, y, width, height]` derived from draw scissor bounds.
+     render_area_hint: Option<[u32; 4]>,
+-    /// Optional Vulkan hint that a draw in this pass reads a colour attachment in place.
+-    prefer_own_inputs: bool,
+ }
+ 
+ impl Default for Pass {
+@@ -441,7 +439,6 @@ impl Default for Pass {
+             visibility_result_buffer: None,
+             visibility_result_type: VISIBILITY_RESET,
+             render_area_hint: None,
+-            prefer_own_inputs: false,
+         }
+     }
+ }
+@@ -533,7 +530,6 @@ impl PassFields {
+             raw => return Err(format!("the visibility result type {raw}")),
+         };
+         out.render_area_hint = pass.render_area_hint;
+-        out.prefer_own_inputs = pass.prefer_own_inputs;
+         Ok(out)
+     }
+ 
+@@ -793,10 +789,6 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
+     fn set_render_area_hint(&self, hint: [u32; 4]) {
+         self.lock().render_area_hint = Some(hint);
+     }
+-
+-    fn set_prefer_own_inputs(&self, prefer: bool) {
+-        self.lock().prefer_own_inputs = prefer;
+-    }
+ }
+ 
+ /// `MTLRasterizationRateMapDescriptor`, unbuilt ([`Unbuilt::RateMap`]): no layer exists to set
+-- 

@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: designgears <bobby@designgears.com>
+Date: Wed, 23 Dec 2026 00:00:00 +0000
+Subject: [PATCH] rt platform: metal2vulkan's dma-buf lengths and indirect
+ command forms
+
+metal2vulkan's imports of dma-bufs take each dma-buf with its length and the
+block's own length beside them, and its floor answers how a device runs an
+indirect command buffer's commands: by generated commands, whose token limit it
+states, or as multi-draws, which bound none. The lines are reims-vgpu's own of
+5d30600a5 and 602d278d8, without the re-import of a guest's memory that
+5d30600a5 adds.
+
+Upstream-Status: Backport [5d30600a5, 602d278d8]
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/answers.rs |  6 ++++--
+ crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs  | 10 +++++-----
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs  |  6 +++++-
+ 3 files changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+index 99d603c..19cfe5c 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/answers.rs
+@@ -209,8 +209,10 @@ pub struct Facts {
+     pub linear_alignment_largest: u64,
+     /// rt's `minimumLinearTextureAlignmentForPixelFormat:` of BGRA8; none where rt refuses it.
+     pub linear_alignment_bgra8: Option<u64>,
+-    /// rt's floor's `maxIndirectCommandsTokenCount`, where the device enables
+-    /// `VK_EXT_device_generated_commands` (`super::icb`); none where it does not.
++    /// The tokens a command of an indirect command buffer may take (`super::icb`), by rt's floor:
++    /// `maxIndirectCommandsTokenCount` where the device runs them by
++    /// `VK_EXT_device_generated_commands`, the largest number where it runs them as multi-draws,
++    /// which bound none, and none where it runs neither, whose make answers nil.
+     pub indirect_tokens: Option<u32>,
+     /// rt's `supportsFunctionPointers`: whether its compute pipeline states make function handles
+     /// and visible function tables (`super::function_table`).
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index dcc5384..b89d285 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -2405,7 +2405,7 @@ fn dma_buf(
+     let release = release(mapped.clone(), Arc::clone(&id));
+     match device
+         .rt()
+-        .import_dma_buf(lent.fd, lent.size, Some(release))
++        .import_dma_buf((lent.fd, lent.size), lent.size, Some(release))
+     {
+         Ok((block, _)) => {
+             let _ = id.set(block.id);
+@@ -2488,11 +2488,11 @@ fn dma_bufs(
+     let mapped = device.known_blocks().mapped.clone();
+     let id = Arc::new(OnceLock::new());
+     let release = release(mapped.clone(), Arc::clone(&id));
+-    // Pages one dma-buf holds by now (udmabuf's limits raised since) are that one dma-buf, of their
+-    // own length, which rt binds as a plain buffer.
++    // Pages one dma-buf holds by now (udmabuf's limits raised since) are that one dma-buf. The
++    // block is as long as the pages, whatever the last dma-buf is padded to.
+     let imported = match <[_; 1]>::try_from(chunks) {
+-        Ok([(fd, size)]) => device.rt().import_dma_buf(fd, size, Some(release)),
+-        Err(chunks) => device.rt().import_dma_bufs(chunks, Some(release)),
++        Ok([chunk]) => device.rt().import_dma_buf(chunk, len, Some(release)),
++        Err(chunks) => device.rt().import_dma_bufs(chunks, len, Some(release)),
+     };
+     match imported {
+         Ok((block, _)) => {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 54fe75b..bf6f211 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -3179,7 +3179,11 @@ fn facts(
+         linear_alignment_bgra8: device
+             .minimum_linear_texture_alignment(rt::PixelFormat::BGRA8Unorm)
+             .ok(),
+-        indirect_tokens: floor.indirect_commands.map(|limits| limits.tokens),
++        indirect_tokens: floor.indirect_commands.map(|form| match form {
++            rt::floor::IndirectCommandForm::Generated(limits) => limits.tokens,
++            // Multi-draws over the commands' records bound no tokens.
++            rt::floor::IndirectCommandForm::Draws { .. } => u32::MAX,
++        }),
+         function_pointers: device.supports_function_pointers(),
+         max_threadgroup_memory_length: device.max_threadgroup_memory_length(),
+         programmable_sample_positions: device.programmable_sample_positions_supported(),
+-- 
