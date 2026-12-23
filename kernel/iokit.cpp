@@ -5140,6 +5140,50 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
   }
 }
 
+// Vision Pro's frame clock (AppleMSGKext), the sync generator of its cameras and displays: polarisd
+// reads it, and audio and the render server wait for polarisd. Here it is the 24 MHz time base cut
+// into 90 Hz frames, the same in every process: frame n is at n periods.
+constexpr uint64_t kFramePeriod = 24000000 / 90;
+constexpr uint64_t kFrameRing = 0x4000;
+
+// The timing ring a client maps (its RingBufferW1Reader): u64 the latest entry's descriptor, u16
+// the largest entry, then from 0x10 the entries, each followed by its descriptor (valid bit, u15
+// length with descriptor, u16 offset, u32 bytes written so far). One nominal entry says it all:
+// from it the reader counts any later frame.
+int32_t map_frame_ring(uint8_t* out) {
+  uint64_t addr = 0;
+  if (vm::map_anon(&addr, kFrameRing, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) return kIOReturnNoMemory;
+  struct {
+    uint64_t type = 0;                        // rt_vsync_entry_t: nominal
+    uint64_t ticks = kFramePeriod;            // frame_duration_t: ticks, 16 bits of fraction,
+    uint64_t scale = 1ull << 32;              //   16 of offset, 16 of pulses to a frame
+    uint64_t frame = 1, pulse = kFramePeriod;
+    uint64_t timer = 4;
+  } entry;
+  const uint64_t length = sizeof entry + 8;
+  const uint64_t descriptor = (0x8000 | length) << 48 | length;
+  uint8_t* ring = reinterpret_cast<uint8_t*>(addr);
+  memcpy(ring + 8, &length, 2);
+  memcpy(ring + 0x10, &entry, sizeof entry);
+  memcpy(ring + 0x10 + sizeof entry, &descriptor, 8);
+  __atomic_store_n(reinterpret_cast<uint64_t*>(ring), descriptor, __ATOMIC_RELEASE);
+  const uint32_t size = kFrameRing;
+  memcpy(out, &addr, 8);
+  memcpy(out + 8, &size, 4);
+  return 0;
+}
+
+// The other methods (starting and stopping it, its watchdog) are accepted.
+int32_t frame_clock_method(uint32_t selector, uint8_t* out, size_t size) {
+  if (selector == 16 && size) out[0] = 1;  // msgBlockIsReady
+  if (selector == 8 && size >= 0x48) {     // syncGetConfig: its sync_config_t is at 8
+    out[8] = 1;                            // a master, with its period
+    memcpy(out + 0x38, &kFramePeriod, sizeof kFramePeriod);
+  }
+  if (selector == 31) return size >= 12 ? map_frame_ring(out) : kIOReturnBadArgument;
+  return 0;
+}
+
 // User clients: services that accept io_connect_method without doing anything need a
 // class name here; the rest answer kIOReturnUnsupported.
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
@@ -6798,6 +6842,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = kIOReturnUnsupported;
           return true;
         }
+      } else if (cls == "AppleMSGKext") {
+        out.ret = frame_clock_method(selector, obytes.data(), inband_out);
+        if (out.ret) return true;
       } else if (!accepting(cls)) {
         out.ret = kIOReturnUnsupported;
         return true;

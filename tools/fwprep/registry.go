@@ -549,6 +549,12 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	}
 
 	services = append(services, batteryService(id))
+	if strings.HasPrefix(cstr(m), "RealityDevice") {
+		// The headset's frame clock (the sync generator of its cameras and displays). polarisd ends
+		// where it cannot open it, and audiomxd, and with it backboardd, wait for polarisd. ikernel
+		// accepts its methods with zeros.
+		services = append(services, service("AppleMSGKext", "AppleMSGKext", base, nil, id))
+	}
 
 	var find func(n *regNode, name string) *regNode
 	find = func(n *regNode, name string) *regNode {
@@ -1065,7 +1071,7 @@ func stampFor(dt *dtNode) string {
 	} else if cstr(m) == "AppleTV14,1" {
 		return "tv-1\n"
 	} else if strings.HasPrefix(cstr(m), "RealityDevice") {
-		return "vision-1\n"
+		return "vision-2\n"
 	}
 	return registryVersion
 }
