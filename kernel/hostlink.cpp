@@ -515,17 +515,14 @@ class Ring {
     uint32_t changed = seq == 0;
     for (uint32_t y = 0; y < p.height; ++y, d += p.width, last += p.width) {
       const uint8_t* s = p.pixels + y * p.bytes_per_row;
-      for (uint32_t x = 0; x < p.width; ++x) {
-        uint32_t v;
-        if (p.rgba16f) {
-          v = from_half(s + size_t{x} * 8);
-        } else {
-          memcpy(&v, s + size_t{x} * 4, 4);
-          v |= 0xff000000u;
-        }
-        changed |= v ^ last[x];
-        d[x] = v;
+      if (p.rgba16f) {
+        for (uint32_t x = 0; x < p.width; ++x) d[x] = from_half(s + size_t{x} * 8);
+      } else {
+        const uint32_t* v = reinterpret_cast<const uint32_t*>(s);
+        for (uint32_t x = 0; x < p.width; ++x) d[x] = v[x] | 0xff000000u;
       }
+      // compared until a row differs: most pictures are new ones
+      if (!changed) changed = memcmp(d, last, size_t{p.width} * 4) != 0;
     }
     unlock();
     if (!changed) {
