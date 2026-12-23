@@ -149,6 +149,9 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 const (
 	deepFramebufferKey = "CAEnableDeepFramebuffer"
 	arkitPlaneMLKey    = "com.apple.arkit.planeEstimation.mlOnANEDevices"
+	launchScaleKey     = "FBLaunchWatchdogScale"
+	resumeScaleKey     = "FBLaunchWatchdogResumeScale"
+	launchScale        = 5
 )
 
 var errMalformedManagedGlobalPrefs = errors.New("malformed managed global preferences")
@@ -168,9 +171,13 @@ var errMalformedManagedGlobalPrefs = errors.New("malformed managed global prefer
 //     _prepareOnce: when SISceneUnderstandingAlgorithm cannot create an ANE Espresso context.
 //     ARKitUserDefaults reads NSGlobalDomain ("Apple Global Domain"), which resolves to this
 //     managed preferences file.
+//   - FBLaunchWatchdogScale, FBLaunchWatchdogResumeScale: FrontBoard's time for an app to show
+//     its first scene (20 s) and to come back, times this. An x86 host translates an app's code
+//     at its first launch, and a first boot's indexing takes every core meanwhile: Settings was
+//     killed (0x8badf00d) at each open. (Their ...Override forms count on internal builds only.)
 func seedManagedGlobalPrefs(root string, watch bool) error {
 	path := filepath.Join(root, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist")
-	want := map[string]any{deepFramebufferKey: false}
+	want := map[string]any{deepFramebufferKey: false, launchScaleKey: launchScale, resumeScaleKey: launchScale}
 	if !watch {
 		want[arkitPlaneMLKey] = false
 	}
