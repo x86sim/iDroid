@@ -262,7 +262,7 @@ struct Levers {
   size_t interp = 2;
   // Speed 17: import stubs linked directly to their GOT slot's current target, guarded
   bool stublink = true;
-  // Perf 14: guest registers kept in host registers across blocks (NZCV, x0, x8)
+  // Perf 14: guest registers kept in host registers across blocks (31: SP)
   std::array<int8_t, 4> pins{-1, -1, -1, -1};
 };
 const Levers& levers() {
@@ -273,7 +273,7 @@ const Levers& levers() {
     v.interp = static_cast<size_t>(num("IDROID_JIT_INTERP", 2));
     v.stublink = num("IDROID_JIT_STUBLINK", 1) != 0;
     const char* pin = getenv("IDROID_JIT_PIN");
-    if (!pin) pin = "-1";
+    if (!pin) pin = "31,0,8,19";  // as libarm64jit
     int i = 0;
     for (const char* q = pin; *q && i < 4;) {
       v.pins[i++] = static_cast<int8_t>(atoi(q));
