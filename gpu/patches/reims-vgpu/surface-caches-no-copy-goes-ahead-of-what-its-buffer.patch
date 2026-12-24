@@ -1,0 +1,478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: designgears <bobby@designgears.com>
+Date: Wed, 23 Dec 2026 23:48:21 -0800
+Subject: [PATCH] surface caches: no copy goes ahead of what its buffer waits
+ for
+
+The copies of the surface caches share one transfer queue, which runs them in
+order. A copy waits there for the ends of the buffers that used its cache, and
+everything behind it waits with it. The caches kept a copy back only while its
+buffer itself followed a copy not made yet. Two kinds of buffer were missed:
+one behind another of its queue that follows such a copy, and one that waits
+for an event or another queue's buffer, whose signal may need the fill of
+another cache. A download or fill made behind one of them went ahead of the
+fill the buffer waited for, and neither ran: every copy after them stood too,
+and so did each buffer that needs one.
+
+Such a buffer now stays among the users of its caches until the platform takes
+it, which it does once everything the buffer waits for is submitted. The copies
+behind it are made then. It takes no early copy meanwhile. Pages named again
+still wait for no such buffer, as what it waits for may need a message behind
+that one.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  |   7 +-
+ .../src/graphics/decode/surface_cache.rs      | 298 +++++++++++++++++-
+ 2 files changed, 289 insertions(+), 16 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index afaa7fc52f6665e7f67fd802d9b931813c20419a..49f8b15e70337443fb0c13e3e028b3b107f551a3 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -2645,7 +2645,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+         // Its records go at its commit where the platform may hold it, or a buffer before it on
+         // its queue, for a buffer of another queue on the GPU ([`Line`]); else at its scheduling,
+         // where they did not go at its take.
+-        let early = held.is_none() && !behind && (waits_for_order || line.behind_an_order());
++        let ordered_behind = waits_for_order || line.behind_an_order();
++        let early = held.is_none() && !behind && ordered_behind;
++        let waits_for_others = held.is_some() || behind || ordered_behind;
+         let order_hold = waits_for_order.then(|| line.ordered_hold());
+         let noted = scheduled.clone().map(|s| (submitted.clone(), s));
+         let unposted = scheduled.clone().filter(|s| !s.is_posted());
+@@ -2713,6 +2715,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+             // through textures over laid-out caches or their wide homes, the shapes it saw
+             // written, and the blocks whose caches' buffers it named objects over told first.
+             Some(mut uses) => {
++                if waits_for_others {
++                    uses.waits_for_others();
++                }
+                 uses.saw_written(self.laid_written.borrow_mut().drain(..));
+                 uses.saw_shapes_written(self.shapes_written.borrow_mut().drain(..));
+                 uses.saw_named(self.shapes_named.borrow_mut().drain(..));
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a4558aaab42 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -3753,7 +3753,9 @@ pub(crate) struct SurfaceCaches<P: Platform> {
+     /// yet made, each still counted among its blocks' users, and among those that may write
+     /// them, until the last of those copies is ([`Self::leave`]): a copy behind one, made first
+     /// on the transfer queue, would wait there for its end, and so for a copy committed behind
+-    /// it on that queue, which would never run.
++    /// it on that queue, which would never run. So is one the platform has not taken yet, as it
++    /// waits on the GPU for an event or another queue's buffer ([`Uses::waits_for_others`]): what
++    /// it waits for may itself wait for a copy still to be made.
+     parked: Vec<Parked>,
+     /// The deferred copy being made ([`Self::make_deferred`]): its event and number, for the
+     /// command buffer its copy commits, if any, to signal ([`Self::fill`], [`Self::write_back`]).
+@@ -4081,13 +4083,20 @@ pub(crate) struct Count {
+     writes: bool,
+ }
+ 
+-/// A command buffer finished while a deferred copy it follows is not yet made
+-/// ([`SurfaceCaches::parked`]).
++/// A command buffer finished while a deferred copy it follows is not yet made, or the platform has
++/// not taken it ([`SurfaceCaches::parked`]).
+ struct Parked {
+     /// Its counts among the blocks' users.
+     counts: Vec<Count>,
+     /// The deferred copies it follows, each by block and number ([`SurfaceCache::asked`]).
+     follows: Vec<(u64, u64)>,
++    /// Whether the platform took it, where it waits for others' work ([`Uses::waits_for_others`]).
++    taken: Option<Arc<AtomicBool>>,
++}
++
++/// Whether the platform took a command buffer finished with `taken` ([`Parked::taken`]).
++fn is_taken(taken: Option<&Arc<AtomicBool>>) -> bool {
++    taken.is_none_or(|taken| taken.load(Ordering::Acquire))
+ }
+ 
+ /// A copy out of a block's cache, made on the caches ([`Caches::after_writers`]).
+@@ -7657,11 +7666,12 @@ impl<P: Platform> SurfaceCaches<P> {
+     }
+ 
+     /// The command buffer whose counts are `counts`, committed, is finished: it leaves them where
+-    /// every deferred copy it follows (`follows`, each by block and number) is made
+-    /// ([`Self::unhold`]); else it stays among their users, and among those that may write them,
+-    /// until the last of those copies is ([`Self::parked`]).
+-    fn leave(&mut self, counts: &[Count], follows: &[(u64, u64)]) {
+-        if self.all_made(follows) {
++    /// every deferred copy it follows (`follows`, each by block and number) is made and the
++    /// platform took it (`taken`, for one that waits for others' work) ([`Self::unhold`]); else it
++    /// stays among their users, and among those that may write them, until then
++    /// ([`Self::parked`]).
++    fn leave(&mut self, counts: &[Count], follows: &[(u64, u64)], taken: Option<Arc<AtomicBool>>) {
++        if self.all_made(follows) && is_taken(taken.as_ref()) {
+             self.unhold(counts);
+             return;
+         }
+@@ -7673,6 +7683,7 @@ impl<P: Platform> SurfaceCaches<P> {
+         self.parked.push(Parked {
+             counts: counts.to_vec(),
+             follows: follows.to_vec(),
++            taken,
+         });
+     }
+ 
+@@ -7683,15 +7694,32 @@ impl<P: Platform> SurfaceCaches<P> {
+ 
+     /// The command buffer whose counts are `counts` leaves them, and the copies of their caches
+     /// that waited for it alone are made ([`Self::run_deferred`]); then so does each parked
+-    /// buffer whose copies are now all made ([`Self::parked`]), in turn.
++    /// buffer the platform took whose copies are now all made ([`Self::parked`]), in turn.
+     fn unhold(&mut self, counts: &[Count]) {
+         self.let_go_of(counts);
+-        while let Some(at) = (self.parked.iter()).position(|p| self.all_made(&p.follows)) {
++        while let Some(at) = (self.parked.iter())
++            .position(|p| self.all_made(&p.follows) && is_taken(p.taken.as_ref()))
++        {
+             let parked = self.parked.swap_remove(at);
+             self.let_go_of(&parked.counts);
+         }
+     }
+ 
++    /// Lets go of the buffers that use the block at `block` and wait here for the platform's take
++    /// alone ([`Parked::taken`]); whether there was one.
++    fn let_go_untaken(&mut self, block: u64) -> bool {
++        let mut any = false;
++        for p in &mut self.parked {
++            if p.counts.iter().any(|c| c.block == block) {
++                any |= p.taken.take().is_some();
++            }
++        }
++        if any {
++            self.unhold(&[]);
++        }
++        any
++    }
++
+     /// `counts` leave their blocks' users ([`Self::forget`]), and the copies of their caches that
+     /// waited for them alone are made ([`Self::run_deferred`]).
+     fn let_go_of(&mut self, counts: &[Count]) {
+@@ -9552,6 +9580,9 @@ impl Unlocked {
+ ///   ([`SurfaceCaches::parked`]). The copies are committed on one queue, the transfer queue, in
+ ///   the order they are made, and one made behind such a buffer would wait there for its end,
+ ///   which waits for the copy it follows, committed behind it on that queue: neither would run.
++///   So does a buffer that waits on the GPU for an event of the guest's or another queue's buffer
++///   ([`Uses::waits_for_others`]), until the platform takes it, everything it waits for submitted:
++///   what signals it may be begun after the copy was asked, and wait for the fill of another cache.
+ ///
+ /// So a copy comes before or after each such buffer's whole use, as under one lock, and the
+ /// queues' end events order it on the GPU after the buffers committed before it
+@@ -10404,6 +10435,8 @@ pub(crate) struct Uses<P: Platform> {
+     video: bool,
+     /// What it waits for on the GPU of other queues' buffers ([`Self::waits_on`]).
+     holds: Vec<(u64, Arc<Marks>, u64)>,
++    /// It waits on the GPU for what others submit ([`Self::waits_for_others`]).
++    waits: bool,
+     /// The blocks whose pages its encodes read, their caches' fills not made at its begin
+     /// ([`Self::pages_read`]).
+     pages: Vec<u64>,
+@@ -10426,6 +10459,45 @@ impl<P: Platform> Uses<P> {
+         self.holds.extend(holds);
+     }
+ 
++    /// The command buffer waits on the GPU, or is behind one of its queue that does, for an event
++    /// or another queue's buffer: finished, it stays among its blocks' users until the platform
++    /// takes it, so no copy is put ahead of one that what it waits for needs
++    /// ([`SurfaceCaches::parked`]).
++    pub(crate) fn waits_for_others(&mut self) {
++        self.waits = true;
++    }
++
++    /// Adds the handlers that tell the caches once the platform took `cb`, or it ended untaken,
++    /// where it waits for others; what they mark.
++    fn told_as_taken(&self, cb: &P::CommandBuffer) -> RaiseResult<Option<Arc<AtomicBool>>> {
++        if !self.waits {
++            return Ok(None);
++        }
++        let taken = Arc::new(AtomicBool::new(false));
++        let worker = Arc::clone(&self.caches.lock().lands_out);
++        let tell = |taken: Arc<AtomicBool>, worker: Arc<Worker>, caches: Weak<Caches<P>>| {
++            move || {
++                if taken.swap(true, Ordering::AcqRel) {
++                    return;
++                }
++                // Off the platform's thread, which must wait for no lock of the caches'.
++                worker.submit(
++                    TAKEN,
++                    Box::new(move || {
++                        if let Some(caches) = caches.upgrade() {
++                            caches.let_go_taken();
++                        }
++                    }),
++                );
++            }
++        };
++        let caches = Arc::downgrade(&self.caches);
++        let ended = tell(Arc::clone(&taken), Arc::clone(&worker), caches.clone());
++        cb.add_submission_handler(ON, Box::new(tell(Arc::clone(&taken), worker, caches)))?;
++        cb.add_completion_seen_handler(ON, Box::new(move |_: CompletedInfo| ended()))?;
++        Ok(Some(taken))
++    }
++
+     /// The command buffer's walk saw `blocks` written through textures over their caches or
+     /// their wide homes, and copied each write into the other side ([`Caches::reconcile`]).
+     pub(crate) fn saw_written(&mut self, blocks: impl IntoIterator<Item = u64>) {
+@@ -10493,6 +10565,10 @@ fn by_block<'u>(
+     out
+ }
+ 
++/// The key of the jobs that let go of the buffers the platform took ([`Uses::told_as_taken`]): no
++/// block's offset.
++const TAKEN: u64 = u64::MAX;
++
+ /// The transfer queue's command buffers, committed with the caches' lock let go of: each one a
+ /// copy encodes whole under the lock is owed its commit ([`SurfaceCaches::owed_commits`]), handed
+ /// here in the order encoded as the lock is let go of ([`Locked`]), and committed then, in that
+@@ -11959,12 +12035,27 @@ impl<P: Platform> Caches<P> {
+         self.lock().set_deferred_carries();
+     }
+ 
++    /// The platform took a command buffer kept until then among its blocks' users
++    /// ([`Uses::waits_for_others`]): the copies that waited for it are made.
++    fn let_go_taken(&self) {
++        let mut state = self.lock();
++        state.unhold(&[]);
++        let tell = state.take_tell();
++        drop(state);
++        self.moved.notify_all();
++        self.tell(tell);
++    }
++
+     /// Waits, letting the lock go meanwhile, while a command buffer begun and not finished that
+     /// may write the block at `block`'s cache is, or a copy of it asked waits for command buffers
+     /// ([`SurfaceCaches::deferred`]): for the block's pages named again, whose buffers made on
+-    /// ring 0 after it lie over what it leaves.
++    /// ring 0 after it lie over what it leaves. For no buffer the platform has not taken: what that
++    /// one waits for may need a message behind this one.
+     fn wait_copies(&self, state: &mut Locked<'_, P>, block: u64) {
+         while state.pending(block, true) > 0 || state.deferring(block) {
++            if state.let_go_untaken(block) {
++                continue;
++            }
+             state.wait(&self.moved);
+         }
+     }
+@@ -12282,6 +12373,7 @@ impl<P: Platform> Caches<P> {
+             over: Vec::new(),
+             video,
+             holds: Vec::new(),
++            waits: false,
+             pages: Vec::new(),
+         };
+         let mut waits = reached;
+@@ -12460,7 +12552,11 @@ impl<P: Platform> Caches<P> {
+         for (drawn, memory) in undrawn {
+             drawn.unwritten(&*memory);
+         }
+-        let done = signalled.and_then(|value| commit().map(|()| value));
++        let mut taken = None;
++        let done = signalled.and_then(|value| {
++            taken = uses.told_as_taken(cb)?;
++            commit().map(|()| value)
++        });
+         if done.is_ok() {
+             self.make_memory(buffers, MemoryFor::EarlyCopy);
+         }
+@@ -12482,8 +12578,9 @@ impl<P: Platform> Caches<P> {
+         // The read-back queue runs its copies in order, so one behind a buffer that waits for a
+         // deferred copy not yet made would hold every copy after it there, one of which that
+         // deferred copy may wait for: such a buffer's write is copied out by the download that
+-        // follows instead. One on its own queue, behind it, holds nothing of another's.
+-        let early = on.is_some() || state.all_made(&uses.follows);
++        // follows instead, and so is that of one the platform has not taken. One on its own
++        // queue, behind it, holds nothing of another's.
++        let early = on.is_some() || (state.all_made(&uses.follows) && is_taken(taken.as_ref()));
+         if done.is_ok()
+             && early
+             && let Err(raise) = refusing(|| state.early_copies(device, queue, on, &uses.blocks))
+@@ -12495,7 +12592,7 @@ impl<P: Platform> Caches<P> {
+             );
+         }
+         if done.is_ok() {
+-            state.leave(&uses.blocks, &uses.follows);
++            state.leave(&uses.blocks, &uses.follows, taken);
+         } else {
+             // Never run, so nothing waits behind it.
+             state.unhold(&uses.blocks);
+@@ -18294,6 +18391,177 @@ pub(super) mod tests {
+         assert!(downloaded.load(Ordering::SeqCst));
+     }
+ 
++    /// The command buffers committed in `calls` that never run, each by its id, where each queue
++    /// runs its own one after another in the order committed, each once every value it waits for
++    /// is signalled, as Metal's queues do and metal2vulkan's submit thread does. The fake numbers
++    /// its objects in the order made, so the `n`th buffer is of the queue asked for one `n`th.
++    fn never_run(calls: &[Call]) -> Vec<u64> {
++        let on_buffer = |c: &&Call| c.class == "MTLCommandBuffer";
++        let buffers: BTreeSet<u64> = calls.iter().filter(on_buffer).map(|c| c.obj.0).collect();
++        let asked: Vec<u64> = (calls.iter().filter(|c| c.sel == "commandBuffer"))
++            .map(|c| c.obj.0)
++            .collect();
++        assert_eq!(buffers.len(), asked.len(), "each buffer made is used");
++        let queue_of: HashMap<u64, u64> = buffers.into_iter().zip(asked).collect();
++        let mut queues: HashMap<u64, VecDeque<u64>> = HashMap::default();
++        for c in calls.iter().filter(on_buffer).filter(|c| c.sel == "commit") {
++            (queues.entry(queue_of[&c.obj.0]).or_default()).push_back(c.obj.0);
++        }
++        let of = |cb: u64, sel| {
++            let own: Vec<Call> = (calls.iter().filter(|c| c.obj.0 == cb).cloned()).collect();
++            events(&own, sel)
++        };
++        let mut reached: HashMap<u64, u64> = HashMap::default();
++        loop {
++            let mut ran = false;
++            for queue in queues.values_mut() {
++                while let Some(&cb) = queue.front()
++                    && (of(cb, WAIT).iter())
++                        .all(|(event, value)| reached.get(event).is_some_and(|r| r >= value))
++                {
++                    for (event, value) in of(cb, SIGNAL) {
++                        let at = reached.entry(event).or_default();
++                        *at = (*at).max(value);
++                    }
++                    queue.pop_front();
++                    ran = true;
++                }
++            }
++            if !ran {
++                return queues.into_values().flatten().collect();
++            }
++        }
++    }
++
++    /// A buffer that used a cache waits on the GPU for a shared event, which a buffer begun later
++    /// signals, once the fill of another cache it reads is done. A copy of the first cache asked
++    /// between them, out of it (a download) or into it (a fill), follows the waiting buffer's
++    /// end. On the transfer queue ahead of the later buffer's fill it held that fill for good,
++    /// and so the event, both buffers and every copy after them: the device's surfaces stood
++    /// still
++    #[test]
++    fn a_copy_behind_a_buffer_waiting_for_an_event_holds_up_no_other_cache_s_fill() {
++        for download_asked in [true, false] {
++            let mut r = cached();
++            let start = r.p.call_log().mark();
++            let other = BLOCK + 0x10000;
++            let page = r.page;
++            assert_eq!(r.pages_cached(other, &[(4, 1)], page, true), RGFX_STATUS_OK);
++            use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 1, false), (other, 0, false)]);
++            r.p.world().complete_all(CompleteOn::Caller);
++            let event = r.device.new_shared_event().unwrap();
++            let queues = [(); 3].map(|()| r.device.new_command_queue().unwrap());
++            let mark = r.p.call_log().mark();
++            // The platform takes no work before the waiting buffer's event is signalled.
++            r.p.world().hold_submissions();
++            // It writes the block's cache once the event is signalled.
++            let waiting = queues[0].command_buffer(ON).unwrap().unwrap();
++            waiting
++                .encode_wait(Some(EventRef::Shared(&event)), 1)
++                .unwrap();
++            let writes = [RgfxOpSurfaceUse {
++                flags: RGFX_SURFACE_USE_WRITES,
++                ..reading(BLOCK, 1)[0]
++            }];
++            let (_, uses) = (r.dec.surface_caches)
++                .before(&r.device, &waiting, &writes, &NO_REACH)
++                .unwrap();
++            let mut uses = uses.unwrap();
++            uses.waits_for_others();
++            (r.dec.surface_caches)
++                .finish(&r.device, 1, None, &waiting, uses, || waiting.commit(ON))
++                .unwrap();
++            // The copy behind it.
++            let copied = download_asked.then(|| download(&r, BLOCK));
++            if !download_asked {
++                let reader = queues[2].command_buffer(ON).unwrap().unwrap();
++                let (_, uses) = (r.dec.surface_caches)
++                    .before(&r.device, &reader, &reading(BLOCK, 2), &NO_REACH)
++                    .unwrap();
++                (r.dec.surface_caches)
++                    .finish(&r.device, 3, None, &reader, uses.unwrap(), || {
++                        reader.commit(ON)
++                    })
++                    .unwrap();
++            }
++            // The event's signal, behind the other cache's fill.
++            let signals = queues[1].command_buffer(ON).unwrap().unwrap();
++            let (_, uses) = (r.dec.surface_caches)
++                .before(&r.device, &signals, &reading(other, 1), &NO_REACH)
++                .unwrap();
++            signals
++                .encode_signal(Some(EventRef::Shared(&event)), 1)
++                .unwrap();
++            (r.dec.surface_caches)
++                .finish(&r.device, 2, None, &signals, uses.unwrap(), || {
++                    signals.commit(ON)
++                })
++                .unwrap();
++            let stuck = never_run(&r.p.call_log().since(start));
++            let id = |cb| Arg::obj(cb).as_obj().unwrap().0;
++            assert!(
++                !stuck.contains(&id(&signals)) && !stuck.contains(&id(&waiting)),
++                "never run: {stuck:x?} (a download: {download_asked})"
++            );
++            // The copy is made once the waiting buffer ended, and lands.
++            r.p.world().release_submissions();
++            assert!(crate::graphics::tests::eventually(|| {
++                r.p.world().complete_all(CompleteOn::Caller);
++                copied
++                    .as_ref()
++                    .is_none_or(|copied| copied.load(Ordering::SeqCst))
++                    && copies(&r.p.call_log().since(mark)).len() == 2
++            }));
++            assert!(never_run(&r.p.call_log().since(start)).is_empty());
++        }
++    }
++
++    /// A buffer behind one of its queue that waits for a deferred fill ends after that fill,
++    /// though it follows no copy itself: a download of a cache it wrote is made after the fill. On
++    /// the transfer queue ahead of it, the download waited there for the buffer's end, and so for
++    /// the fill behind it
++    #[test]
++    fn a_copy_behind_a_buffer_whose_queue_waits_for_a_fill_is_made_after_that_fill() {
++        let mut r = cached();
++        let start = r.p.call_log().mark();
++        let other = BLOCK + 0x10000;
++        let page = r.page;
++        assert_eq!(r.pages_cached(other, &[(4, 1)], page, true), RGFX_STATUS_OK);
++        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 1, false), (other, 0, false)]);
++        r.p.world().complete_all(CompleteOn::Caller);
++        let mark = r.p.call_log().mark();
++        r.p.world().hold_submissions();
++        // Another queue's long walk reads the block's cache.
++        let long_queue = r.device.new_command_queue().unwrap();
++        let long = long_queue.command_buffer(ON).unwrap().unwrap();
++        let (_, walking) = (r.dec.surface_caches)
++            .before(&r.device, &long, &reading(BLOCK, 1), &NO_REACH)
++            .unwrap();
++        // One buffer waits for the newer generation's fill, which waits for the walk; the next of
++        // its queue writes the other cache, which is then downloaded.
++        use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 2, false)]);
++        use_surfaces(&mut r, 1, 0x102, &[(other, 0, true)]);
++        let downloaded = download(&r, other);
++        (r.dec.surface_caches)
++            .finish(&r.device, 9, None, &long, walking.unwrap(), || {
++                long.commit(ON)
++            })
++            .unwrap();
++        let stuck = never_run(&r.p.call_log().since(start));
++        assert!(stuck.is_empty(), "never run: {stuck:x?}");
++        r.p.world().release_submissions();
++        assert!(crate::graphics::tests::eventually(|| {
++            r.p.world().complete_all(CompleteOn::Caller);
++            downloaded.load(Ordering::SeqCst)
++        }));
++        assert!(never_run(&r.p.call_log().since(start)).is_empty());
++        assert_eq!(
++            copies(&r.p.call_log().since(mark)).len(),
++            2,
++            "the fill and the download"
++        );
++    }
++
+     /// A buffer that uses a device cache is answered `CB_SUBMITTED` at its doorbell, before its
+     /// queue's thread takes it, where it would get it at its take: its cache's last fill is done,
+     /// it needs no fill, and no copy asked of the cache is one it follows (R184, R224: it was
