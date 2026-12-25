@@ -1133,6 +1133,7 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
   // (getpid: a spawned child gets here before its parent has recorded its host pid)
   if (jetsam::on()) {
     jetsam::exe(getpid(), stored);
+    jetsam::pid(getpid(), self().pid);
     jetsam::write(getpid(), jr);
   }
   if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
@@ -3166,6 +3167,7 @@ trap::Sys fork() {
       snprintf(exe, sizeof exe, "%s", self().path);
     }
     jetsam::exe(getpid(), exe);
+    jetsam::pid(getpid(), self().pid);
     jetsam::write(getpid(), jr);
   }
   ipc::become_task(slot);

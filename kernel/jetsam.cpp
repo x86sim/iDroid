@@ -51,6 +51,12 @@ void exe(int32_t host_pid, const char* guest_path) {
   put("exe", host_pid, guest_path, strlen(guest_path), true);
 }
 
+void pid(int32_t host_pid, int32_t guest_pid) {
+  char text[16];
+  int n = snprintf(text, sizeof text, "%d\n", guest_pid);
+  if (n > 0) put("pid", host_pid, text, static_cast<size_t>(n), true);
+}
+
 void suspended(int32_t host_pid, bool on) {
   if (!dir() || host_pid <= 0) return;
   if (on) {
