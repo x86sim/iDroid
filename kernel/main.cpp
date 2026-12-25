@@ -144,6 +144,9 @@ int main(int argc, char** argv) {
       proc::g_guest_env_all[proc::g_nguest_env] = argv[i][2] == 's';
       proc::g_guest_env[proc::g_nguest_env++] = argv[++i];
     }
+    else if (!strcmp(argv[i], "--insert-library") && i + 1 < argc &&
+             proc::g_ninsert_libraries < proc::kMaxInsertLibraries)
+      proc::g_insert_libraries[proc::g_ninsert_libraries++] = argv[++i];
     else if (!strcmp(argv[i], "--probe-after") && i + 1 < argc) g_probe_after = static_cast<uint32_t>(atoi(argv[++i]));
     else if (!strcmp(argv[i], "--poke") && i + 1 < argc) {
       char* end;

@@ -1048,6 +1048,9 @@ func jobCmd(args []string) (result error) {
 		if err := pruneLaunchdCache(*root); err != nil {
 			return err
 		}
+		if err := hostJobSource.sync(*root, true); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot register the host's launch daemons: %v\n", err)
+		}
 		// Best-effort recovery: a scan error must not block the remaining boot jobs.
 		if err := quarantineZeroedContainerDBs(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot check container databases: %v\n", err)
@@ -1224,6 +1227,9 @@ func jobCmd(args []string) (result error) {
 			return fmt.Errorf("the packages' launch daemons are still registered: %w", err)
 		}
 		fmt.Fprintf(os.Stderr, "fwprep: cannot register the packages' launch daemons: %v\n", err)
+	}
+	if err := hostJobSource.sync(*root, true); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot register the host's launch daemons: %v\n", err)
 	}
 	if err := saveCPUOverlay(filepath.Join(*root, "private/preboot/Cryptexes/OS", iosCacheDir)); err != nil {
 		return err

@@ -438,6 +438,12 @@ bool assumed_identity();
 extern const char* g_guest_env[16];
 extern bool g_guest_env_all[16];
 extern int g_nguest_env;
+// --insert-library PATH: a library every program loads (DYLD_INSERT_LIBRARIES), where it is
+// in the root, beside the ones iDroid inserts into a few programs itself: a host app's own,
+// which decides itself what to do in a process.
+constexpr int kMaxInsertLibraries = 4;
+extern const char* g_insert_libraries[kMaxInsertLibraries];
+extern int g_ninsert_libraries;
 // Optional comma-separated executable names for cluster affinity.
 extern const char* g_p_core_programs;
 extern const char* g_e_core_programs;

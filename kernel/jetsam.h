@@ -13,6 +13,7 @@
 //                         Darling records, plus the limit.)
 //   suspended/<host pid>  exists while RunningBoard has it suspended (pid_suspend); mtime: since
 //   exe/<host pid>        the guest path of its executable
+//   pid/<host pid>        its pid in the guest (what launchd, FrontBoard and ps in the guest call it)
 // A host pid is the process's pid in the device's PID namespace. The directory is the host's to
 // clear at each boot; a record older than its process is an earlier process's.
 #pragma once
@@ -36,6 +37,7 @@ struct Record {
 
 void write(int32_t host_pid, const Record& r);
 void exe(int32_t host_pid, const char* guest_path);
+void pid(int32_t host_pid, int32_t guest_pid);
 void suspended(int32_t host_pid, bool suspended);
 
 }  // namespace idroid::jetsam

@@ -304,3 +304,64 @@ func TestSyncTweakDaemons(t *testing.T) {
 		}
 	}
 }
+
+// A host's jobs and a package's live side by side: syncing one leaves the other's alone, and
+// neither may take the other's label.
+func TestSyncHostJobs(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	host := filepath.Join(root, "private/var/idroid/LaunchDaemons")
+	pkgs := filepath.Join(root, "private/var/jb/Library/LaunchDaemons")
+	for _, d := range []string{xpc, host, pkgs} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	helper := map[string]any{"Label": "com.x86sim.openurl", "ProgramArguments": []any{"/usr/libexec/x86sim/openurl"},
+		"RunAtLoad": true, "KeepAlive": true}
+	for dir, job := range map[string]map[string]any{host: helper,
+		pkgs: {"Label": "org.example.daemon", "Program": "/var/jb/usr/libexec/exampled"}} {
+		if err := writePlist(filepath.Join(dir, "job.plist"), job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writePlist(filepath.Join(pkgs, "thief.plist"), map[string]any{"Label": "com.x86sim.openurl", "Program": "/var/jb/x"}); err != nil {
+		t.Fatal(err)
+	}
+	read := func() map[string]any {
+		t.Helper()
+		var doc map[string]any
+		raw, err := os.ReadFile(cache)
+		if err == nil {
+			_, err = plist.Unmarshal(raw, &doc)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc["LaunchDaemons"].(map[string]any)
+	}
+	if err := hostJobSource.sync(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncPackageJobs(root, true); err != nil {
+		t.Fatal(err)
+	}
+	lds := read()
+	if len(lds) != 2 || !reflect.DeepEqual(lds[hostJobSource.key+"job.plist"], helper) || lds[packageJobKey+"job.plist"] == nil {
+		t.Errorf("jobs = %#v", lds)
+	}
+	// The host's job gone from its folder: it goes, the package's stays.
+	if err := os.Remove(filepath.Join(host, "job.plist")); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostJobSource.sync(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if lds = read(); len(lds) != 1 || lds[packageJobKey+"job.plist"] == nil {
+		t.Errorf("after the host's job went: %#v", lds)
+	}
+}

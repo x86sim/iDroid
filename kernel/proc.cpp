@@ -74,6 +74,8 @@ struct ExitWatch {
 const char* g_guest_env[16];
 bool g_guest_env_all[16];
 int g_nguest_env = 0;
+const char* g_insert_libraries[kMaxInsertLibraries];
+int g_ninsert_libraries = 0;
 const char* g_p_core_programs = nullptr;
 const char* g_e_core_programs = nullptr;
 bool g_sileo_enabled = false;
@@ -611,6 +613,8 @@ void exec_affinity(const char* path) {
 // The strings added to a program's environment, into `out` (room for 19): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
+// The libraries it is to load, --insert-library's and iDroid's own for a few programs, are one
+// DYLD_INSERT_LIBRARIES, in a buffer of the calling thread's that its next call reuses.
 int guest_env(const char* gpath, const char** out) {
   int n = 0;
   const bool traced = only_matches(gpath);
@@ -630,36 +634,54 @@ int guest_env(const char* gpath, const char** out) {
     out[n++] = bluetooth::kTransport;
     return n;
   }
+  // Leave explicit developer overrides alone, including those used for tracing.
+  bool overridden = false;
+  for (int i = 0; i < n; ++i) overridden |= std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=");
+  auto installed = [](const char* lib) {
+    char host[path::kMax];
+    return path::resolve(lib, true, host) == 0 && access(host, R_OK) == 0;
+  };
+  const char* insert[kMaxInsertLibraries + 1];
+  int ninsert = 0;
+  for (int i = 0; i < g_ninsert_libraries && !overridden; ++i)
+    if (installed(g_insert_libraries[i])) insert[ninsert++] = g_insert_libraries[i];
+  // iDroid's own, each for one program: the first that applies and is installed
+  const char* own = nullptr;
+  auto pick = [&](const char* lib) {
+    if (!own && installed(lib)) own = lib;
+  };
   // Only SpringBoard draws the shared status bar. Keep the stock selection
-  // for islands and 3x screens, and respect explicit developer overrides.
+  // for islands and 3x screens.
   if (identity::phone() && identity::display_scale() == 2 &&
       !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") &&
-      !iokit::has_dynamic_island()) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-    char host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
-  }
+      !iokit::has_dynamic_island())
+    pick("/usr/libexec/idroid-status-bar.dylib");
   // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
   if (identity::phone() && std::string_view(gpath).ends_with("/Camera.app/Camera")) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-    char identifier[64], host[path::kMax];
+    char identifier[64];
     if (trap::entitlement(gpath, "application-identifier", identifier, sizeof identifier) &&
-        std::string_view(identifier) == "com.apple.camera" &&
-        path::resolve("/usr/libexec/idroid-camera-zoom.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-camera-zoom.dylib";
+        std::string_view(identifier) == "com.apple.camera")
+      pick("/usr/libexec/idroid-camera-zoom.dylib");
   }
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
-  // adapter at exec, only where installed and without replacing a developer's override.
+  // adapter at exec.
   if (identity::phone() &&
-      std::string_view(gpath).ends_with("/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget")) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-    char host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
+      std::string_view(gpath).ends_with("/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget"))
+    pick("/usr/libexec/idroid-map-snapshot.dylib");
+  if (identity::phone() && panel::motion_client(gpath)) pick("/usr/libexec/idroid-sensors.dylib");
+  if (own && !overridden) insert[ninsert++] = own;
+  if (ninsert) {
+    // (a library whose path does not fit is left out whole: a cut one would be another file)
+    static thread_local char joined[1024];
+    size_t len = strlen(strcpy(joined, "DYLD_INSERT_LIBRARIES="));
+    for (int i = 0; i < ninsert; ++i) {
+      const bool sep = joined[len - 1] != '=';
+      const size_t add = sep + strlen(insert[i]);
+      if (len + add >= sizeof joined) continue;
+      snprintf(joined + len, sizeof joined - len, "%s%s", sep ? ":" : "", insert[i]);
+      len += add;
+    }
+    out[n++] = joined;
   }
   // The JDK's ZGC on macOS takes 47-bit addresses as given and puts its heap at 4 TiB and up
   // (from 4 to 8 TiB at the least). Guest addresses end below that (vm::guest_hi; Android's
@@ -670,14 +692,6 @@ int guest_env(const char* gpath, const char** out) {
   // a _JAVA_OPTIONS of the program's own comes first and is the one used.
   if (vm::guest_hi() < (uint64_t{1} << 43))
     out[n++] = "_JAVA_OPTIONS=-XX:+IgnoreUnrecognizedVMOptions -XX:-UseZGC";
-  // Leave explicit developer overrides alone, including those used for tracing.
-  if (identity::phone() && panel::motion_client(gpath)) {
-    for (int i = 0; i < n; ++i)
-      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
-    char host[path::kMax];
-    if (path::resolve("/usr/libexec/idroid-sensors.dylib", true, host) == 0 && access(host, R_OK) == 0)
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-sensors.dylib";
-  }
   return n;
 }
 
@@ -1119,6 +1133,7 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
   // (getpid: a spawned child gets here before its parent has recorded its host pid)
   if (jetsam::on()) {
     jetsam::exe(getpid(), stored);
+    jetsam::pid(getpid(), self().pid);
     jetsam::write(getpid(), jr);
   }
   if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
@@ -3152,6 +3167,7 @@ trap::Sys fork() {
       snprintf(exe, sizeof exe, "%s", self().path);
     }
     jetsam::exe(getpid(), exe);
+    jetsam::pid(getpid(), self().pid);
     jetsam::write(getpid(), jr);
   }
   ipc::become_task(slot);
