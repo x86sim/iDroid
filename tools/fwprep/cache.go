@@ -1919,12 +1919,25 @@ func cacheCmd(args []string) error {
 	fl := flag.NewFlagSet("cache", flag.ExitOnError)
 	from := fl.String("from", "", "the firmware's cache directory, copied into DIR first (DIR is otherwise prepared in place)")
 	patchOnly := fl.Bool("patch-only", false, "only the code patches, in a prepared DIR")
+	// A host app that boots several devices over one prepared root (each an overlay of its own) runs this on the
+	// shared root while none of them runs: `job` on a device's overlay then finds the patches done, where it would
+	// copy the whole cache (some 6 GB) up into that device's overlay to patch it there.
+	root := fl.String("root", "", "a prepared root: its cache's code patches brought up to date and stamped, as `fwprep job` does before a boot")
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.SoftPacga, "softpacga", o.SoftPacga, "have ikernel compute PACGA, for a device whose cores do not agree on it (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
 	fl.BoolVar(&o.NoLse2, "nolse2", o.NoLse2, "make objc_msgSend check for a method cache's entry read in halves, for a device without LSE2 (the default on such a device)")
 	fl.Parse(args)
+	if *root != "" {
+		if fl.NArg() != 0 || *from != "" || *patchOnly {
+			usage()
+		}
+		if err := refreshCachePatches(*root); err != nil {
+			return err
+		}
+		return refreshSoftPacga(*root, pacgaByCore)
+	}
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()
 	}
