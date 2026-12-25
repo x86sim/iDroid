@@ -10,8 +10,10 @@ register only the `avc1` encoder.
 
 This experimental path is off by default. Use Android 16 or later with
 a regular iPhone14,7 guest on 24B156. The receiver must already be
-paired with Android and support Wireless iAP, a WPA2 access point and
-an IPv4 CarPlay session. Authentication remains between the guest and
+paired with Android and support Wireless iAP and an IPv4 CarPlay session:
+either a direct `0x4301` session on a WPA2 access point, or a credential-only
+`0x5701`/`0x5703` handoff (WPA2 or WPA3) with DHCP/gateway peer discovery.
+Authentication remains between the guest and
 the receiver. No accessory credentials are provided by this project.
 
 1. Build the VideoToolbox encoder plug-in (`scripts/build-airplay.sh`)
@@ -47,8 +49,11 @@ not verify the video stream. Avoid sharing raw traces or network names.
 
 The guest-initiated channel and display were exercised on a Samsung
 Galaxy S25+ running Android 16 with a Xiaomi TV receiver. The reverse
-RFCOMM role has protocol tests. Factory automotive receivers and
-wireless audio routing have not been verified.
+RFCOMM role was exercised on a Pixel 6 running Android 17 with DiPlay
+0.2.23 as the receiver, including Android's Wi-Fi prompt. The prompt
+can take longer to list the receiver's network than the receiver waits.
+Factory automotive receivers and wireless audio routing have not been
+verified.
 
 ## Build and plug-in loading
 

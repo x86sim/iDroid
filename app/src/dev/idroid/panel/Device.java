@@ -204,6 +204,23 @@ enum Device {
         return new File(home, "root/sbin/launchd").exists();
     }
 
+    /**
+     * The build the installed root says it is (ProductBuildVersion in its SystemVersion.plist),
+     * which an imported or older root can have apart from {@link #build}; null when unknown.
+     */
+    String installedBuild(Context c) {
+        File home = subdirectory == null ? c.getFilesDir() : new File(c.getFilesDir(), subdirectory);
+        File plist = new File(home, "root/System/Library/CoreServices/SystemVersion.plist");
+        try {
+            String xml = new String(java.nio.file.Files.readAllBytes(plist.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("<key>ProductBuildVersion</key>\\s*<string>([^<]+)</string>").matcher(xml);
+            return m.find() ? m.group(1).trim() : null;
+        } catch (java.io.IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
     /** Resolve the same physical panel for the settings preview and both guest renderers. */
     static PhoneDisplay phoneDisplay(Context c, int points, int quality) {
         android.hardware.display.DisplayManager dm = c.getSystemService(android.hardware.display.DisplayManager.class);
@@ -316,13 +333,37 @@ enum Device {
         }
     }
 
-    /** Landscape display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
+    /** Preferred orientation for the local macOS display. */
+    enum MacOrientation {
+        LANDSCAPE(R.string.settings_mac_orientation_landscape),
+        PORTRAIT(R.string.settings_mac_orientation_portrait);
+
+        private static final String PREF = "mac_local_orientation";
+        final int label;
+
+        MacOrientation(int label) {
+            this.label = label;
+        }
+
+        static MacOrientation current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, LANDSCAPE.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return LANDSCAPE; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
+    /** Display geometry (w, h, ppi) for macOS matching this Android screen's aspect ratio. */
     static int[] macPanelGeometry(Context c) {
         android.view.Display external = ExternalDisplay.pickBootDisplay(c);
         int[] dm = external != null ? displayMetrics(c, external) : macLocalDisplayMetrics(c);
+        boolean portrait = external == null && MacOrientation.current(c) == MacOrientation.PORTRAIT;
         return MacDesktop.resolvePanelGeometry(
                 MacDesktopPrefs.load(c), external != null, MacResolutionCap.current(c).maxWidth,
-                dm[0], dm[1], dm[2]);
+                dm[0], dm[1], dm[2], portrait);
     }
 
     /**
@@ -347,16 +388,21 @@ enum Device {
 
     /** The device the app is now. */
     static Device current(Context c) {
+        if (WatchActivity.companion) return WATCH;
         Device d = current;
         if (d != null) return d;
-        d = PHONE;
+        current = selected(c);
+        return current;
+    }
+
+    static Device selected(Context c) {
+        Device d = PHONE;
         try {
             String name = new String(Files.readAllBytes(choice(c).toPath()), StandardCharsets.UTF_8).trim();
             for (Device x : values()) if (x.model.equals(name)) d = x;
         } catch (IOException e) {
             // no choice made: the phone
         }
-        current = d;
         return d;
     }
 

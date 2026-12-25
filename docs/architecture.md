@@ -92,7 +92,10 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
 5. **Data volume (`fwprep data`).** Creates what a restore leaves on an iPhone: Data volume
    directories, persona manifest, finished Setup Assistant state, missing-hardware daemons
    disabled, lock screen switched off (`SBDontLockEver` as a managed preference; keep it
-   with `-lockscreen` / `IDROID_LOCKSCREEN=1`), and the sparse APFS disk image formatted by
+   with `-lockscreen` / `IDROID_LOCKSCREEN=1`, or at boot prep from the app's Lock Screen
+   setting via `fwprep job -lockscreen`, which also presses the guest side button on
+   leaving/returning; there is no guest passcode, so it is not protection), and the
+   sparse APFS disk image formatted by
    the firmware's own `newfs_apfs` (what `/dev/disk0s1` reads as for boot-time `fsck`; the
    files themselves live in the root directory).
 6. **Launchd jobs (`fwprep job`).** Registers iDroid's own guest daemons into the firmware's
@@ -131,7 +134,55 @@ mode when left alone) unless Settings says it is on its charger.
 
 In the app, `Device` names the devices; the watch's root, firmware and logs are under
 `files/watch/`, the phone's where they always were, and the settings switch between them
-(one runs at a time). The watch's panel is drawn a whole number of times its
+(a switch stops the running systems). With both installed, the iPhone's guest quick
+actions also open a companion watch. This private Android task runs in the same package's
+`:watch` process, so its kernel handle, panel, audio and foreground service are independent.
+It reads the saved phone selection without changing it. A file lock serializes companion
+startup with device changes, and cleanup of a companion is restricted to native children
+in the watch's working directories. Its display has a separate abstract socket on both
+the direct GPU path and the relay used to reconnect.
+
+The companion can enter Android picture-in-picture. Android handles placement and
+expansion. A private receiver forwards the PiP Crown action only to a visible pinned
+watch. In the expanded view, controls and optional performance stats occupy separate
+rows above the watch.
+
+The remote reads the peer's live display power and sends Home or Digital Crown through
+its private panel link. Each command opens one UID-checked Unix socket. The client
+reads the initial power record, sends key down and up, then requests a clock sample
+(IDTS). The same input loop reads all three requests in order. Only the sample reply
+on that connection confirms panel receipt. Power changes are observed separately,
+including wake after the reply. Receipt cannot establish that a guest app acted on
+the key. If the reply is lost, the remote asks the user to check the other device
+and requires a fresh status check before retrying. Automatically replaying a Crown press could undo it.
+
+The opt-in [native stopwatch experiment](../tests/companion/README.md) loads
+an adapter in MobileTimer and NanoStopwatch. When both native stopwatches
+match, the companion relays model changes between them on UID-checked local
+sockets. Each app draws its own display. No clock controls are added to Android.
+
+Separately, standalone watch setup can leave MobileTimer waiting for a phone
+restore that never starts. On Watch7,1 (24S118) this blocked Timers even after
+Carousel started. For a watch with ForceNoBuddy and SetupDone, fwprep initializes
+local restore progress to complete only when the pairedsync domain is absent.
+This can expose the first-use navigation tutorial and creates no phone pairing.
+While a watch panel is visible, WatchTimerWake observes changes to mobiletimerd's
+preferences. The fwprep watch-timer reader returns the latest trigger time only
+if there is a matching undismissed timer. A new trigger can wake a sleeping
+guest via HID System Wake Up. It does not wake Android or press the Crown.
+The preferences write may lag expiry by several seconds.
+
+When watchOS is installed, GuestFiles passes `-watch-companion` to
+`fwprep job` at iPhone boot. This restores the phone's wcd Mach services
+on demand. The watch already has its own wcd job. Activating a native
+WatchConnectivity session on the phone can succeed with no paired device.
+The clock relay runs independently of these services.
+
+Both guests can also use the host's loopback network, which other
+Android applications share. Apple pairing, WatchConnectivity message
+delivery, account sync and health data transfer remain unsupported.
+
+The watch's panel is drawn a whole number of times its
 own pixels inside a case (`WatchCase`), whose Digital Crown turns under a finger: the panel
 link's `IDCR` message, which ikernel hands on as a scroll event.
 
@@ -281,6 +332,22 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   standard Android button positions, extra positions as observed, and wheel axes
   reported by the device. The panel never turns mouse input
   into touches; iOS handles the pointer and clicks.
+- **Stylus.** What an Android stylus means is decided in one place, `PenState` (plain Java,
+  `tests/android/PenStateTest.java`); `PanelView` feeds it the pen's samples and carries out
+  what it says. Nothing in it is particular to one brand of pen: it reads Android's stylus
+  tool types, buttons and axes. On the iPad the pen is an Apple Pencil: `PanelLink.stylus`
+  samples (pressure, tilt, azimuth, hovering, eraser) become the panel's stylus digitizer
+  events, and a click of the pen's button is the Pencil's double-tap: stylus phase 7, which
+  ikernel sends from the Pencil's service as a generic gesture tap (`pencil_tap_from_host`,
+  began and ended in one event, as backboardd drops one with no phase), for UIKit's
+  `UIPencilInteraction`. The iPhone and the Mac take no Pencil, so the pen is a mouse there:
+  hovering puts the pointer where the pen is (an absolute pointer report), the tip is a touch
+  on the iPhone and the left button on the Mac, and a click of the pen's button, or a stroke
+  begun with it held, is a right click. iOS on an iPhone draws a pointer only for a connected
+  mouse, so the pen joins `MouseState` as a mouse of its own when first used
+  (`MouseState.Device.pen`, which takes no pointer capture), and ikernel moves the pointer of
+  the first connected mouse (`pointer_service`), holding its reports until backboardd has
+  opened that mouse, as a mouse's own reports are held, so the pen's first click is not lost.
 - **Controllers.** Up to four independent HID services appear and disappear as controllers
   connect and disconnect. Each has its own event queue. Sticks, triggers and game buttons
   arrive as extended gamepad events; system buttons are consumer keys on that service.
@@ -305,8 +372,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   vector, rotation rate, user acceleration), which `locationd` reads through IOHIDLib's
   FastPath from a latest sample shared between processes, and which way up the phone is
   held (from gravity, sent when it changes), from which `locationd` tells `backboardd` how
-  to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
-  registry has no motion services).
+  to turn the screen. The watch uses the same panel link for raw accelerometer
+  updates through Core Motion. Its registry omits device motion and orientation
+  services and leaves `locationd` disabled. Samples describe the Android device's
+  movement. They do not provide wrist detection or step counts.
 - **Ambient light (`AmbientLight.java`).** The registry's `als` service (Apple's page 0xFF00,
   usage 4, `ALSSensorType` 9) is a colour light sensor to CoreBrightness. While iOS wants its
   samples, Android's light sensor gives the lux and, where the phone has one Android names
@@ -337,6 +406,14 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   `locationd` can use the receiver. It resumes from the latest Android fix two seconds after
   the last receiver disconnects, allowing a short reconnect. Apps still ask `locationd`,
   which answers as the user allowed each of them.
+- **Mobile signal (`CellularLink.java`).** iOS has no baseband here. Where the user turns this on,
+  the phone's SIM cards (signal bars, carrier, network type) go over the battery link while
+  iDroid is in front, and `idroid-cellular` (`guest/cellular`) waits for each report in
+  `net.idroid.cellular` and publishes it as an override of iOS's status bar data
+  (SystemStatus's `STStatusBarOverridesStatusDomainPublisher`). Only the status bar and Control
+  Center's header change: CoreTelephony still reports no SIM card. SpringBoard keeps the
+  overrides in `StatusBarOverrides.archive` over a restart, so `GuestFiles` deletes that before
+  each boot, and installs the daemon only while the setting is on.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
@@ -557,8 +634,20 @@ The selected connection advertises only the Wireless iAP accessory service over
 SDP. The guest opens RFCOMM channel 1 with credit-based flow control.
 The panel passes the byte stream through unchanged. A bounded socket
 reader hands data and EOF to the sink thread. Closing the channel,
-losing focus or ending the boot retires the stream. `BluetoothSinkTest`
-exercises the protocol and reader with in-memory packets.
+losing focus or ending the boot retires the stream. While Android asks
+about the accessory's Wi-Fi, a request that the guest approved keeps the
+stream open without the focus until that request ends. For a selected
+CarPlay session, the virtual ACL also stays alive across a bounded RFCOMM
+reconnect window (and while the approved CarPlay Wi-Fi request or route
+remains active), with a peer-restricted listener so a head unit can open a
+replacement RFCOMM socket without another inquiry, keeping the session's
+one-shot Wi-Fi handoff target and falling back to 250 ms polling once
+RFCOMM disconnects. Once a Wi-Fi handoff has been spent and no Wi-Fi
+request or route remains active (including pre-approved networks that show
+no dialog), the session retires on EOF or on a fresh foreground inquiry so
+normal guest selection can create a new handoff target. `BluetoothSinkTest`
+exercises the protocol, restart state machine and reader with in-memory
+packets.
 
 #### Wireless CarPlay display
 
@@ -566,9 +655,19 @@ The [optional display](../guest/carplay/README.md#wireless-setup) adds a Wi-Fi
 handoff to the same Bluetooth transport. When the guest has not opened RFCOMM,
 the serial-only sink can also query the guest's advertised iAP service and
 initiate the channel. The original packets reach the guest unchanged.
-`BluetoothHandoff` reads the selected stream's Wi-Fi parameters. Only a
-complete start-session message with a usable IPv4 peer and port can trigger
-`WifiNetworkSpecifier`. Android retains control of network consent.
+`BluetoothHandoff` reads the selected stream's Wi-Fi parameters. A complete
+start-session message (`0x4301`) with a usable IPv4 peer and port triggers
+`WifiNetworkSpecifier` immediately; incomplete `0x4301` announcements are
+ignored. Factory head units that send credential-only iAP2 messages (`0x5701`
+or `0x5703`, supporting WPA2 and WPA3) without advertising `0x4301` in `0x1d01`
+also trigger a local-only request and discover the single on-link IPv4 peer
+from DHCP or the interface gateway once associated. If the accessory names its
+Wi-Fi channel, the request passes it on so that Android scans it first; without
+that, a network missed by the first scan takes ten seconds or more to appear in
+Android's dialog. Android retains control of
+network consent, automatic retries stop on user rejection, and `Target.joining()`
+stays true across those retries until the user declines, retries run out, or
+the network ends.
 
 `WifiLink` announces a request with a zero peer and a nonzero request
 identifier in the last eight bytes of its status record. Android starts
@@ -758,7 +857,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | Path | What |
 | --- | --- |
 | `kernel/` | `ikernel` (C++20, static, Android arm64) |
-| `kernel/entry.S`, `signals.cpp` | entering guest code; the signal path (`x18` and `TPIDR_EL0` switching) |
+| `kernel/entry.S`, `signals.cpp` | entering guest code; the signal path (`x18` and `TPIDR_EL0` switching); where a suspended thread, or a whole process `pid_suspend` holds, stands still |
 | `kernel/loader.cpp`, `commpage.cpp` | shared cache, `dyld`, executable, initial stack, commpages |
 | `kernel/trap.cpp`, `bsd*.cpp`, `mach.cpp` | trap dispatch; BSD calls, `sysctl`, `proc_info`; Mach traps |
 | `kernel/ipc.cpp`, `mig.cpp` | ports, rights, messages, port sets, timers; MIG routines of kernel objects |
@@ -779,6 +878,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `guest/carplay/` | [Wireless CarPlay](../guest/carplay/README.md) `ftvc` display encoder helpers (built into `H264H7.videoencoder` by `scripts/build-airplay.sh`) |
 | `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
 | `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |
+| `guest/cellular/` | the phone's signal in iOS's status bar, as overrides of its data (`scripts/build-cellular.sh`) |
 | `guest/location/` | location daemon: the host's fixes to `locationd` as a simulated location (`scripts/build-location.sh`) |
 | `guest/maps/` | Maps widget snapshot adapter: MapKit draws in-process so Home Screen widgets are not a black surface (`scripts/build-installer.sh`) |
 | `guest/panel/` | Core Motion plugin that publishes Android sensor samples to iOS (`idroid-sensors.dylib`, `scripts/build-installer.sh`) |

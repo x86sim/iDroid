@@ -2,10 +2,12 @@
 
 // Loopback needs no external network. Pass a port to also fetch a local HTTP test page.
 #include <arpa/inet.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <mach/mach.h>
+#include <Network/Network.h>
 #include <sys/fileport.h>
 #include <net/if.h>
 #include <netinet/tcp.h>
@@ -210,6 +212,27 @@ static int dontfrag(void) {
   return bad;
 }
 
+static int path_dns(void) {
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  nw_path_monitor_t monitor = nw_path_monitor_create();
+  if (!monitor) return 1;
+  __block int status = -1, has_ipv4 = -1, has_dns = -1;
+  nw_path_monitor_set_queue(monitor, dispatch_get_global_queue(0, 0));
+  nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+    if (status >= 0) return;
+    status = (int)nw_path_get_status(path);
+    has_ipv4 = nw_path_has_ipv4(path) ? 1 : 0;
+    has_dns = nw_path_has_dns(path) ? 1 : 0;
+    dispatch_semaphore_signal(sem);
+  });
+  nw_path_monitor_start(monitor);
+  long timed_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+  nw_path_monitor_cancel(monitor);
+  int satisfied = status == nw_path_status_satisfied;
+  int bad = timed_out != 0 || status < 0 || has_ipv4 != satisfied || has_dns != satisfied;
+  printf("nw_path: status=%d has_ipv4=%d has_dns=%d (%s)\n", status, has_ipv4, has_dns, bad ? "failed" : "ok");
+  return bad;
+}
 static int sockopts_and_close_reuse(void);
 static int listener(void);
 static int through_dup(int edge);
@@ -221,7 +244,7 @@ int main(int argc, char** argv) {
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
   int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
             listener() | through_dup(0) | through_dup(1) | evfilt_sock_through_dup() | interfaces() |
-            routing_socket() | refused() | socket_pair_type(SOCK_STREAM) |
+            path_dns() | routing_socket() | refused() | socket_pair_type(SOCK_STREAM) |
             socket_pair_type(SOCK_DGRAM) | dontfrag();
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
@@ -526,6 +549,33 @@ static int datagram(struct sockaddr* addr) {
   int bad = sendto(fd, "ping", 4, 0, addr, size) != 4 || poll(&p, 1, 2000) != 1 ||
             recvfrom(fd, buf, sizeof buf, 0, (struct sockaddr*)&from, &len) != 4 ||
             memcmp(buf, "ping", 4) || len != size || memcmp(&from, addr, len);
+  if (!bad && addr->sa_family == AF_INET) {
+    const void* bad_ptrs[] = {(const void*)0x1000, (const void*)0x7fffff000000ULL};
+    for (size_t i = 0; i < 2 && !bad; ++i) {
+      errno = 0;
+      if (recvfrom(fd, (void*)bad_ptrs[i], 4, MSG_DONTWAIT, NULL, NULL) != -1 || errno != EAGAIN) bad = 1;
+      errno = 0;
+      if (sendto(fd, bad_ptrs[i], 4, 0, addr, size) != -1 || errno != EFAULT) bad = 1;
+      // Queue a datagram first so non-blocking recvfrom reaches copyout (XNU returns EAGAIN when empty).
+      if (sendto(fd, "ping", 4, 0, addr, size) != 4 || poll(&p, 1, 2000) != 1) bad = 1;
+      errno = 0;
+      if (recvfrom(fd, (void*)bad_ptrs[i], 4, MSG_DONTWAIT, NULL, NULL) != -1 || errno != EFAULT) bad = 1;
+      // Drain the queued packet if the failed recvfrom left it (MSG_PEEK isn't needed: EFAULT may consume or leave it).
+      (void)recvfrom(fd, buf, sizeof buf, MSG_DONTWAIT, NULL, NULL);
+    }
+    if (!bad && fcntl(fd, F_SETFL, O_NONBLOCK) == 0) {
+      for (size_t i = 0; i < 2 && !bad; ++i) {
+        errno = 0;
+        if (recvfrom(fd, (void*)bad_ptrs[i], 4, 0, NULL, NULL) != -1 || errno != EAGAIN) bad = 1;
+        if (sendto(fd, "ping", 4, 0, addr, size) != 4 || poll(&p, 1, 2000) != 1) bad = 1;
+        errno = 0;
+        if (recvfrom(fd, (void*)bad_ptrs[i], 4, 0, NULL, NULL) != -1 || errno != EFAULT) bad = 1;
+        (void)recvfrom(fd, buf, sizeof buf, 0, NULL, NULL);
+      }
+    } else if (!bad) {
+      bad = 1;
+    }
+  }
   printf("UDP family %u: %s\n", addr->sa_family, bad ? "failed" : "ok");
   close(fd);
   return bad;
