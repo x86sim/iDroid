@@ -12,6 +12,10 @@ package main
 // A package's job is its own, beside the system's: it cannot take the label of one of the
 // cache's other jobs, nor a Mach service one of them has. One that would is left out, with
 // a line saying why in the app's fwprep-job.log.
+//
+// A host app's own daemons (x86Sim's guest helper) come the same way, from
+// /private/var/idroid/LaunchDaemons, which the host fills before the boot: `fwprep job`
+// registers what is there every time, and takes out what is no longer there.
 
 import (
 	"bytes"
@@ -46,11 +50,25 @@ func isPackageJobKey(key string) bool {
 	return strings.HasPrefix(key, packageJobKey)
 }
 
-// packageJobs reads the jobs packages have installed, by their key in launchd's cache. A file that is not a job is reported and
-// left out.
-func packageJobs(root string) map[string]map[string]any {
+// Where jobs come from that are not the firmware's: their folder in the root, the prefix of
+// their keys in launchd's cache (a key under /System/Library/LaunchDaemons that no file of
+// the firmware has: launchd starts only those), and what the log calls one.
+type jobSource struct{ dir, key, what string }
+
+var (
+	packageJobSource = jobSource{filepath.Join("private", packageJobDir), packageJobKey, "package job"}
+	hostJobSource    = jobSource{"private/var/idroid/LaunchDaemons", "/System/Library/LaunchDaemons/dev.idroid.host.", "host job"}
+)
+
+func packageJobs(root string) map[string]map[string]any { return packageJobSource.jobs(root) }
+
+func syncPackageJobs(root string, enable bool) error { return packageJobSource.sync(root, enable) }
+
+// jobs reads the source's jobs, by their key in launchd's cache. A file that is not a job is
+// reported and left out.
+func (src jobSource) jobs(root string) map[string]map[string]any {
 	jobs := map[string]map[string]any{}
-	dir := filepath.Join(root, "private", packageJobDir)
+	dir := filepath.Join(root, src.dir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return jobs
@@ -62,10 +80,10 @@ func packageJobs(root string) map[string]map[string]any {
 		}
 		job, err := readPackageJob(filepath.Join(dir, name))
 		if err != nil {
-			fmt.Printf("package job %s left out: %v\n", name, err)
+			fmt.Printf("%s %s left out: %v\n", src.what, name, err)
 			continue
 		}
-		jobs[packageJobKey+name] = job
+		jobs[src.key+name] = job
 	}
 	return jobs
 }
@@ -106,9 +124,9 @@ func readPackageJob(path string) (map[string]any, error) {
 	return job, nil
 }
 
-// syncPackageJobs makes the package jobs of launchd's cache the ones packages have
-// installed (enable), or none. The cache is written only when that changes it.
-func syncPackageJobs(root string, enable bool) error {
+// sync makes the source's jobs in launchd's cache the ones in its folder (enable), or none.
+// The cache is written only when that changes it.
+func (src jobSource) sync(root string, enable bool) error {
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
 	if os.IsNotExist(err) {
@@ -117,14 +135,14 @@ func syncPackageJobs(root string, enable bool) error {
 	if err != nil {
 		return fmt.Errorf("read launchd.plist: %w", err)
 	}
-	// Before every boot, and on most systems there are no package jobs to add or remove:
-	// a cache without the keys' prefix has no package job. A binary property list stores
-	// a string as ASCII, or as UTF-16BE when a job's file name has non-ASCII characters.
+	// Before every boot, and on most systems there are no such jobs to add or remove: a
+	// cache without the keys' prefix has none. A binary property list stores a string as
+	// ASCII, or as UTF-16BE when a job's file name has non-ASCII characters.
 	var found map[string]map[string]any
 	if enable {
-		found = packageJobs(root)
+		found = src.jobs(root)
 	}
-	if len(found) == 0 && !bytes.Contains(raw, []byte(packageJobKey)) && !bytes.Contains(raw, utf16BE(packageJobKey)) {
+	if len(found) == 0 && !bytes.Contains(raw, []byte(src.key)) && !bytes.Contains(raw, utf16BE(src.key)) {
 		return nil
 	}
 	var doc map[string]any
@@ -139,7 +157,7 @@ func syncPackageJobs(root string, enable bool) error {
 	have := map[string]any{}
 	labels, services := map[string]string{}, map[string]string{}
 	for key, rawJob := range lds {
-		if isPackageJobKey(key) {
+		if strings.HasPrefix(key, src.key) {
 			have[key] = rawJob
 			continue
 		}
@@ -161,8 +179,9 @@ func syncPackageJobs(root string, enable bool) error {
 		for _, key := range keys {
 			job := found[key]
 			label := job["Label"].(string)
+			file := strings.TrimPrefix(key, src.key)
 			if owner, taken := labels[label]; taken {
-				fmt.Printf("package job %s left out: the label %s is %s's\n", packageJobFile(key), label, ownerOf(owner, label))
+				fmt.Printf("%s %s left out: the label %s is %s's\n", src.what, file, label, ownerOf(owner, label))
 				continue
 			}
 			conflict := ""
@@ -173,15 +192,15 @@ func syncPackageJobs(root string, enable bool) error {
 				}
 			}
 			if conflict != "" {
-				fmt.Printf("package job %s left out: %s\n", packageJobFile(key), conflict)
+				fmt.Printf("%s %s left out: %s\n", src.what, file, conflict)
 				continue
 			}
-			labels[label] = packageJobFile(key)
+			labels[label] = file
 			for service := range machServices(job) {
 				services[service] = label
 			}
 			want[key] = job
-			fmt.Printf("package job %s: %s\n", packageJobFile(key), label)
+			fmt.Printf("%s %s: %s\n", src.what, file, label)
 		}
 	}
 
@@ -210,10 +229,6 @@ func utf16BE(ascii string) []byte {
 		out = append(out, 0, ascii[i])
 	}
 	return out
-}
-
-func packageJobFile(key string) string {
-	return strings.TrimPrefix(key, packageJobKey)
 }
 
 func ownerOf(owner, label string) string {

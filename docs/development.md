@@ -125,6 +125,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--only PROG,…` | Trace only the named programs |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
 | `--system-env K=V` | Add an environment variable to every program, whatever `--only` names (the app passes the GPU's settings this way, so tracing a few programs leaves rendering alone) |
+| `--insert-library PATH` | Load a library into every program (`DYLD_INSERT_LIBRARIES`, up to 4) where it is in the root, along with those iDroid inserts into a few programs itself; a `DYLD_INSERT_LIBRARIES` from `--guest-env` replaces them all |
 | `--direct-lookup` | On macOS, check ordinary absolute paths in writable trees with one Linux `openat2` lookup refusing symlink traversal. The normal walker handles contention or a returned error. Only enable this when the launching process allows `openat2`. A successful `adb shell` test does not establish APK support. The app's syscall filter can kill the process before it can fall back. Set `IDROID_TEST_DIRECT_LOOKUP=1` to exercise this mode in pathtest on a supported host. |
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
