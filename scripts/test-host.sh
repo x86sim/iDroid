@@ -207,7 +207,7 @@ if [ -x "$CXX" ]; then
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
   for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net cellular commpage counter cred darwin device_id diskimage fileport hostlink \
-           identity iokit iosurface ipc kevent log memobj mig path proc rlimit sandbox scaler sem sensors shm signals \
+           identity iokit iosurface ipc jetsam kevent log memobj mig path proc rlimit sandbox scaler sem sensors shm signals \
            sysv_sem torch vm wifi; do
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
@@ -220,7 +220,7 @@ if [ -x "$CXX" ]; then
   }
   link_test locktest       tests/host/locktest.cpp "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o"
   link_test proclifecycle  -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/proclifecycle.cpp "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/sysv_sem.o"
-  link_test procsignaltest -Wl,--wrap=kill tests/host/procsignaltest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
+  link_test procsignaltest -Wl,--wrap=kill tests/host/procsignaltest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/jetsam.o"
   link_test lockreusetest  tests/host/lockreusetest.cpp "$OBJ/counter.o"
   link_test waittest       tests/host/waittest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test rlimittest     tests/host/rlimittest.cpp "$OBJ/rlimit.o"
