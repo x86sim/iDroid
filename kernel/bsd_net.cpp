@@ -4287,9 +4287,50 @@ Sys necp_open() {
   return Sys::ok(static_cast<uint64_t>(fd));
 }
 
+// Fixed RFC 4122 UUID for en0's SystemConfig/DNSAgent resolver config netagent.
+constexpr uint8_t kDnsAgentUuid[16] = {
+    0x69, 0x64, 0x72, 0x6f, 0x69, 0x64, 0x44, 0x4e,
+    0x93, 0x41, 0x67, 0x65, 0x6e, 0x74, 0x00, 0x01,
+};
+
+// Serializes the nw_resolver_config plist carried by en0's SystemConfig/DNSAgent netagent
+// (Class=0 default, Protocol=0 plain DNS, InterfaceName=en0, NameServers=[...]).
+size_t format_dns_agent_plist(char* out, size_t cap) {
+  uint32_t addrs[4] = {};
+  size_t n = read_host_dns4_list(addrs);
+  size_t pos = 0;
+  auto append = [&](const char* s) {
+    if (pos >= cap) return;
+    int w = snprintf(out + pos, cap - pos, "%s", s);
+    if (w > 0) pos += std::min(static_cast<size_t>(w), cap - pos - 1);
+  };
+  append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+         "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+         "<plist version=\"1.0\"><dict>"
+         "<key>Class</key><integer>0</integer>"
+         "<key>Protocol</key><integer>0</integer>"
+         "<key>InterfaceName</key><string>en0</string>"
+         "<key>NameServers</key><array>");
+  if (n == 0) {
+    append("<string>127.0.0.1</string>");
+  } else {
+    for (size_t i = 0; i < n; ++i) {
+      char ip[INET_ADDRSTRLEN];
+      if (!inet_ntop(AF_INET, &addrs[i], ip, sizeof ip)) continue;
+      append("<string>");
+      append(ip);
+      append("</string>");
+    }
+  }
+  append("</array></dict></plist>");
+  return pos;
+}
+
 // A client's result in XNU's order (necp_update_client_result): its flags, its id, the
-// policy result, then, with a route, the interface it routes through, the effective MTU and
-// that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
+// policy result, then, with a route, the interface it routes through, the effective MTU,
+// en0's DNS config netagent, and that interface again, as its generation and index.
+// TLVs have a one-byte type and a 32-bit length.
 size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out) {
   size_t n = 0;
   auto put = [&](uint8_t type, const void* value, uint32_t length) {
@@ -4305,12 +4346,19 @@ size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out
   if (up) {
     put32(5, kInterfaceIndex);  // INTERFACE_INDEX
     put32(10, 1500);            // EFFECTIVE_MTU
+    struct {
+      uint32_t generation;
+      uint8_t uuid[16];
+    } agent{generation, {}};
+    static_assert(sizeof(agent) == 20);
+    memcpy(agent.uuid, kDnsAgentUuid, sizeof kDnsAgentUuid);
+    put(6, &agent, sizeof agent);                             // NECP_CLIENT_RESULT_NETAGENT
     const uint32_t iface[2] = {generation, kInterfaceIndex};  // INTERFACE: generation, index
     put(8, iface, sizeof iface);
   }
   return n;
 }
-constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
+constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 4 * 5 + 4 + 4 + 20 + 8;
 
 // The process a client's parameters delegate it to: NECP_CLIENT_PARAMETER_DELEGATED_UPID, its
 // unique id. 0: none. A value shorter than the id is not one, as in XNU.
@@ -4391,6 +4439,42 @@ Sys necp_action(const uint64_t* a) {
   size_t size = a[5];
   if (id_addr && id_len && !vm::range_in_guest(id_addr, id_len)) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(buf_addr, size)) return Sys::fail(d::EFAULT_);
+  if (a[1] == 8) {  // COPY_AGENT (struct netagent, XNU bsd/net/network_agent.h)
+    struct NetAgentHeader {
+      uint8_t uuid[16];
+      char domain[32];
+      char type[32];
+      char desc[128];
+      uint32_t flags;
+      uint32_t data_size;
+    };
+    static_assert(sizeof(NetAgentHeader) == 216);
+    if (!id_addr || id_len != 16 || !buf_addr || !size) return Sys::fail(d::EINVAL_);
+    uint8_t req_uuid[16] = {};
+    if (!copy_in(req_uuid, id_addr, sizeof req_uuid)) return Sys::fail(d::EFAULT_);
+    auto& state = *owner->state;
+    if (!state.nclients || g_route_source < 0) refresh_route();
+    bool up = false;
+    {
+      shm::Hold hold(state.lock);
+      up = state.route.routed();
+    }
+    if (!up || memcmp(req_uuid, kDnsAgentUuid, sizeof kDnsAgentUuid) != 0) return Sys::fail(d::ENOENT_);
+    char plist[640];
+    const size_t data_len = format_dns_agent_plist(plist, sizeof plist);
+    const size_t total = sizeof(NetAgentHeader) + data_len;
+    if (size < total) return Sys::fail(d::EINVAL_);
+    NetAgentHeader hdr{};
+    memcpy(hdr.uuid, kDnsAgentUuid, sizeof kDnsAgentUuid);
+    snprintf(hdr.domain, sizeof hdr.domain, "SystemConfig");
+    snprintf(hdr.type, sizeof hdr.type, "DNSAgent");
+    snprintf(hdr.desc, sizeof hdr.desc, "DNS Agent");
+    hdr.flags = 0x3u;  // NETAGENT_FLAG_REGISTERED | NETAGENT_FLAG_ACTIVE
+    hdr.data_size = static_cast<uint32_t>(data_len);
+    if (!copy_out(buf_addr, &hdr, sizeof hdr) || !copy_out(buf_addr + sizeof hdr, plist, data_len))
+      return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
   if (a[1] == 9) {  // COPY_INTERFACE
     // struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
     // type is the functional type (IFRTYPE_FUNCTIONAL_*: 1 loopback, 3 Wi-Fi).
@@ -5238,12 +5322,27 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       Address addr;
       ssize_t r;
       if (recv) {
+        if (a[2] && !vm::range_in_guest(a[1], a[2])) {
+          if (!is_icmp_v4_fd(fd)) {
+            bool nonblock = (message_flags(a[3]) & MSG_DONTWAIT) != 0;
+            if (!nonblock) {
+              int fl = fcntl(fd, F_GETFL);
+              nonblock = fl >= 0 && (fl & O_NONBLOCK) != 0;
+            }
+            if (nonblock) {
+              char probe;
+              ssize_t pr = recvfrom(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT, nullptr, nullptr);
+              if (pr < 0) {
+                *out = host(pr);
+                return true;
+              }
+            }
+          }
+          *out = Sys::fail(d::EFAULT_);
+          return true;
+        }
         if (is_icmp_v4_fd(fd)) {
           if (a[2] > 65536) { *out = Sys::fail(d::EINVAL_); return true; }
-          if (a[2] && !vm::range_in_guest(a[1], a[2])) {
-            *out = Sys::fail(d::EFAULT_);
-            return true;
-          }
           std::vector<uint8_t> flat(a[2]);
           sockaddr_storage icmp_peer{};
           socklen_t icmp_peer_len = 0;
@@ -5325,6 +5424,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
                                 a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0);
         }
         *out = host(sr);
+        return true;
+      }
+      if (!e && a[2] && !vm::range_in_guest(a[1], a[2])) {
+        *out = Sys::fail(d::EFAULT_);
         return true;
       }
       if (!e && is_icmp_v6_fd(fd) && a[2] >= 8) {

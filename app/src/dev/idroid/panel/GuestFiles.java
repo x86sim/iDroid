@@ -46,12 +46,13 @@ final class GuestFiles {
 
     private GuestFiles() { }
 
-    static void install(Context c, File root, boolean enableCamera, boolean enableSileo, boolean islandFill) {
+    static void install(Context c, File root, boolean enableCamera, boolean enableSileo,
+            boolean islandFill, boolean lockScreen) {
         Device device = Device.current(c);
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
-            daemonJobs(c, root, false, null);
+            daemonJobs(c, root, false, null, null);
             timeZone(root, device);
             registry(c, root);
             return;
@@ -59,12 +60,13 @@ final class GuestFiles {
         if (device.tvos()) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
-            timeZone(root, device);
         }
         if (!device.ios()) {  // the daemons and the driver are built for iOS
+            // The watch also starts with a UTC Data volume, even alongside a local-time phone.
+            timeZone(root, device);
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
-            daemonJobs(c, root, false, null);
+            daemonJobs(c, root, false, null, null);
             registry(c, root);
             return;
         }
@@ -79,12 +81,14 @@ final class GuestFiles {
             Log.w(TAG, "CarPlay disabled for this boot: the display encoder could not be installed");
             CarPlay.stop();
         }
+        if (device == Device.PHONE) cellular(c, root);
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
         // boot without it (off, or a safe boot) runs none of them.
         boolean jobsReady = daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root),
-                device == Device.PHONE ? (islandFill ? "yes" : "no") : null);
+                device == Device.PHONE ? (islandFill ? "yes" : "no") : null,
+                device == Device.PHONE ? (lockScreen ? "yes" : "no") : null);
         if (!jobsReady && CarPlay.enabled(c)) {
             Log.w(TAG, "CarPlay disabled for this boot: the guest services could not be prepared");
             CarPlay.stop();
@@ -205,7 +209,7 @@ final class GuestFiles {
         File extractLog = new File(home, "fwprep-cryptex.log");
         try {
             cryptexesDir.mkdirs();
-            Process p = new ProcessBuilder(fwprep.getPath(), "extract", dmg.getPath(), staging.getPath())
+            Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "extract", dmg.getPath(), staging.getPath()))
                     .redirectErrorStream(true)
                     .redirectOutput(extractLog)
                     .start();
@@ -331,8 +335,8 @@ final class GuestFiles {
                 || !inventory.isFile()) {
             return null;
         }
-        ProcessBuilder camera = new ProcessBuilder(fwprep.getPath(), "camera", root.getPath(),
-                provider.getPath(), inventory.getPath());
+        ProcessBuilder camera = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "camera", root.getPath(),
+                provider.getPath(), inventory.getPath()));
         if (microphone) camera.command().add("-microphone");
         return camera;
     }
@@ -419,6 +423,7 @@ final class GuestFiles {
         java.util.List<String> cmd = new java.util.ArrayList<>(
                 Arrays.asList(fwprep.getPath(), "registry", "-root", root.getPath()));
         if (tree.exists()) cmd.add(tree.getPath());
+        Pin.wrap(cmd);  // S20: off the M5 cores (#1961)
         try {
             Process p = new ProcessBuilder(cmd)
                     .redirectErrorStream(true)
@@ -467,7 +472,7 @@ final class GuestFiles {
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
      */
-    private static boolean daemonJobs(Context c, File root, boolean packages, String islandFill) {
+    private static boolean daemonJobs(Context c, File root, boolean packages, String islandFill, String lockScreen) {
         if (!new File(root, "System/Library/xpc/launchd.plist").exists()
                 && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return false;
         try {
@@ -480,10 +485,17 @@ final class GuestFiles {
                     java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
             if (packages) command.add("-packages");
             if (CarPlay.enabled(c)) command.add("-carplay");
+            if (Device.current(c) == Device.PHONE && Device.WATCH.installed(c))
+                command.add("-watch-companion");
             if (islandFill != null) {
                 command.add("-island-fill");
                 command.add(islandFill);
             }
+            if (lockScreen != null) {
+                command.add("-lockscreen");
+                command.add(lockScreen);
+            }
+            Pin.wrap(command);  // S20: off the M5 cores (#1961)
             Process p = new ProcessBuilder(command)
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
@@ -541,6 +553,28 @@ final class GuestFiles {
      */
     static int copy(Context c, String prefix, File to) {
         return copy(c, prefix, to, false);
+    }
+
+    static boolean stopwatch(Context c, Device device, File root) {
+        if (device != Device.PHONE && device != Device.WATCH) return false;
+        String prefix = device == Device.PHONE ? "native-clock-phone/" : "native-clock-watch/";
+        try (java.io.InputStream ignored = c.getAssets().open(prefix + "idroid-stopwatch.dylib")) {
+            return copyCached(c, "assets/" + prefix, new File(root, "usr/libexec")) > 0;
+        } catch (IOException missing) {
+            return false;
+        }
+    }
+
+    /** The daemon that shows the phone's SIM cards in the status bar, while that is turned on (CellularLink). */
+    private static void cellular(Context c, File root) {
+        boolean on = CellularLink.optedIn(c);
+        File daemon = new File(root, "usr/libexec/idroid-cellular");
+        // SpringBoard keeps what the daemon published, and would show it again before there is
+        // anything newer, or for good once the daemon is gone.
+        if (on || daemon.exists())
+            new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
+        if (on) copyCached(c, "assets/cellular/", daemon.getParentFile());
+        else daemon.delete();
     }
 
     /** Same as {@link #copy(Context, String, File)} with a persistent fingerprint stamp for stable destinations. */

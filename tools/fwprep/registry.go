@@ -134,8 +134,8 @@ func parseDT(b []byte) (*dtNode, error) {
 func im4pPayload(b []byte) ([]byte, error) {
 	// SEQUENCE { IA5String "IM4P", IA5String type, IA5String description, OCTET STRING
 	// payload, [SEQUENCE { INTEGER algorithm, INTEGER size }] }
-	header := func(p int) (tag byte, start, end int, err error) {
-		if p+2 > len(b) {
+	header := func(p, limit int) (tag byte, start, end int, err error) {
+		if p < 0 || p > limit || limit-p < 2 {
 			return 0, 0, 0, fmt.Errorf("short IM4P")
 		}
 		tag = b[p]
@@ -143,7 +143,7 @@ func im4pPayload(b []byte) ([]byte, error) {
 		start = p + 2
 		if l&0x80 != 0 {
 			n := l & 0x7F
-			if n > 4 || start+n > len(b) {
+			if n == 0 || n > 4 || n > limit-start {
 				return 0, 0, 0, fmt.Errorf("bad IM4P length")
 			}
 			l = 0
@@ -152,19 +152,19 @@ func im4pPayload(b []byte) ([]byte, error) {
 			}
 			start += n
 		}
-		if start+l > len(b) {
+		if l < 0 || l > limit-start {
 			return 0, 0, 0, fmt.Errorf("short IM4P")
 		}
 		return tag, start, start + l, nil
 	}
-	tag, p, end, err := header(0)
+	tag, p, end, err := header(0, len(b))
 	if err != nil || tag != 0x30 {
 		return nil, fmt.Errorf("not an IM4P")
 	}
 	var fields [][]byte
 	var tags []byte
 	for p < end {
-		t, s, e, err := header(p)
+		t, s, e, err := header(p, end)
 		if err != nil {
 			return nil, err
 		}
@@ -566,8 +566,10 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	}
 	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
-	// The motion sensors: the phone's (a watch's are not fed by anything yet).
-	if !watch && !tv && !homeView {
+	// The watch panel feeds the raw accelerometer without locationd.
+	if watch {
+		services = append(services, accelerometerService(id))
+	} else if !tv && !homeView {
 		services = append(services, stylusService(id))
 		services = append(services, motionServices(id)...)
 		services = append(services, ringerService(id), keyboardService(id), gamepadService(id), mouseService(id), lightService(id))
@@ -876,10 +878,14 @@ func stylusService(id *ids) *regNode {
 	})
 }
 
+func accelerometerService(id *ids) *regNode {
+	return hidService(id, "accel", "Accelerometer", 0xFF00, 0x03, nil)
+}
+
 func motionServices(id *ids) []*regNode {
 	fastPath := vDict{
 		{"IOCFPlugInTypes", vDict{{"0B842ADD-C395-4352-95F6-6585EB515623", vStr("IOHIDFamily.kext/PlugIns/IOHIDLib.plugin")}}}}
-	return []*regNode{hidService(id, "accel", "Accelerometer", 0xFF00, 0x03, nil),
+	return []*regNode{accelerometerService(id),
 		hidService(id, "gyro", "Gyro", 0xFF00, 0x09, nil),
 		hidService(id, "compass", "Compass", 0xFF00, 0x0A, nil),
 		hidService(id, "compassmotion", "Compass Device Motion", 0xFF0C, 0x04, fastPath),
@@ -1075,10 +1081,10 @@ const registryVersion = "21\n"
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
 // where an older fwprep installed them).
-const watchRegistryVersion = "3.7\n"
+const watchRegistryVersion = "3.9\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-12\n"
+const macRegistryVersion = "mac-13\n"
 
 // And of an iPad's tree.
 const padRegistryVersion = "pad-12\n"

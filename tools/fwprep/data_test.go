@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -841,6 +842,30 @@ func TestJobCmdIslandFill(t *testing.T) {
 	if doc["SBDontLockEver"] != true || doc[islandFillKey] != true {
 		t.Fatalf("jobCmd yes mismatch: %#v", doc)
 	}
+
+	// -lockscreen yes clears SBDontLockEver and keeps the island key; no restores it.
+	if err := jobCmd([]string{"-root", root, "-island-fill", "yes", "-lockscreen", "yes"}); err != nil {
+		t.Fatalf("jobCmd lockscreen yes: %v", err)
+	}
+	doc, _ = readSpringBoardPlist(t, path)
+	if _, ok := doc["SBDontLockEver"]; ok || doc[islandFillKey] != true {
+		t.Fatalf("jobCmd lockscreen yes mismatch: %#v", doc)
+	}
+	if err := jobCmd([]string{"-root", root, "-island-fill", "yes", "-lockscreen", "no"}); err != nil {
+		t.Fatalf("jobCmd lockscreen no: %v", err)
+	}
+	doc, _ = readSpringBoardPlist(t, path)
+	if doc["SBDontLockEver"] != true || doc[islandFillKey] != true {
+		t.Fatalf("jobCmd lockscreen no mismatch: %#v", doc)
+	}
+	// -lockscreen alone leaves the island key as it is.
+	if err := jobCmd([]string{"-root", root, "-lockscreen", "yes"}); err != nil {
+		t.Fatalf("jobCmd lockscreen only: %v", err)
+	}
+	doc, _ = readSpringBoardPlist(t, path)
+	if _, ok := doc["SBDontLockEver"]; ok || doc[islandFillKey] != true {
+		t.Fatalf("jobCmd lockscreen only mismatch: %#v", doc)
+	}
 }
 
 func TestSyncSpringBoardIslandFillPreservesGuestXattrs(t *testing.T) {
@@ -887,6 +912,152 @@ func TestSyncSpringBoardIslandFillPreservesGuestXattrs(t *testing.T) {
 	}
 }
 
+func testDiskHeader() []byte {
+	return append(make([]byte, 32), "NXSB"...)
+}
+
+func TestMakeDiskRetryAfterTruncateFailure(t *testing.T) {
+	// Limit only the child. The parent retries against the same disks directory.
+	if root := os.Getenv("FWPREP_TRUNCATE_TEST_ROOT"); root != "" {
+		if err := unix.Setrlimit(unix.RLIMIT_FSIZE, &unix.Rlimit{Cur: 4096, Max: 4096}); err != nil {
+			t.Fatal(err)
+		}
+		if err := makeDisk(root, ""); !errors.Is(err, unix.EFBIG) {
+			t.Fatalf("makeDisk returned %v, want EFBIG", err)
+		}
+		return
+	}
+
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMakeDiskRetryAfterTruncateFailure$")
+	cmd.Env = append(os.Environ(), "FWPREP_TRUNCATE_TEST_ROOT="+root)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("limited makeDisk: %v: %s", err, out)
+	}
+	image := filepath.Join(base, "disks", "disk0s1")
+	if _, err := os.Lstat(image); !os.IsNotExist(err) {
+		t.Errorf("expected no image after failed truncate, got %v", err)
+	}
+
+	ikernel := filepath.Join(base, "ikernel")
+	const formatter = "#!/bin/sh\nprintf NXSB | dd of=disks/disk0s1 bs=1 seek=32 conv=notrunc\n"
+	if err := os.WriteFile(ikernel, []byte(formatter), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeDisk(root, ikernel); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if err := checkDiskHeader(image); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMakeDiskExistingImage(t *testing.T) {
+	const formatter = "#!/bin/sh\n: > invoked\nprintf NXSB | dd of=disks/disk0s1 bs=1 seek=32 conv=notrunc\n"
+	for _, tc := range []struct {
+		name  string
+		data  []byte
+		size  int64
+		valid bool
+	}{
+		{"interrupted after truncate", nil, 128 << 30, false},
+		{"empty", nil, 0, false},
+		{"short", []byte("NXSB"), 4, false},
+		{"wrong magic", append(make([]byte, 32), "keep"...), 4096, false},
+		{"formatted", testDiskHeader(), 4096, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			image := filepath.Join(base, "disks", "disk0s1")
+			if err := os.Mkdir(filepath.Dir(image), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(image, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(image, tc.size); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ikernel := filepath.Join(base, "ikernel")
+			if err := os.WriteFile(ikernel, []byte(formatter), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := makeDisk(filepath.Join(base, "root"), ikernel); err != nil {
+				t.Fatalf("makeDisk: %v", err)
+			}
+			_, invokedErr := os.Stat(filepath.Join(base, "invoked"))
+			if tc.valid {
+				if !os.IsNotExist(invokedErr) {
+					t.Errorf("unexpected formatter invocation: %v", invokedErr)
+				}
+				after, err := os.Stat(image)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !os.SameFile(before, after) || after.Size() != tc.size || !after.ModTime().Equal(before.ModTime()) {
+					t.Error("existing formatted disk replaced or modified")
+				}
+				f, err := os.Open(image)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				got := make([]byte, len(tc.data))
+				if _, err := f.ReadAt(got, 0); err != nil || !bytes.Equal(got, tc.data) {
+					t.Errorf("disk contents changed: %x, %v", got, err)
+				}
+				return
+			}
+			if invokedErr != nil {
+				t.Errorf("expected formatter invocation to recreate invalid image: %v", invokedErr)
+			}
+			after, err := os.Stat(image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Size() != 128<<30 {
+				t.Errorf("recreated disk size = %d, want %d", after.Size(), int64(128<<30))
+			}
+			if err := checkDiskHeader(image); err != nil {
+				t.Errorf("recreated disk header invalid: %v", err)
+			}
+		})
+	}
+
+	t.Run("non-regular rejected", func(t *testing.T) {
+		base := t.TempDir()
+		target := filepath.Join(base, "outside")
+		if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		image := filepath.Join(base, "disks", "disk0s1")
+		if err := os.Mkdir(filepath.Dir(image), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, image); err != nil {
+			t.Fatal(err)
+		}
+		ikernel := filepath.Join(base, "ikernel")
+		if err := os.WriteFile(ikernel, []byte(formatter), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := makeDisk(filepath.Join(base, "root"), ikernel); err == nil {
+			t.Fatal("expected error for symlink disk0s1, got nil")
+		}
+		if _, err := os.Stat(filepath.Join(base, "invoked")); !os.IsNotExist(err) {
+			t.Errorf("unexpected formatter invocation: %v", err)
+		}
+		if got, err := os.ReadFile(target); err != nil || string(got) != "keep" {
+			t.Errorf("symlink target modified: %q, %v", got, err)
+		}
+	})
+}
+
 func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "root")
@@ -894,8 +1065,7 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 	if err := os.MkdirAll(disks, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Existing non-empty disk0s1 lets makeDisk return without invoking ikernel.
-	if err := os.WriteFile(filepath.Join(disks, "disk0s1"), []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(disks, "disk0s1"), testDiskHeader(), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sysDir := filepath.Join(root, "System/Library/CoreServices")
@@ -1116,7 +1286,7 @@ func TestPrepareDataMalformedManagedGlobalPrefs(t *testing.T) {
 		if err := os.MkdirAll(disks, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(disks, "disk0s1"), []byte{1}, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(disks, "disk0s1"), testDiskHeader(), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		sysVer := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
@@ -1275,5 +1445,60 @@ func TestRecordingCodecKeepsGuestMetadata(t *testing.T) {
 	}
 	if st, err := f.Stat(); err != nil || st.Mode().Perm() != 0600 {
 		t.Errorf("host mode changed: %v, %v", st, err)
+	}
+}
+
+func TestWatchRestore(t *testing.T) {
+	root := t.TempDir()
+	prefs := filepath.Join(root, "private/var/mobile/Library/Preferences")
+	info := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+	dst := filepath.Join(prefs, "com.apple.pairedsync.plist")
+	for _, dir := range []string{prefs, filepath.Dir(info)} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		product                string
+		standalone, done, want bool
+	}{
+		{"iPhone OS", true, true, false}, {"Watch OS", false, true, false}, {"Watch OS", true, false, false}, {"Watch OS", true, true, true},
+	} {
+		if err := writePlist(info, map[string]any{"ProductName": tc.product}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(filepath.Join(prefs, "com.apple.nanobuddy.plist"), map[string]any{"ForceNoBuddy": tc.standalone, "SetupDone": tc.done}); err != nil {
+			t.Fatal(err)
+		}
+		if err := seedWatchRestore(root); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(dst)
+		if !tc.want {
+			if !os.IsNotExist(err) {
+				t.Fatalf("%+v created sync state", tc)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var domain map[string]map[string]any
+		if _, err := plist.Unmarshal(raw, &domain); err != nil {
+			t.Fatal(err)
+		}
+		state := domain["PSYWatchSyncState"]
+		if state["syncProgressState"] != uint64(3) || state["globalProgress"] != float64(1) {
+			t.Fatalf("state=%#v", domain)
+		}
+	}
+	if err := os.WriteFile(dst, []byte("existing state"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedWatchRestore(root); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(dst); err != nil || string(data) != "existing state" {
+		t.Fatal("overwrote sync state")
 	}
 }

@@ -534,6 +534,7 @@ trap::Sys memorystatus_set_priority(int32_t pid, int32_t priority, uint64_t user
 trap::Sys memorystatus_set_limit(int32_t pid, int32_t mb);
 // setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG or 0): RunningBoard's backgrounding.
 trap::Sys darwin_background(int32_t pid, bool bg);
+trap::Sys pid_suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
 
