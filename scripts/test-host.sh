@@ -218,7 +218,7 @@ if [ -x "$CXX" ]; then
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -static -Wl,--gc-sections "$@" -o "build/host/$out"
   }
-  link_test locktest       tests/host/locktest.cpp "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o"
+  link_test locktest       tests/host/locktest.cpp "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o" "$OBJ/jetsam.o"
   link_test proclifecycle  -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/proclifecycle.cpp "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/sysv_sem.o" "$OBJ/jetsam.o"
   link_test procsignaltest -Wl,--wrap=kill tests/host/procsignaltest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/jetsam.o"
   link_test lockreusetest  tests/host/lockreusetest.cpp "$OBJ/counter.o"
@@ -303,9 +303,9 @@ if [ -x "$CXX" ]; then
   link_test threadinfotest tests/host/threadinfotest.cpp "$OBJ/mig.o" "$OBJ/signals.o"
   link_test shmtest        tests/host/shmtest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test inocachetest   -Wl,--wrap=setxattr -Wl,--wrap=getxattr tests/host/inocachetest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o"
-  link_test procpathtest   tests/host/procpathtest.cpp "$OBJ/proc.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
-  link_test fchmodexttest  tests/host/fchmodexttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
-  link_test semopentest    tests/host/semopentest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test procpathtest   tests/host/procpathtest.cpp "$OBJ/proc.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o" "$OBJ/jetsam.o"
+  link_test fchmodexttest  tests/host/fchmodexttest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o" "$OBJ/jetsam.o"
+  link_test semopentest    tests/host/semopentest.cpp "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o" "$OBJ/jetsam.o"
   link_test displayrefreshtest tests/host/displayrefreshtest.cpp
   link_test displaygatetest tests/host/displaygatetest.cpp
   link_test displayeventstest tests/host/displayeventstest.cpp
@@ -319,15 +319,15 @@ if [ -x "$CXX" ]; then
     tests/host/displayreleasetest.c -o build/host/displayreleasetest
   link_test scalertransfertest tests/host/scalertransfertest.cpp "$OBJ/scaler.o"
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
-  link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
+  link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o" "$OBJ/jetsam.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
-  link_test diskimagetest  -Wl,--wrap=opendir tests/host/diskimagetest.cpp "$OBJ/diskimage.o" "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
-  link_test dirstatstest   tests/host/dirstatstest.cpp "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test diskimagetest  -Wl,--wrap=opendir tests/host/diskimagetest.cpp "$OBJ/diskimage.o" "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o" "$OBJ/jetsam.o"
+  link_test dirstatstest   tests/host/dirstatstest.cpp "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o" "$OBJ/jetsam.o"
   link_test methodreplytest tests/host/methodreplytest.cpp
   link_test mmaptailtest tests/host/mmaptailtest.cpp
   link_test workqueue_pending tests/host/workqueue_pending.cpp
   link_test sandboxtest    tests/host/sandboxtest.cpp
-  link_test owncontainertest tests/host/owncontainertest.cpp "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test owncontainertest tests/host/owncontainertest.cpp "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o" "$OBJ/jetsam.o"
   link_test keventactivetest tests/host/keventactivetest.cpp
   link_test fseventsidtest tests/host/fseventsidtest.cpp
   link_test qosnicetest    tests/host/qosnicetest.cpp
