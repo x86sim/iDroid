@@ -28,10 +28,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  2 files changed, 289 insertions(+), 16 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index afaa7fc52f6665e7f67fd802d9b931813c20419a..49f8b15e70337443fb0c13e3e028b3b107f551a3 100644
+index e173438a12aaa105fb027098bdc2b75de933e14f..8244beea8ea0164852456181789ae8999057f276 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -2645,7 +2645,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2784,7 +2784,9 @@ impl<P: Platform> GraphicsDecoder<P> {
          // Its records go at its commit where the platform may hold it, or a buffer before it on
          // its queue, for a buffer of another queue on the GPU ([`Line`]); else at its scheduling,
          // where they did not go at its take.
@@ -42,7 +42,7 @@ index afaa7fc52f6665e7f67fd802d9b931813c20419a..49f8b15e70337443fb0c13e3e028b3b1
          let order_hold = waits_for_order.then(|| line.ordered_hold());
          let noted = scheduled.clone().map(|s| (submitted.clone(), s));
          let unposted = scheduled.clone().filter(|s| !s.is_posted());
-@@ -2713,6 +2715,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2857,6 +2859,9 @@ impl<P: Platform> GraphicsDecoder<P> {
              // through textures over laid-out caches or their wide homes, the shapes it saw
              // written, and the blocks whose caches' buffers it named objects over told first.
              Some(mut uses) => {
@@ -53,10 +53,10 @@ index afaa7fc52f6665e7f67fd802d9b931813c20419a..49f8b15e70337443fb0c13e3e028b3b1
                  uses.saw_shapes_written(self.shapes_written.borrow_mut().drain(..));
                  uses.saw_named(self.shapes_named.borrow_mut().drain(..));
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a4558aaab42 100644
+index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb5d51b924 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-@@ -3753,7 +3753,9 @@ pub(crate) struct SurfaceCaches<P: Platform> {
+@@ -3974,7 +3974,9 @@ pub(crate) struct SurfaceCaches<P: Platform> {
      /// yet made, each still counted among its blocks' users, and among those that may write
      /// them, until the last of those copies is ([`Self::leave`]): a copy behind one, made first
      /// on the transfer queue, would wait there for its end, and so for a copy committed behind
@@ -67,7 +67,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
      parked: Vec<Parked>,
      /// The deferred copy being made ([`Self::make_deferred`]): its event and number, for the
      /// command buffer its copy commits, if any, to signal ([`Self::fill`], [`Self::write_back`]).
-@@ -4081,13 +4083,20 @@ pub(crate) struct Count {
+@@ -4310,13 +4312,20 @@ pub(crate) struct Count {
      writes: bool,
  }
  
@@ -90,7 +90,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
  }
  
  /// A copy out of a block's cache, made on the caches ([`Caches::after_writers`]).
-@@ -7657,11 +7666,12 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -8062,11 +8071,12 @@ impl<P: Platform> SurfaceCaches<P> {
      }
  
      /// The command buffer whose counts are `counts`, committed, is finished: it leaves them where
@@ -108,7 +108,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
              self.unhold(counts);
              return;
          }
-@@ -7673,6 +7683,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -8078,6 +8088,7 @@ impl<P: Platform> SurfaceCaches<P> {
          self.parked.push(Parked {
              counts: counts.to_vec(),
              follows: follows.to_vec(),
@@ -116,7 +116,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
          });
      }
  
-@@ -7683,15 +7694,32 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -8088,15 +8099,32 @@ impl<P: Platform> SurfaceCaches<P> {
  
      /// The command buffer whose counts are `counts` leaves them, and the copies of their caches
      /// that waited for it alone are made ([`Self::run_deferred`]); then so does each parked
@@ -151,7 +151,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
      /// `counts` leave their blocks' users ([`Self::forget`]), and the copies of their caches that
      /// waited for them alone are made ([`Self::run_deferred`]).
      fn let_go_of(&mut self, counts: &[Count]) {
-@@ -9552,6 +9580,9 @@ impl Unlocked {
+@@ -10034,6 +10062,9 @@ impl Unlocked {
  ///   ([`SurfaceCaches::parked`]). The copies are committed on one queue, the transfer queue, in
  ///   the order they are made, and one made behind such a buffer would wait there for its end,
  ///   which waits for the copy it follows, committed behind it on that queue: neither would run.
@@ -161,7 +161,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
  ///
  /// So a copy comes before or after each such buffer's whole use, as under one lock, and the
  /// queues' end events order it on the GPU after the buffers committed before it
-@@ -10404,6 +10435,8 @@ pub(crate) struct Uses<P: Platform> {
+@@ -10948,6 +10979,8 @@ pub(crate) struct Uses<P: Platform> {
      video: bool,
      /// What it waits for on the GPU of other queues' buffers ([`Self::waits_on`]).
      holds: Vec<(u64, Arc<Marks>, u64)>,
@@ -170,7 +170,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
      /// The blocks whose pages its encodes read, their caches' fills not made at its begin
      /// ([`Self::pages_read`]).
      pages: Vec<u64>,
-@@ -10426,6 +10459,45 @@ impl<P: Platform> Uses<P> {
+@@ -10970,6 +11003,45 @@ impl<P: Platform> Uses<P> {
          self.holds.extend(holds);
      }
  
@@ -216,7 +216,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
      /// The command buffer's walk saw `blocks` written through textures over their caches or
      /// their wide homes, and copied each write into the other side ([`Caches::reconcile`]).
      pub(crate) fn saw_written(&mut self, blocks: impl IntoIterator<Item = u64>) {
-@@ -10493,6 +10565,10 @@ fn by_block<'u>(
+@@ -11037,6 +11109,10 @@ fn by_block<'u>(
      out
  }
  
@@ -227,7 +227,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
  /// The transfer queue's command buffers, committed with the caches' lock let go of: each one a
  /// copy encodes whole under the lock is owed its commit ([`SurfaceCaches::owed_commits`]), handed
  /// here in the order encoded as the lock is let go of ([`Locked`]), and committed then, in that
-@@ -11959,12 +12035,27 @@ impl<P: Platform> Caches<P> {
+@@ -12594,12 +12670,27 @@ impl<P: Platform> Caches<P> {
          self.lock().set_deferred_carries();
      }
  
@@ -256,7 +256,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
              state.wait(&self.moved);
          }
      }
-@@ -12282,6 +12373,7 @@ impl<P: Platform> Caches<P> {
+@@ -12928,6 +13019,7 @@ impl<P: Platform> Caches<P> {
              over: Vec::new(),
              video,
              holds: Vec::new(),
@@ -264,7 +264,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
              pages: Vec::new(),
          };
          let mut waits = reached;
-@@ -12460,7 +12552,11 @@ impl<P: Platform> Caches<P> {
+@@ -13106,7 +13198,11 @@ impl<P: Platform> Caches<P> {
          for (drawn, memory) in undrawn {
              drawn.unwritten(&*memory);
          }
@@ -277,7 +277,7 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
          if done.is_ok() {
              self.make_memory(buffers, MemoryFor::EarlyCopy);
          }
-@@ -12482,8 +12578,9 @@ impl<P: Platform> Caches<P> {
+@@ -13129,8 +13225,9 @@ impl<P: Platform> Caches<P> {
          // The read-back queue runs its copies in order, so one behind a buffer that waits for a
          // deferred copy not yet made would hold every copy after it there, one of which that
          // deferred copy may wait for: such a buffer's write is copied out by the download that
@@ -289,16 +289,16 @@ index 2f9f08c7474a97a79056b83e727e71bbd8dc6176..15097e8835897ae4942bc9ff571b6a45
          if done.is_ok()
              && early
              && let Err(raise) = refusing(|| state.early_copies(device, queue, on, &uses.blocks))
-@@ -12495,7 +12592,7 @@ impl<P: Platform> Caches<P> {
+@@ -13142,7 +13239,7 @@ impl<P: Platform> Caches<P> {
              );
          }
          if done.is_ok() {
 -            state.leave(&uses.blocks, &uses.follows);
 +            state.leave(&uses.blocks, &uses.follows, taken);
          } else {
-             // Never run, so nothing waits behind it.
-             state.unhold(&uses.blocks);
-@@ -18294,6 +18391,177 @@ pub(super) mod tests {
+             // Never run, so nothing waits behind it, but a copy asked meanwhile, which waits for
+             // its end value: its stand-in signals past it ([`Self::signal_end`]).
+@@ -19337,6 +19434,177 @@ pub(super) mod tests {
          assert!(downloaded.load(Ordering::SeqCst));
      }
  

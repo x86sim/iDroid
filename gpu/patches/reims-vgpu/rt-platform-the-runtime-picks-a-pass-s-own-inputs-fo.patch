@@ -17,10 +17,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  1 file changed, 8 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
-index 8aa513bbf948ef84fabc0f9c751edc6d93b5f37a..11fb8473de4a2dc50678116042b4ec27867737fb 100644
+index 07adf40bb67d51a840f6269fe1a1103cade17912..8d88bbe6e9ad01b74915103f3bc96ec74550b8ce 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
-@@ -412,8 +412,6 @@ struct Pass {
+@@ -369,8 +369,6 @@ struct Pass {
      visibility_result_type: u64,
      /// Optional Vulkan `renderArea` hint `[x, y, width, height]` derived from draw scissor bounds.
      render_area_hint: Option<[u32; 4]>,
@@ -29,7 +29,7 @@ index 8aa513bbf948ef84fabc0f9c751edc6d93b5f37a..11fb8473de4a2dc50678116042b4ec27
  }
  
  impl Default for Pass {
-@@ -441,7 +439,6 @@ impl Default for Pass {
+@@ -399,7 +397,6 @@ impl Default for Pass {
              visibility_result_buffer: None,
              visibility_result_type: VISIBILITY_RESET,
              render_area_hint: None,
@@ -37,7 +37,7 @@ index 8aa513bbf948ef84fabc0f9c751edc6d93b5f37a..11fb8473de4a2dc50678116042b4ec27
          }
      }
  }
-@@ -533,7 +530,6 @@ impl PassFields {
+@@ -495,7 +492,6 @@ impl PassFields {
              raw => return Err(format!("the visibility result type {raw}")),
          };
          out.render_area_hint = pass.render_area_hint;
@@ -45,7 +45,7 @@ index 8aa513bbf948ef84fabc0f9c751edc6d93b5f37a..11fb8473de4a2dc50678116042b4ec27
          Ok(out)
      }
  
-@@ -793,10 +789,6 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
+@@ -756,10 +752,6 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
      fn set_render_area_hint(&self, hint: [u32; 4]) {
          self.lock().render_area_hint = Some(hint);
      }
