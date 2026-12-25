@@ -8,6 +8,7 @@ A host built with REIMS_VGPU_HEADLESS never opens the window, so the window's de
 are no reason to pass a GPU over. On WSL, Dozen (Vulkan on Direct3D 12) lists no VK_KHR_swapchain.
 Without this the library passed it over for llvmpipe.
 
+Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 3 +++
