@@ -731,7 +731,8 @@ build_workqtest() {
   WQOBJ="$OBJ/workq"
   mkdir -p "$WQOBJ"
   for src in tests/host/workqtest.cpp kernel/entry.S kernel/*.cpp; do
-    [ "$src" = kernel/main.cpp ] && continue
+    # main.cpp has its own main; jit*.cpp are the translator backend of a non-arm64 host (CMakeLists.txt IDROID_JIT)
+    case $src in kernel/main.cpp|kernel/jit.cpp|kernel/jit_fp16.cpp) continue ;; esac
     o="$WQOBJ/$(basename "$src").o"
     set -- "$@" "$o"
     spawn "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fno-stack-protector -c "$src" -o "$o"
