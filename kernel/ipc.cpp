@@ -152,6 +152,7 @@ struct Port {
   bool interest_queued;       // a callback waits unread at the wake port: it says it all
   int32_t recv_task;    // task holding the receive right (-1: none, in transit or kernel)
   uint32_t recv_moves;  // bumped each time the receive right leaves its holder (or dies)
+  uint32_t in_queue_of;  // the port whose queue holds the message carrying the receive right (0: none)
   uint32_t nsets;       // number of port sets containing this port
   Msg* head;
   Msg* tail;
@@ -189,6 +190,7 @@ struct Port {
   bool el_waiting;
   NotifyRef pd_notify;  // MACH_NOTIFY_PORT_DESTROYED: where the receive right goes when it would die
   struct ExcAction* exc_ports;  // lazily allocated per-thread exception actions (kExcSlots entries)
+  uint64_t thread_voucher;      // generation-tagged key of adopted kVoucher port (0 if none)
   int32_t owner_task;  // kernel objects that are a task's (its threads, its semaphores): that
                        // task; they end with it. -1: none
   uint32_t owner_prev, owner_next;  // intrusive list on owner_task's owned_head
@@ -1079,7 +1081,10 @@ void notify_send_once(uint32_t id) {
 void release_right(uint32_t id, uint32_t gen, uint8_t right) {
   if (!id || id == kDead || !port_alive(id, gen)) return;
   if (right == R_SEND) drop_send(id);
-  else if (right == R_RECEIVE) kill_port(id);
+  else if (right == R_RECEIVE) {
+    g->ports[id].in_queue_of = 0;
+    kill_port(id);
+  }
   else if (right == R_SEND_ONCE) notify_send_once(id);
 }
 
@@ -1109,6 +1114,30 @@ void destroy_msg(Msg* m) {
   shm::free(m->descs);
   m->free_body();
   shm::free(m);
+}
+
+// Destroys the messages of a queue whose port ends. Their receive rights end more ports, whose
+// messages carry receive rights in turn, for as many ports as a task cares to nest: those
+// messages wait in the list of the outermost call, so the stack holds two ports and not all of
+// them (a task's end runs on its parent's observer thread, launchd's mostly). As in XNU, a port
+// that a message carries ends, and says so, before the port whose queue held the message.
+thread_local Msg** t_doomed_end = nullptr;  // where that list ends (null: no call is running)
+void destroy_queue(Msg* msgs) {
+  if (!msgs) return;
+  Msg** end = &msgs->next;
+  while (*end) end = &(*end)->next;  // not Port::tail: a process killed under the lock may have left it wrong
+  if (t_doomed_end) {
+    *t_doomed_end = msgs;
+    t_doomed_end = end;
+    return;
+  }
+  t_doomed_end = end;
+  while (Msg* m = msgs) {
+    msgs = m->next;
+    if (!msgs) t_doomed_end = &msgs;
+    destroy_msg(m);
+  }
+  t_doomed_end = nullptr;
 }
 
 static __attribute__((noinline)) void log_message_strings(const Msg* m) {
@@ -1149,12 +1178,53 @@ static __attribute__((noinline)) void log_message_strings(const Msg* m) {
   if (n) logf("    strings: %s", out);
 }
 
+// Calls f(port) for each receive right message `m` carries.
+template <typename F>
+void each_receive_right(const Msg* m, F f) {
+  auto one = [&](uint32_t port, uint8_t right) {
+    if (right == R_RECEIVE && port && port != kDead) f(port);
+  };
+  for (uint32_t i = 0; i < m->ndesc; ++i) {
+    const Desc& d = m->descs[i];
+    if (d.type == 0 || d.type == 4) one(d.port, d.right);
+    else if (d.type == 2 && d.count && d.rights[0] == R_RECEIVE)  // one disposition for them all
+      for (uint32_t k = 0; k < d.count; ++k) one(d.ports[k], d.rights[k]);
+  }
+}
+
+// Whether `m`, once in port `id`'s queue, would be in a queue that only `m` itself leads to: the
+// receive right it carries is that of `id`, or of a port whose queue holds `id`'s, and so on.
+// Nobody could ever receive it, and the ports would outlive every task.
+bool queue_would_loop(uint32_t id, const Msg* m) {
+  bool loops = false, may = false;
+  each_receive_right(m, [&](uint32_t port) {
+    loops |= port == id;
+    may |= g->ports[port].head != nullptr;  // else nothing is in its queue, `id`'s right neither
+  });
+  if (loops || !may || !g->ports[id].in_queue_of) return loops;
+  // The rights `m` carries are in no queue yet, so only the end of the chain can be one of them.
+  // A task's end can send as many messages as it has ports (their port-destroyed requests), all
+  // under one hold of the lock, so none may look far: a queue this deep in others is taken for a
+  // circle (XNU has no such limit; a right is one or two queues deep in practice).
+  constexpr uint32_t kMaxNested = 256;
+  uint32_t outermost = id;
+  for (uint32_t n = 0; g->ports[outermost].in_queue_of; ++n) {
+    if (n == kMaxNested) return true;
+    outermost = g->ports[outermost].in_queue_of;
+  }
+  each_receive_right(m, [&](uint32_t port) { loops |= port == outermost; });
+  return loops;
+}
+
 void enqueue(uint32_t id, Msg* m) {
   Port& p = g->ports[id];
-  if (!p.alive) {
+  // XNU lets no circle of ports and messages form either: the message is destroyed, with the
+  // rights in it, and its sender is told it was sent.
+  if (!p.alive || queue_would_loop(id, m)) {
     destroy_msg(m);
     return;
   }
+  each_receive_right(m, [&](uint32_t port) { g->ports[port].in_queue_of = id; });
   ILOG(kTrap, "  enqueue id %u -> port %u (recv task %d, hook task %d, in %u sets, queued %u)", m->id, id,
        p.recv_task, p.hook_task, p.nsets, p.count);
   if (log_on(Log::kTrap)) log_message_strings(m);
@@ -1243,6 +1313,11 @@ void kill_port(uint32_t id, bool wake_self) {
     }
     shm::free(ea);
   }
+  if (p.thread_voucher) {
+    uint64_t vk = p.thread_voucher;
+    p.thread_voucher = 0;
+    drop_send(port_for_key(vk));
+  }
   // XNU's ipc_port_destroy turns a pending no-senders request into a send-once
   // notification; take it before draining so queued send rights cannot fire it.
   NotifyRef ns = p.ns_notify;
@@ -1251,10 +1326,7 @@ void kill_port(uint32_t id, bool wake_self) {
   p.head = nullptr;
   p.tail = nullptr;
   p.count = 0;
-  while (Msg* m = msgs) {
-    msgs = m->next;
-    destroy_msg(m);
-  }
+  destroy_queue(msgs);
   p.sp_armed = 0;
   wake_senders(id);
   if (notify_alive(ns)) notify_send_once(ns.port);
@@ -1363,6 +1435,7 @@ uint32_t insert_in(int t, uint32_t id, uint32_t gen, uint8_t right) {
   if (right == R_SEND) e->send_urefs++;
   else if (right == R_RECEIVE) {
     e->recv = true;
+    p.in_queue_of = 0;
     // Incoming MOVE_RECEIVE and PORT_DESTROYED transfers preserve delivery even at or
     // above kMaxTaskRecvPorts; set_recv_task still counts them so local allocations stay blocked.
     set_recv_task(p, t);
@@ -1497,11 +1570,6 @@ bool copyin_in(int t, uint32_t name, uint32_t disposition, uint32_t* id_out, uin
 bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint32_t* gen_out,
             uint8_t* right_out) {
   return copyin_in(g_task, name, disposition, id_out, gen_out, right_out);
-}
-
-uint32_t trailer_size(uint64_t options) {
-  static const uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
-  return kSizes[(options >> 24) & 7];
 }
 
 uint32_t desc_size(uint8_t type) { return type == 0 ? 12 : 16; }
@@ -2137,6 +2205,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     Port* waitp_ptr = nullptr;
     Msg* got = nullptr;
     CopyoutMeta meta{};
+    bool too_large = false;
+    uint32_t large_need = 0, large_on = 0;
     {
       IpcHold h;
       if (slept_on) {
@@ -2167,38 +2237,39 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         }
         if (need > cap) {
           if (options & 0x4 /*MACH_RCV_LARGE*/) {
-            // The message stays queued. The header gets the size to come back with
-            // (trailer included) and, with MACH_RCV_LARGE_IDENTITY, the name of the
-            // port it waits on: a receiver on a port set retries on that port.
-            if (cap >= 8) memcpy(buf + 4, &need, 4);
+            // The message stays queued. Record the size (trailer included) and, with
+            // MACH_RCV_LARGE_IDENTITY, the port name it waits on, then write into the
+            // guest header outside g->lock via fault-safe guest writes.
+            too_large = true;
+            large_need = need;
             if ((options & 0x8) && cap >= 16) {
               uint32_t idx = rev(g_task)[id];
-              uint32_t on = idx ? name_of(g_task, idx) : 0;
-              memcpy(buf + 12, &on, 4);
+              large_on = idx ? name_of(g_task, idx) : 0;
             }
             *out_size = need;
             if (out_more) *out_more = true;
+          } else {
+            p.head = m->next;
+            if (!p.head) p.tail = nullptr;
+            --p.count;
+            if (!p.head) port_clear_ready(p);
+            if (p.count < p.qlimit) on_queue_space(id);
+            destroy_msg(m);
+            if (out_more) *out_more = e->pset ? (waitp.ready_head != nullptr) : (p.head != nullptr);
             return MACH_RCV_TOO_LARGE;
           }
+        } else {
           p.head = m->next;
           if (!p.head) p.tail = nullptr;
           --p.count;
           if (!p.head) port_clear_ready(p);
           if (p.count < p.qlimit) on_queue_space(id);
-          destroy_msg(m);
+          meta = prepare_copyout_msg(m, id, options);
+          meta.size = msg_bytes;
+          *out_size = meta.size;
+          got = m;
           if (out_more) *out_more = e->pset ? (waitp.ready_head != nullptr) : (p.head != nullptr);
-          return MACH_RCV_TOO_LARGE;
         }
-        p.head = m->next;
-        if (!p.head) p.tail = nullptr;
-        --p.count;
-        if (!p.head) port_clear_ready(p);
-        if (p.count < p.qlimit) on_queue_space(id);
-        meta = prepare_copyout_msg(m, id, options);
-        meta.size = msg_bytes;
-        *out_size = meta.size;
-        got = m;
-        if (out_more) *out_more = e->pset ? (waitp.ready_head != nullptr) : (p.head != nullptr);
       } else {
         if (out_more) *out_more = false;
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
@@ -2210,6 +2281,20 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         seq = waitp.seq.load(std::memory_order_relaxed);
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
       }
+    }
+    if (too_large) {
+      const uintptr_t base = reinterpret_cast<uintptr_t>(buf);
+      if (cap >= 8) {
+        if (!base || base > UINTPTR_MAX - 8 ||
+            idroid_guest_write(reinterpret_cast<void*>(base + 4), &large_need, 4) != 0)
+          return MACH_RCV_INVALID_DATA;
+      }
+      if ((options & 0x8) && cap >= 16) {
+        if (!base || base > UINTPTR_MAX - 16 ||
+            idroid_guest_write(reinterpret_cast<void*>(base + 12), &large_on, 4) != 0)
+          return MACH_RCV_INVALID_DATA;
+      }
+      return MACH_RCV_TOO_LARGE;
     }
     if (got) {
       if (uint64_t err = finish_copyout_msg(got, meta, buf, options, aux)) return err;
@@ -2954,6 +3039,88 @@ int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_
   return 0;
 }
 
+int thread_set_voucher_by_key(uint64_t thread_key, uint32_t voucher_name) {
+  if (!thread_key) return 4;  // KERN_INVALID_ARGUMENT
+  IpcHold h;
+  const uint32_t tid = port_for_key(thread_key);
+  if (!tid) return 4;
+  Port& tp = g->ports[tid];
+  if (tp.kind != Kind::kKobj || tp.kobj != mig::Kobj::kThread || tp.owner_task != g_task) return 4;
+  if (voucher_name == kDead) return 17;  // KERN_INVALID_RIGHT
+  uint32_t vid = 0;
+  if (voucher_name) {
+    Entry* ve = entry(voucher_name);
+    if (!ve || ve->dead_urefs || !ve->send_urefs || !port_alive(ve->port, ve->port_gen)) return 4;
+    const Port& vp = g->ports[ve->port];
+    if (vp.kind != Kind::kKobj || vp.kobj != mig::Kobj::kVoucher) return 4;
+    vid = ve->port;
+    g->ports[vid].srights++;
+  }
+  const uint64_t old_vk = tp.thread_voucher;
+  tp.thread_voucher = vid ? port_key(vid) : 0;
+  if (old_vk) drop_send(port_for_key(old_vk));
+  return 0;
+}
+
+bool thread_voucher_persona_by_key(uint64_t thread_key, uint32_t* out_persona) {
+  if (!thread_key || !out_persona) return false;
+  IpcHold h;
+  const uint32_t tid = port_for_key(thread_key);
+  if (!tid) return false;
+  const Port& tp = g->ports[tid];
+  if (tp.kind != Kind::kKobj || tp.kobj != mig::Kobj::kThread || tp.owner_task != g_task) return false;
+  const uint32_t vid = tp.thread_voucher ? port_for_key(tp.thread_voucher) : 0;
+  if (!vid) return false;
+  const Port& vp = g->ports[vid];
+  if (vp.kind != Kind::kKobj || vp.kobj != mig::Kobj::kVoucher) return false;
+  *out_persona = static_cast<uint32_t>(vp.kobj_data);
+  return true;
+}
+
+int thread_get_voucher(uint32_t thread_name, uint32_t* out_voucher_name) {
+  if (!out_voucher_name) return 4;
+  *out_voucher_name = 0;
+  IpcHold h;
+  Entry* te = entry(thread_name);
+  if (!te || te->dead_urefs || te->port == kDead || !port_alive(te->port, te->port_gen)) return 4;
+  Port& tp = g->ports[te->port];
+  if (tp.kind != Kind::kKobj || tp.kobj != mig::Kobj::kThread) return 4;
+  const uint32_t vid = tp.thread_voucher ? port_for_key(tp.thread_voucher) : 0;
+  if (!vid) return 0;
+  g->ports[vid].srights++;
+  *out_voucher_name = insert_live(vid, R_SEND);
+  return 0;
+}
+
+int thread_set_voucher(uint64_t thread_key, uint32_t voucher_name, uint32_t disposition,
+                       bool allow_target) {
+  // XNU MIG ipc_voucher_t: copyin the port descriptor first (COPY_SEND/MOVE_SEND/MAKE_SEND),
+  // convert non-voucher / null / dead ports to IV_NULL, then bind only to the validated thread key.
+  if (disposition != 17 && disposition != 19 && disposition != 20) return 17;  // KERN_INVALID_RIGHT
+  IpcHold h;
+  uint32_t vid = 0, vgen = 0;
+  uint8_t vr = R_NONE;
+  if (!copyin(voucher_name, disposition, &vid, &vgen, &vr)) return 17;  // KERN_INVALID_RIGHT
+  if (vid && vid != kDead && port_alive(vid, vgen) && g->ports[vid].kind == Kind::kKobj &&
+      g->ports[vid].kobj == mig::Kobj::kVoucher && vr == R_SEND) {
+    // Keep the acquired srights reference for tp.thread_voucher.
+  } else {
+    if (vid && vid != kDead) release_right(vid, vgen, vr);
+    vid = 0;
+  }
+  const uint32_t tid = (allow_target && thread_key) ? port_for_key(thread_key) : 0;
+  if (!tid || g->ports[tid].kind != Kind::kKobj || g->ports[tid].kobj != mig::Kobj::kThread ||
+      g->ports[tid].owner_task != g_task) {
+    if (vid) drop_send(vid);
+    return 4;  // KERN_INVALID_ARGUMENT
+  }
+  Port& tp = g->ports[tid];
+  const uint64_t old_vk = tp.thread_voucher;
+  tp.thread_voucher = vid ? port_key(vid) : 0;
+  if (old_vk) drop_send(port_for_key(old_vk));
+  return 0;
+}
+
 // Count live objects, not just names: a send right may be in transit.
 bool audit_session_has_port(int32_t asid) {
   IpcHold h;
@@ -3602,6 +3769,13 @@ int port_deallocate_in(int t, uint32_t name) {
     if (port_alive(id, gen)) notify_send_once(id);
     return 0;
   }
+  if (e->pset) {
+    // A name of a port set has no count of references: the set ends with it, as with
+    // mach_port_mod_refs. Its members live on.
+    destroy_set(e->port);
+    free_name_in(t, name);
+    return 0;
+  }
   return 17;
 }
 }  // namespace
@@ -3699,20 +3873,54 @@ int port_destroy(int task, uint32_t name, int32_t expected_pid) {
 }
 
 namespace {
+// What mach_port_mod_refs may do with `delta` on a send right or dead name of `refs` references,
+// as XNU decides it: 0, or KERN_INVALID_VALUE when the count would go below zero or the delta is
+// past MACH_PORT_UREFS_MAX. A count that would pass the maximum stays there, and from there only
+// giving up all of them at once changes it (*delta is what is left to do).
+int check_urefs_delta(uint32_t refs, int32_t* delta) {
+  constexpr int32_t kMaxUrefs = 0xffff;
+  if (*delta > kMaxUrefs || *delta < -kMaxUrefs) return 18;
+  if (refs >= static_cast<uint32_t>(kMaxUrefs)) {
+    // Rights that arrived in messages can have taken it past the maximum: all of them go.
+    *delta = *delta == -kMaxUrefs ? static_cast<int32_t>(0u - refs) : 0;
+    return 0;
+  }
+  const int32_t now = static_cast<int32_t>(refs);
+  if (now + *delta < 0) return 18;
+  if (now + *delta > kMaxUrefs) *delta = kMaxUrefs - now;
+  return 0;
+}
+
 // mach_port_mod_refs of `name` in task t's space, under the IPC lock (name is a real name,
-// right at most MACH_PORT_RIGHT_DEAD_NAME).
+// right at most MACH_PORT_RIGHT_DEAD_NAME). A right the name does not hold is
+// KERN_INVALID_RIGHT. The rights there is one of (receive, send-once, port set) can only be
+// given up: any delta but 0 and -1 is KERN_INVALID_VALUE.
 int port_mod_refs_in(int t, uint32_t name, uint32_t right, int32_t delta) {
   Entry* e = entry_in(t, name);
   if (!e) return 15;
+  if (e->sonce && !e->recv && !e->send_urefs && !port_alive(e->port, e->port_gen)) {
+    // A send-once right whose port ended is a dead name. kill_port turns only those with a
+    // request into one, and finds no others: they are met here.
+    e->dead_urefs = e->sonce;
+    e->sonce = 0;
+    e->was_port = e->port;
+    e->port = kDead;
+    e->port_gen = 0;
+  }
+  auto one_of = [&](bool held) { return !held ? 17 : delta != 0 && delta != -1 ? 18 : 0; };
   switch (right) {
     case 0:  // SEND
+    case 4:  // DEAD_NAME
       if (e->dead_urefs) {
-        e->dead_urefs = static_cast<uint32_t>(static_cast<int32_t>(e->dead_urefs) + delta);
+        if (right != 4) return 17;
+        if (int kr = check_urefs_delta(e->dead_urefs, &delta)) return kr;
+        e->dead_urefs += static_cast<uint32_t>(delta);
         if (!e->dead_urefs) free_name_in(t, name);
         return 0;
       }
-      if (delta < 0 && static_cast<uint32_t>(-delta) > e->send_urefs) return 18;
-      if (!port_alive(e->port, e->port_gen)) return 17;  // KERN_INVALID_RIGHT: a dead send-once right
+      if (right == 4 || !e->send_urefs) return 17;
+      if (int kr = check_urefs_delta(e->send_urefs, &delta)) return kr;
+      if (!port_alive(e->port, e->port_gen)) return 17;
       if (fixed_kobj(g->ports[e->port])) {
         int32_t v = static_cast<int32_t>(e->send_urefs) + delta;
         e->send_urefs = v < 1 ? 1 : static_cast<uint32_t>(v);
@@ -3730,15 +3938,16 @@ int port_mod_refs_in(int t, uint32_t name, uint32_t right, int32_t delta) {
       if (!e->send_urefs && !e->recv && !e->sonce && !e->pset) free_name_in(t, name);
       return 0;
     case 1:  // RECEIVE
-      if (delta < 0) {
-        if (!e->recv) return 17;
+      if (int kr = one_of(e->recv)) return kr;
+      if (delta) {
         e->recv = false;
         kill_port(e->port);
         if (!e->send_urefs && !e->sonce && !e->dead_urefs) free_name_in(t, name);
       }
       return 0;
     case 2:  // SEND_ONCE
-      if (delta < 0 && e->sonce) {
+      if (int kr = one_of(e->sonce != 0)) return kr;
+      if (delta) {
         uint32_t id = e->port;
         uint32_t gen = e->port_gen;
         e->sonce--;
@@ -3747,15 +3956,10 @@ int port_mod_refs_in(int t, uint32_t name, uint32_t right, int32_t delta) {
       }
       return 0;
     case 3:  // PORT_SET
-      if (delta < 0 && e->pset) {
+      if (int kr = one_of(e->pset)) return kr;
+      if (delta) {
         destroy_set(e->port);
         free_name_in(t, name);
-      }
-      return 0;
-    case 4:  // DEAD_NAME
-      if (e->dead_urefs) {
-        e->dead_urefs = static_cast<uint32_t>(static_cast<int32_t>(e->dead_urefs) + delta);
-        if (!e->dead_urefs) free_name_in(t, name);
       }
       return 0;
     default:
@@ -4370,6 +4574,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     if (a.send_size < 24) return MACH_SEND_MSG_TOO_SMALL;
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
     uint32_t remote_disp = a.bits & 0x1F;
+    // The header takes send rights only: a receive right moved by it would go to nobody.
+    if (remote_disp == 16 || ((a.bits >> 8) & 0x1F) == 16) return MACH_SEND_INVALID_HEADER;
     const bool has_send_timeout = (a.options & 0x10 /*MACH_SEND_TIMEOUT*/) != 0;
     const bool send_notify = (a.options & 0x80 /*MACH_SEND_NOTIFY*/) != 0;
     const bool send_nonblock = has_send_timeout && a.timeout_ms == 0;

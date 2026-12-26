@@ -51,6 +51,8 @@ test-model-single-sample-2D-render-attachments-in-th.patch
 Keep-both-XR10-surface-planes-for-reads-with-write-u.patch
 guest-support-opaque-pointees-and-note-argument-bind.patch
 gpu-resolve-real-host-VkDeviceAddress-for-unpinned-b.patch
+graphics-the-precompile-replay-s-marker-covers-its-l.patch
+guest-reclaim-idle-queue-buffers-on-region-exhaustio.patch
 window-a-host-that-never-opens-the-window-takes-any-.patch
 device-choice-a-headless-build-takes-a-GPU-without-V.patch
 rt-platform-the-runtime-picks-a-pass-s-own-inputs-fo.patch
