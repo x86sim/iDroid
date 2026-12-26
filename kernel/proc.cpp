@@ -7,6 +7,7 @@
 #include "bluetooth_audio.h"
 #include "bsd_aio.h"
 #include "fileport.h"
+#include "fsevents.h"
 #include "gpu.h"
 #include "home_cores.h"
 #include "hostlink.h"
@@ -57,6 +58,7 @@
 #include "shm.h"
 #include "signals.h"
 #include "sysv_sem.h"
+#include "sysv_shm.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -88,7 +90,7 @@ namespace d = idroid::darwin;
 enum : uint32_t { kIdle, kStarting, kStarted };
 std::atomic<uint32_t> g_reaper{kIdle};
 
-pid_t fork_guest() {
+pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   mig::before_fork();
   battery::before_fork();
   hostlink::battery_before_fork();
@@ -101,6 +103,23 @@ pid_t fork_guest() {
   trap::necp_before_fork();
   // IOSurface attach acquires its local lock before the GPU RAM lock.
   iosurface::before_fork();
+  sysv_shm::before_fork();
+  if (inherit_shm_child_pid > 0 && !sysv_shm::inherit_locked(self_pid(), inherit_shm_child_pid)) {
+    sysv_shm::after_fork(false);
+    iosurface::after_fork(false);
+    trap::necp_after_fork();
+    fileport::after_fork(false);
+    hostlink::wifi_after_fork(false);
+    wifi::after_fork(false);
+    hostlink::torch_after_fork(false);
+    torch::after_fork(false);
+    hostlink::volume_after_fork(false);
+    hostlink::battery_after_fork(false);
+    battery::after_fork(false);
+    mig::after_fork(false);
+    errno = ENOMEM;
+    return -1;
+  }
   gpu::before_fork();
   trap::codesign_before_fork();
   trap::open_before_fork();
@@ -133,6 +152,8 @@ pid_t fork_guest() {
     g_reaper.store(kIdle, std::memory_order_relaxed);
   }
   gpu::after_fork(child == 0);
+  if (child < 0 && inherit_shm_child_pid > 0) sysv_shm::release(inherit_shm_child_pid);
+  sysv_shm::after_fork(child == 0);
   iosurface::after_fork(child == 0);
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
@@ -213,6 +234,7 @@ struct Proc {
   shm::Lock container_lock;       // per-Proc process-shared lock guarding container[]
   char container[512];            // sandbox data container path, if containerized
   std::atomic<bool> has_container;
+  bool container_from_env;        // only guessed from HOME at spawn: no container is expected
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
@@ -421,6 +443,7 @@ void release_slot(Proc& p) {
 // or task slot. A reaper repeats this cleanup if a process died in it.
 void release_process_state(int32_t pid) {
   sysv_sem::release(pid);
+  sysv_shm::release(pid);
   iokit::release_process(pid);
 }
 
@@ -456,6 +479,8 @@ void finish_cleanup(int slot, int task, int32_t pid) {
     if (p.pid != pid || (p.task_gone && !p.cleanup_pending)) return;
   }
   ipc::task_destroy(task, pid);
+  // Once pid 1 is gone a process comes here that still runs its last steps: it keeps its surfaces.
+  if (!g->procs[0].exited) iosurface::process_gone(pid);
   shm::Hold h(g->lock);
   Proc& p = g->procs[slot];
   if (p.pid != pid) return;
@@ -610,7 +635,7 @@ void exec_affinity(const char* path) {
   if (active && !sched_setaffinity(0, sizeof original, &original)) active = nullptr;
 }
 
-// The strings added to a program's environment, into `out` (room for 19): the --system-env
+// The strings added to a program's environment, into `out` (room for 20): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
 // The libraries it is to load, --insert-library's and iDroid's own for a few programs, are one
@@ -650,12 +675,14 @@ int guest_env(const char* gpath, const char** out) {
   auto pick = [&](const char* lib) {
     if (!own && installed(lib)) own = lib;
   };
-  // Only SpringBoard draws the shared status bar. Keep the stock selection
-  // for islands and 3x screens.
-  if (identity::phone() && identity::display_scale() == 2 &&
-      !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") &&
-      !iokit::has_dynamic_island())
+  // Only SpringBoard draws the shared status bar and the Home Screen. The library keeps the
+  // stock choice where there is one, and is told where the panel has its camera hole.
+  if (identity::phone() && !strcmp(gpath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard")) {
     pick("/usr/libexec/idroid-status-bar.dylib");
+    static const char* hole = getenv("IDROID_CAMERA_HOLE");
+    static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + (hole ? hole : "");
+    if (hole && !overridden && own && !strcmp(own, "/usr/libexec/idroid-status-bar.dylib")) out[n++] = variable.c_str();
+  }
   // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
   if (identity::phone() && std::string_view(gpath).ends_with("/Camera.app/Camera")) {
     char identifier[64];
@@ -682,6 +709,15 @@ int guest_env(const char* gpath, const char** out) {
       len += add;
     }
     out[n++] = joined;
+  }
+  // AirDrop's window in the share sheet: its adapter hands what is shared to Android's Quick
+  // Share, since there is no AWDL here to find anyone with (guest/airdrop/AirDrop.m).
+  if (identity::phone() && std::string_view(gpath).ends_with("/Sharing.framework/PlugIns/AirDrop.appex/AirDrop")) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+    char host[path::kMax];
+    if (path::resolve("/usr/libexec/idroid-airdrop.dylib", true, host) == 0 && access(host, R_OK) == 0)
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-airdrop.dylib";
   }
   // The JDK's ZGC on macOS takes 47-bit addresses as given and puts its heap at 4 TiB and up
   // (from 4 to 8 TiB at the least). Guest addresses end below that (vm::guest_hi; Android's
@@ -811,7 +847,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "audit", "loopback", "ptys", "necp-offers"};
+const char* const kSlotNames[8] = {"personas", "audit", "loopback", "ptys", "necp-offers", "fsevents"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -1529,9 +1565,10 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   trap::end_open_exec();
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
-  iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
+  sysv_shm::release(self_pid());
+  iosurface::reset();
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(resolved, &exe)) {
@@ -1598,7 +1635,15 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   ThreadHost* th = current_thread();
   if (!th) th = thread_prepare();
   th->host_tid = static_cast<int32_t>(gettid());
-  if (th->thread_port && ipc::kobject_of(th->thread_port) == mig::Kobj::kThread) {
+  const uint64_t old_key = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+  const bool old_name_matches =
+      th->thread_port &&
+      (old_key ? ipc::kobject_key(th->thread_port, mig::Kobj::kThread) == old_key
+               : ipc::kobject_of(th->thread_port) == mig::Kobj::kThread);
+  if (old_key) {
+    ipc::kobject_destroy_key(old_key);
+    if (old_name_matches) ipc::port_deallocate(th->thread_port);
+  } else if (old_name_matches) {
     ipc::kobject_destroy(th->thread_port);
     ipc::port_deallocate(th->thread_port);
   }
@@ -2579,6 +2624,34 @@ int await_suspended_image(Proc& child, pid_t host, std::chrono::nanoseconds time
 }
 }  // namespace
 
+namespace {
+
+// Whether two spellings (/var or /private/var, a trailing slash) name the same container.
+bool same_container(const char* a, const char* b) {
+  char x[sandbox::kMaxSubjectLen], y[sandbox::kMaxSubjectLen];
+  return sandbox::normalize_guest_path(a, x, sizeof x) && sandbox::normalize_guest_path(b, y, sizeof y) &&
+         strcmp(x, y) == 0;
+}
+
+// Whether a container token path names a process's own Data container (rather than a Bundle or
+// Shared/AppGroup/SystemGroup container looked up on another bundle's behalf).
+bool is_data_container_path(const char* path) {
+  char norm[sandbox::kMaxSubjectLen];
+  if (!sandbox::normalize_guest_path(path, norm, sizeof norm)) return false;
+  auto has_class_and_id = [&](const char* prefix, size_t plen) {
+    if (strncmp(norm, prefix, plen) != 0) return false;
+    const char* cls = norm + plen;
+    const char* slash = strchr(cls, '/');
+    return slash && slash > cls && slash[1] != '\0';
+  };
+  if (has_class_and_id("/private/var/mobile/Containers/Data/", 36)) return true;
+  if (has_class_and_id("/private/var/containers/Data/", 29)) return true;
+  char mac_root[sandbox::kMaxPathLen];
+  return sandbox::extract_app_container_root(norm, mac_root, sizeof mac_root);
+}
+
+}  // namespace
+
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
@@ -2797,6 +2870,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (!setexec) {
     if (int err = start_reaper()) return trap::Sys::fail(err);
   }
+  bool container_from_env = false;
   if (!spawn_container[0] && envp) {
     // Fallback when launchd/runningboardd passes the app's Data container via
     // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
@@ -2813,7 +2887,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       }
       if (!found && strncmp(*s, "HOME=", 5) == 0 && is_container_home(*s + 5)) found = *s + 5;
     }
-    if (found) snprintf(spawn_container, sizeof spawn_container, "%s", found);
+    if (found) {
+      snprintf(spawn_container, sizeof spawn_container, "%s", found);
+      // The parent's own container handed on in the environment is not a guess.
+      shm::Hold ch(self().container_lock);
+      container_from_env = self().container_from_env || !same_container(self().container, found);
+    }
   }
 
   int32_t pid;
@@ -2833,6 +2912,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       shm::Hold h(g->lock);
       shm::Hold ch(self().container_lock);
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
+      self().container_from_env = container_from_env;
       self().has_container.store(true, std::memory_order_release);
     }
   } else {
@@ -2866,9 +2946,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) {
       snprintf(p.container, sizeof p.container, "%s", spawn_container);
+      p.container_from_env = container_from_env;
     } else {
       shm::Hold ch(self().container_lock);
       memcpy(p.container, self().container, sizeof p.container);
+      p.container_from_env = self().container_from_env;
     }
     p.has_container.store(p.container[0] != '\0', std::memory_order_release);
     if (have_persona) adopt_persona(p, persona);
@@ -2968,6 +3050,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     kevent::reset_after_fork();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
+    sysv_shm::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
@@ -3024,6 +3107,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
               if (trap::replace_guest_slot(nfd, fd, 0) >= 0) {
                 if (setexec) kevent::fd_gone(fd);
                 trap::net_fd_closed(fd);
+                fsevents::forget(fd);
               }
               close(nfd);
             }
@@ -3031,7 +3115,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         }
         break;
       }
-      case 1: trap::close_guest_slot(fd); break;                                      // CLOSE
+      case 1:  // CLOSE
+        fsevents::forget(fd);
+        trap::close_guest_slot(fd);
+        break;
       case 2: {  // DUP2
         int nfd;
         memcpy(&nfd, act + 8, 4);
@@ -3041,6 +3128,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           if (setexec) kevent::fd_duplicated(fd, nfd);
           trap::net_fd_closed(nfd);
           trap::necp_duplicated(fd, nfd);
+          fsevents::fd_duplicated(fd, nfd);
         }
         break;
       }
@@ -3066,6 +3154,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!keep[fd] && fd != kLogFd) {
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
+        fsevents::forget(fd);
         trap::close_guest_slot(fd);
       }
   }
@@ -3125,6 +3214,7 @@ trap::Sys fork() {
     {
       shm::Hold ch(self().container_lock);
       memcpy(p.container, self().container, sizeof p.container);
+      p.container_from_env = self().container_from_env;
     }
     p.has_container.store(p.container[0] != '\0', std::memory_order_release);
     p.task = slot;
@@ -3141,7 +3231,7 @@ trap::Sys fork() {
     fork_wakes.bump();
   }
   fork_wakes.send();
-  pid_t host = fork_guest();
+  pid_t host = fork_guest(pid);
   if (host < 0) {
     int e = errno;
     discard_child(pslot, slot, pid);
@@ -3181,6 +3271,7 @@ trap::Sys fork() {
   kevent::reset_after_fork();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
+  sysv_shm::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   iosurface::finish_fork_cleanup();
@@ -3203,6 +3294,7 @@ static void prepare_exec_replace() {
   kevent::reset_after_exec();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
+  sysv_shm::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   trap::close_exec_pipes();
@@ -3349,6 +3441,7 @@ bool set_container(int32_t pid, const char* path) {
   Proc* p = by_pid(pid ? pid : self().pid);
   if (!p) return false;
   shm::Hold ch(p->container_lock);
+  p->container_from_env = false;
   if (path && path[0]) {
     snprintf(p->container, sizeof p->container, "%s", path);
     p->has_container.store(true, std::memory_order_release);
@@ -3373,16 +3466,35 @@ bool consume_container(const char* path) {
   if (p.pending_container[0] && strcmp(path, p.pending_container) == 0) {
     // A process keeps its own container. containermanagerd issues the same class of token for
     // another app's container it may use (Safari gets Passwords'): that is an extension only.
-    if (!p.container[0]) {
+    // Uncontainerized daemons with container-bypass / container-manager entitlements (such as
+    // idroid-installd looking up an app's containers via MobileContainerManager) and non-Data
+    // container paths (Bundle, Shared/AppGroup, SystemGroup) must not adopt the target as their
+    // own container, or Sandbox call 0x43 will tell their children a container is expected.
+    if (!p.container[0] && !p.sandbox_bypass && is_data_container_path(p.pending_container)) {
       snprintf(p.container, sizeof p.container, "%s", p.pending_container);
       p.has_container.store(true, std::memory_order_release);
     }
+    // The token also confirms a container so far only guessed from the environment.
+    if (p.container[0] && same_container(p.container, p.pending_container)) p.container_from_env = false;
     p.pending_container[0] = 0;
   }
-  return !p.container[0] || strcmp(p.container, path) == 0;
+  return !p.container[0] || same_container(p.container, path);
 }
 
 bool has_container() { return g && self().has_container.load(std::memory_order_acquire); }
+
+bool is_bootstrap_tool(const char* path) {
+  return strncmp(path, "/private/var/jb/", 16) == 0 && strncmp(path + 16, "Applications/", 13) != 0;
+}
+
+bool container_expected() {
+  if (!has_container()) return false;
+  // Sileo or a terminal spawns the bootstrap's tools itself (jb_spawn), and they inherit its
+  // container. They have none of their own: told to expect one, _container_init aborts them.
+  if (is_bootstrap_tool(self().path)) return false;
+  shm::Hold ch(self().container_lock);
+  return self().container[0] && !self().container_from_env;
+}
 
 bool self_container(char* out, size_t cap) {
   if (!out || cap == 0) return false;
