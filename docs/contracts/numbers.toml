@@ -38,6 +38,11 @@ link = "panel"
 dir = "out"
 what = "a frame"
 [[magic]]
+tag = "IDFN"
+link = "panel"
+dir = "out"
+what = "x86sim: the frame ring (--panel-ring) has to be made for width x height"
+[[magic]]
 tag = "IDPW"
 link = "panel"
 dir = "out"
