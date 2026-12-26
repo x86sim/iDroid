@@ -118,6 +118,11 @@ link = "panel"
 dir = "in"
 what = "a device button"
 [[magic]]
+tag = "IDMW"
+link = "panel"
+dir = "in"
+what = "x86sim: simulated memory warning (EVFILT_MEMORYSTATUS)"
+[[magic]]
 tag = "IDKB"
 link = "panel"
 dir = "in"

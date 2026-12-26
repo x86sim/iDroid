@@ -233,6 +233,7 @@ struct Proc {
   bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
   uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
   bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
+  bool mem_watched;               // it has an EVFILT_MEMORYSTATUS watch (memory warnings wake it)
   bool killed;                    // sent SIGKILL: its parent's observer looks for it soon
   // Its process watcher (kevent's proc_main) sleeps on this word unless it is pid 1: bumped
   // and futex-woken only by the events it follows (see Wakes).
@@ -294,6 +295,8 @@ struct Table {
   std::atomic<bool> panel_hidden;              // shared cancel flag for shell resume-warm threads
   std::atomic<uint32_t> panel_resume_gen;      // bumped and futex-woken on qualifying panel resume
   std::atomic<pid_t> panel_resume_skip_pid;    // host PID already warming locally (avoid double warm)
+  uint32_t mem_pressure_seq;             // EVFILT_MEMORYSTATUS: bumped on each broadcast (under lock)
+  uint32_t mem_pressure_flags;           // NOTE_MEMORYSTATUS_* bits of that broadcast
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
@@ -1002,6 +1005,44 @@ uint32_t watch_signal(int32_t dsig) {
   shm::Hold h(g->lock);
   self().sig_watched = true;
   return self().sig_posted[dsig];
+}
+
+void set_memorystatus_watched(bool on) {
+  if (!g) return;
+  shm::Hold h(g->lock);
+  self().mem_watched = on;
+}
+
+uint32_t watch_memorystatus() {
+  if (!g) return 0;
+  shm::Hold h(g->lock);
+  self().mem_watched = true;
+  return g->mem_pressure_seq;
+}
+
+uint32_t memorystatus_state(uint32_t* flags_out) {
+  if (!g) {
+    if (flags_out) *flags_out = 0;
+    return 0;
+  }
+  shm::Hold h(g->lock);
+  if (flags_out) *flags_out = g->mem_pressure_flags;
+  return g->mem_pressure_seq;
+}
+
+void post_memorystatus(uint32_t flags) {
+  if (!g || !flags) return;
+  Wakes w;
+  {
+    shm::Hold h(g->lock);
+    g->mem_pressure_flags = flags;
+    ++g->mem_pressure_seq;
+    for (const Proc& p : g->procs) {
+      if (p.used && !p.exited && p.mem_watched) w.add(p);
+    }
+    w.bump();
+  }
+  w.send();
 }
 
 Transfers& transfers() { return g->transfers; }

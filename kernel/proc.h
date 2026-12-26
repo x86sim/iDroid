@@ -86,6 +86,13 @@ void set_signal_watched(bool on);
 // slip between the two steps of registering a watch.
 uint32_t watch_signal(int32_t dsig);
 
+// EVFILT_MEMORYSTATUS: a memory pressure event broadcast to every process with a
+// memorystatus watch (hostlink 'IDMW'). `flags` are XNU's NOTE_MEMORYSTATUS_* bits.
+void post_memorystatus(uint32_t flags);
+uint32_t memorystatus_state(uint32_t* flags_out);
+void set_memorystatus_watched(bool on);
+uint32_t watch_memorystatus();
+
 // Resolves `guest_path` to its canonical guest path (falling back to `guest_path` if resolution
 // fails), opens and holds the executable for csops, and stores path, comm, and image under the
 // process table lock, with the exec's arguments (argv, argc of them: see exec_of). Writes the
