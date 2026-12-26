@@ -25,6 +25,7 @@
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
@@ -107,6 +108,12 @@
         <provider
             android:name=".LogProvider"
             android:authorities="dev.idroid.panel.logs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <!-- What iOS's AirDrop shares, to Quick Share (GuestAirDrop). -->
+        <provider
+            android:name=".AirDropProvider"
+            android:authorities="dev.idroid.panel.airdrop"
             android:exported="false"
             android:grantUriPermissions="true" />
         <provider

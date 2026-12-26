@@ -22,6 +22,7 @@
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "darwin.h"
+#include "hostlink.h"
 #include "identity.h"
 #include "iokit.h"
 #include "panel_clients.h"
@@ -40,6 +41,7 @@ namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
 Sys dns4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
+Sys vfs_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp, uint64_t newp);
 namespace {
 
 namespace d = idroid::darwin;
@@ -78,6 +80,12 @@ Value i64(int64_t v) { return {T::kI64, nullptr, v}; }
 struct timeval32x { int64_t sec; int32_t usec; int32_t pad; };
 timeval32x g_boottime;
 const timeval32x kZeroTimeval{};
+
+// kern.clockrate (struct clockinfo, <sys/time.h>). XNU's clock interrupt is not what its
+// timers run by, and the answer there is fixed: 100 a second for each rate, a tick of
+// 10000 microseconds, and no adjustment.
+struct ClockInfo { int32_t hz, tick, tickadj, stathz, profhz; };
+const ClockInfo kClockInfo{100, 10000, 0, 100, 100};
 
 char g_boot_session_uuid[37];
 
@@ -155,6 +163,7 @@ const Entry kEntries[] = {
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
     {"kern.hostname", {1, 10}, [] { return str(loader::is_macos() ? "Mac" : identity::get().hostname); }},
     {"kern.hostid", {1, 11}, [] { return i32(0); }},
+    {"kern.clockrate", {1, 12}, [] { return Value{T::kOpaque, nullptr, 0, &kClockInfo, sizeof kClockInfo}; }},
     {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
@@ -373,6 +382,7 @@ struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
+constexpr int kLocationDemandOid = 0x1ff7;  // net.idroid.location.demand (bypassing g_dyn)
 constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
 constexpr int kLocationOid = 0x1ffd;      // net.idroid.location (bypassing g_dyn)
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
@@ -448,6 +458,7 @@ Sys cellular_value(const uint64_t* a) {
 
 constexpr char kLocationName[] = "net.idroid.location";
 constexpr char kLocationWaitName[] = "net.idroid.location.wait";
+constexpr char kLocationDemandName[] = "net.idroid.location.demand";
 
 pthread_mutex_t g_location_reader_mu = PTHREAD_MUTEX_INITIALIZER;
 char g_location_reader_checked[sizeof g_exe_path];
@@ -528,6 +539,41 @@ Sys location_value(const uint64_t* a, bool blocking_wait, ThreadHost* th) {
   }
   if (!copy_out(a[2], &v, sizeof v)) return Sys::fail(d::EFAULT_);
   uint64_t sz = sizeof v;
+  return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
+// net.idroid.location.demand: whether any guest client currently wants location fixes (u32 0/1),
+// written by guest/location (entitled via sensors::kReaderEntitlement) and forwarded to the
+// host panel as 'IDSR' sensor kLocation so Android only subscribes to LocationManager on demand.
+Sys location_demand(const uint64_t* a) {
+  if (!location_reader()) return Sys::fail(d::EPERM_);
+  if (a[4]) {
+    if (a[5] != sizeof(uint32_t)) return Sys::fail(d::EINVAL_);
+    uint32_t want = 0;
+    if (!copy_in(&want, a[4], sizeof want)) return Sys::fail(d::EFAULT_);
+    uint32_t prev_us = 0;
+    const bool had_prev = hostlink::sensor_interval_of(hostlink::kLocation, &prev_us);
+    const uint32_t next_us = want ? 1000000u : 0u;
+    hostlink::sensor_interval(hostlink::kLocation, next_us);
+    if (!had_prev || (prev_us != 0) != (next_us != 0))
+      logf("ikernel: location: demand -> %u", want ? 1u : 0u);
+  }
+  if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
+  uint32_t cur_us = 0;
+  uint32_t cur = hostlink::sensor_interval_of(hostlink::kLocation, &cur_us) && cur_us != 0 ? 1u : 0u;
+  if (!a[2]) {
+    uint64_t sz = sizeof cur;
+    return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  }
+  uint64_t cap = 0;
+  if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+  if (cap < sizeof cur) {
+    uint64_t sz = sizeof cur;
+    if (!copy_out(a[3], &sz, sizeof sz)) return Sys::fail(d::EFAULT_);
+    return Sys::fail(d::ENOMEM_);
+  }
+  if (!copy_out(a[2], &cur, sizeof cur)) return Sys::fail(d::EFAULT_);
+  uint64_t sz = sizeof cur;
   return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 Dyn g_dyn[64];
@@ -656,6 +702,7 @@ Sys oid_meta(int which, const int* oid, unsigned n, uint64_t oldp, uint64_t oldl
       case T::kI64: type = 4; format = "Q"; break;  // CTLTYPE_QUAD
       case T::kOpaque:
         if (!strcmp(e->name, "kern.boottime")) format = "S,timeval";
+        else if (!strcmp(e->name, "kern.clockrate")) format = "S,clockinfo";
         break;
     }
     kind = 0x80000000u | type;  // CTLFLAG_RD
@@ -806,6 +853,10 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       int oid = kLocationWaitOid;
       return reply_oid(&oid, sizeof oid);
     }
+    if (nl == sizeof(kLocationDemandName) - 1 && !memcmp(nm, kLocationDemandName, nl)) {
+      int oid = kLocationDemandOid;
+      return reply_oid(&oid, sizeof oid);
+    }
     const Entry* e = by_name(nm, nl);
     ILOG(kTrap, "  name2oid %.*s", static_cast<int>(nl), nm);
     if (!e && nl < sizeof g_dyn[0].name) {
@@ -844,6 +895,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
   if (n == 1 && name[0] == kCellularOid) return cellular_value(a);
   if (n == 1 && name[0] == kLocationOid) return location_value(a, false, c.th);
   if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true, c.th);
+  if (n == 1 && name[0] == kLocationDemandOid) return location_demand(a);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
     Dyn& dv = g_dyn[name[0] - kDynBase];
     if (a[4]) {
@@ -864,6 +916,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       return kern_procargs2(name[2], a[2], a[3], a[4]);
     if (n >= 2 && name[0] == 4 && (name[1] == 17 || name[1] == 18))
       return net_mib(name, n, a[2], a[3]);
+    if (n >= 3 && name[0] == 3)  // CTL_VFS
+      return vfs_mib(name, n, a[2], a[3], a[4]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
     if (n >= 3 && name[0] == 1 && name[1] == 14)  // KERN_PROC: the list of a selection
@@ -899,6 +953,8 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
     return location_value(a, false, c.th);
   if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))
     return location_value(a, true, c.th);
+  if (a[1] == sizeof(kLocationDemandName) - 1 && !memcmp(nm, kLocationDemandName, a[1]))
+    return location_demand(a);
   const Entry* e = by_name(nm, a[1]);
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);
