@@ -2,6 +2,7 @@
 
 #include "signals.h"
 #include "hostlink.h"
+#include "proc.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -84,6 +85,7 @@ constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kTrackpadMagic = 0x50544449;  // 'IDTP'
 constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
+constexpr uint32_t kMemoryWarningMagic = 0x574d4449;  // 'IDMW'
 constexpr uint32_t kKeyboardKeyMagic = 0x4b4b4449;  // 'IDKK'
 constexpr uint32_t kKeyboardLedMagic = 0x4c4b4449;  // 'IDKL'
 struct KeyboardOutput {
@@ -270,6 +272,9 @@ void* touch_main(void* arg) {
       in.time_ns = at;
     } else if (magic == kTimeMagic) {
       memcpy(&at, &w[0], 8);
+      continue;
+    } else if (magic == kMemoryWarningMagic) {
+      proc::post_memorystatus(w[0] ? w[0] : 0x2u);
       continue;
     } else if (magic == kSensorMagic) {
       in.kind = Input::kSensor;

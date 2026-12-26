@@ -98,6 +98,7 @@ struct Knote {
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
   int32_t p_status;           // its exit status
   uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
+  uint32_t mem_seq;             // EVFILT_MEMORYSTATUS: last seen mem_pressure_seq
   bool busy;                  // being produced (g_lock may be dropped meanwhile)
   bool dying;                 // being dropped (g_lock may be dropped meanwhile)
   bool defer_delete;          // a delete was answered EINPROGRESS (the owner acknowledges)
@@ -206,6 +207,7 @@ int g_free_knote_hint;
 // g_knote_end, and reads nothing without them.
 uint16_t g_pw_head, g_pw_tail;
 int g_pw_signals;
+int g_pw_memstatus;
 auto& g_kqs = g_t->kqs;
 int g_kq_end;
 // Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
@@ -876,6 +878,7 @@ void pw_add(int i) {
   else g_pw_head = static_cast<uint16_t>(i + 1);
   g_pw_tail = static_cast<uint16_t>(i + 1);
   if (k.kev.filter == EVFILT_SIGNAL) ++g_pw_signals;
+  else if (k.kev.filter == EVFILT_MEMORYSTATUS) ++g_pw_memstatus;
 }
 
 void pw_remove(int i) {
@@ -890,6 +893,10 @@ void pw_remove(int i) {
   k.pw_listed = false;
   if (k.kev.filter == EVFILT_SIGNAL) {
     --g_pw_signals;
+    return;
+  }
+  if (k.kev.filter == EVFILT_MEMORYSTATUS) {
+    --g_pw_memstatus;
     return;
   }
   // The last EVFILT_PROC knote of this process on its pid: the target's events stop waking
@@ -1120,6 +1127,8 @@ void proc_scan() {
   };
   uint32_t posts[32];
   bool have_posts = false;
+  uint32_t mem_seq = 0, mem_flags = 0;
+  bool have_mem = false;
   for (uint16_t cur = g_pw_head; cur; cur = g_knotes[cur - 1].pw_next) {
     const int i = cur - 1;
     const Knote& k = g_knotes[i];
@@ -1137,6 +1146,20 @@ void proc_scan() {
         have_posts = true;
       }
       sig_apply(i, posts);
+    } else if (k.kev.filter == EVFILT_MEMORYSTATUS) {
+      if (!have_mem) {
+        mem_seq = proc::memorystatus_state(&mem_flags);
+        have_mem = true;
+      }
+      if (mem_seq != k.mem_seq) {
+        Knote& mk = g_knotes[i];
+        mk.mem_seq = mem_seq;
+        uint32_t hit = mem_flags & mk.kev.fflags;
+        if (hit) {
+          mk.p_pending |= hit;
+          activate(i);
+        }
+      }
     }
   }
   if (n) flush();
@@ -1309,6 +1332,7 @@ void drop(int i) {
   detach_knote(i);
   // A posted signal wakes this process's watcher only while it has a signal watch.
   if (k.kev.filter == EVFILT_SIGNAL && !signal_watch_left()) proc::set_signal_watched(false);
+  if (k.kev.filter == EVFILT_MEMORYSTATUS && !g_pw_memstatus) proc::set_memorystatus_watched(false);
 }
 
 // Flight recorder: the last events delivered and changes applied in this process.
@@ -1498,6 +1522,13 @@ int apply(int kq, const Kev& c) {
         pw_add(i);
         watch_processes();  // this process's watcher consumes the counts under g_lock
         break;
+      case EVFILT_MEMORYSTATUS:
+        k.kev.flags |= EV_CLEAR;
+        k.kev.data = 0;
+        k.mem_seq = proc::watch_memorystatus();
+        pw_add(i);
+        watch_processes();
+        break;
       case EVFILT_USER:
         if (c.fflags & NOTE_TRIGGER) activate(i);
         break;
@@ -1541,9 +1572,10 @@ int apply(int kq, const Kev& c) {
   if (c.flags & EV_ADD) {
     // XNU keeps the original delivery mode on a descriptor re-add (kqrearm).
     // Keep its epoll registration too, including an EV_CLEAR private duplicate.
-    uint16_t keep = c.filter == EVFILT_USER ? EV_CLEAR : 0;
+    uint16_t keep = (c.filter == EVFILT_USER || c.filter == EVFILT_MEMORYSTATUS) ? EV_CLEAR : 0;
     if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE) keep = EV_CLEAR | EV_ONESHOT | EV_DISPATCH;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & (EV_EOF | keep)) | (c.flags & ~keep));
+    if (c.filter == EVFILT_MEMORYSTATUS) k.kev.fflags = c.fflags;
     if (c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags) {
       // Re-enabling the same watch does not replay a FIN. Subscribing anew to
       // an already asserted level does, even if epoll has no new edge for it.
@@ -1816,6 +1848,18 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
         out->flags |= EV_EOF | EV_ONESHOT;
         k.kev.flags |= EV_EOF | EV_ONESHOT;  // gone after this event (XNU)
       }
+      break;
+    }
+    case EVFILT_MEMORYSTATUS: {
+      uint32_t notes = k.p_pending;
+      k.p_pending = 0;
+      k.active = false;
+      if (!notes) {
+        active_list_remove(i);
+        return false;
+      }
+      out->fflags = notes;
+      out->data = 0;
       break;
     }
     case EVFILT_WORKLOOP:
@@ -2628,6 +2672,8 @@ static void reset_queues(bool exec) {
   g_edge_fd_count = 0;
   g_pw_head = g_pw_tail = 0;
   g_pw_signals = 0;
+  if (exec && g_pw_memstatus) proc::set_memorystatus_watched(false);
+  g_pw_memstatus = 0;
   const pid_t pid = getpid();
   const bool forked = (pid != g_tables_pid);
   g_tables_pid = pid;
