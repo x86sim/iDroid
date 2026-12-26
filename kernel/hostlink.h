@@ -46,6 +46,7 @@
 //     times. 0, and a client that never says: each happened when it arrived;
 //   request the clock used by IDTM (for clients on another clock): u32 'IDTS', then zeros;
 //   a phone button: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
+//   a simulated memory warning: u32 'IDMW', u32 NOTE_MEMORYSTATUS_* flags (0: pressure warn, 0x2), u32 0, 0, 0;
 //   attach debugger to a guest pid: u32 'IDDB', u32 guest_pid, u32 0, 0, 0;
 //   a keyboard or mouse: u32 'IDKB' or 'IDMD', u32 slot (0..7 per kind), DeviceInfo (zero for detach);
 //   a keyboard key: u32 'IDKK', u32 slot, u32 HID page, u32 usage, u32 down;
@@ -99,6 +100,13 @@
 //   display colour opt-in: u32 'IDCO', u32 enable (1: send 'IDCX', 0: omit), then zeros.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
+//
+// A record neither end knows, from a newer peer: where its magic is a link's ('I', then
+// three of A-Z and 0-9: kernel/panel_reader.h's link_magic) it is passed over and the
+// connection stays, as 20 bytes from a client and as a 16-byte header from the server. So
+// a new record from a client is 20 bytes, and one from the server with bytes after its
+// header goes only to a client that asked for it. Bytes that are no record end the
+// connection.
 //
 // The speaker ends at a second socket: --audio-socket, and on TCP the port after the
 // panel's. The audio driver in the guest (guest/audio) writes what the audio server mixes
