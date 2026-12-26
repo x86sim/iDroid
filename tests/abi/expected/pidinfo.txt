@@ -11,4 +11,10 @@ taskallinfo status as bsdinfo's: 1
 taskallinfo has a virtual size: 1
 taskallinfo has a resident size: 1
 taskallinfo, a byte short: r=0 errno=12
+this program has a uuid: 1
+uniqidentifierinfo: r=56 errno=0
+uniqidentifierinfo uuid is this program's: 1
+bsdinfowithuniqid: r=192 errno=0
+bsdinfowithuniqid is bsdinfo then uniqidentifierinfo: 1
+bsdinfowithuniqid uuid is this program's: 1
 end: reached

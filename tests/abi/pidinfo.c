@@ -3,10 +3,15 @@
 // proc_pidinfo about this process: PROC_PIDTASKALLINFO is PROC_PIDTBSDINFO's proc_bsdinfo
 // followed by PROC_PIDTASKINFO's proc_taskinfo, so the sizes add up and the two halves
 // agree with the flavors of their own. A buffer one byte short is refused.
+// PROC_PIDUNIQIDENTIFIERINFO's proc_uniqidentifierinfo, alone and after proc_bsdinfo in
+// PROC_PIDT_BSDINFOWITHUNIQID, starts with p_uuid: this program's LC_UUID (logd matches the
+// sender of a message to the image its format strings are in by it).
 //
 // The iOS SDK has neither <libproc.h> nor <sys/proc_info.h>: the flavor numbers and the
 // offsets of the fields read are those of XNU's bsd/sys/proc_info.h.
 #include <errno.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -14,7 +19,23 @@
 
 extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void* buffer, int buffersize);
 
-enum { TASKALLINFO = 2, TBSDINFO = 3, TASKINFO = 4, BSDINFO_SIZE = 136, FLAG_LP64 = 0x10 };
+enum { TASKALLINFO = 2, TBSDINFO = 3, TASKINFO = 4, UNIQIDENTIFIERINFO = 17, BSDINFOWITHUNIQID = 18,
+       BSDINFO_SIZE = 136, FLAG_LP64 = 0x10 };
+
+// This program's LC_UUID (the main executable is dyld's image 0): zero without one.
+static void own_uuid(uint8_t out[16]) {
+  memset(out, 0, 16);
+  const struct mach_header_64* h = (const struct mach_header_64*)_dyld_get_image_header(0);
+  const uint8_t* c = (const uint8_t*)(h + 1);
+  for (uint32_t i = 0; h && i < h->ncmds; ++i) {
+    const struct load_command* lc = (const struct load_command*)c;
+    if (lc->cmd == LC_UUID) {
+      memcpy(out, ((const struct uuid_command*)lc)->uuid, 16);
+      return;
+    }
+    c += lc->cmdsize;
+  }
+}
 
 static uint32_t u32(const uint8_t* b, int off) {
   uint32_t v;
@@ -63,6 +84,22 @@ int main(void) {
     int r = proc_pidinfo(self, TASKALLINFO, 0, all, nall - 1);
     REC("taskallinfo, a byte short", "r=%d errno=%d", r, r > 0 ? 0 : errno);
   }
+
+  uint8_t own[16], uniq[256], both[512], zero[16] = {0};
+  own_uuid(own);
+  REC("this program has a uuid", "%d", memcmp(own, zero, 16) != 0);
+  memset(uniq, 0, sizeof uniq);
+  memset(both, 0, sizeof both);
+  errno = 0;
+  int nuniq = proc_pidinfo(self, UNIQIDENTIFIERINFO, 0, uniq, sizeof uniq);
+  REC("uniqidentifierinfo", "r=%d errno=%d", nuniq, nuniq > 0 ? 0 : errno);
+  REC("uniqidentifierinfo uuid is this program's", "%d", nuniq >= 16 && memcmp(uniq, own, 16) == 0);
+  errno = 0;
+  int nboth = proc_pidinfo(self, BSDINFOWITHUNIQID, 0, both, sizeof both);
+  REC("bsdinfowithuniqid", "r=%d errno=%d", nboth, nboth > 0 ? 0 : errno);
+  REC("bsdinfowithuniqid is bsdinfo then uniqidentifierinfo", "%d", nboth == BSDINFO_SIZE + nuniq);
+  REC("bsdinfowithuniqid uuid is this program's", "%d",
+      nboth >= BSDINFO_SIZE + 16 && memcmp(both + BSDINFO_SIZE, own, 16) == 0);
 
   ABI_END();
   return 0;

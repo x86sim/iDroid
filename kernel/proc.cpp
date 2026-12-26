@@ -1106,6 +1106,8 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
     img.size = static_cast<uint64_t>(st.st_size);
     img.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
     img.fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+    // p_uuid (proc_pidinfo): logd matches a message's sender by it to the image its format strings are in
+    loader::exe_uuid(fd, img.size, img.uuid);
   }
   if (fd >= 0) close(fd);
   if (g_image_fd >= 0) close(g_image_fd);
