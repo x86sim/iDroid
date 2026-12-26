@@ -3569,6 +3569,7 @@ constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
 constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D;
 constexpr uint32_t kUsagePointer = 0x02, kUsageConsumerControl = 0x01, kUsageTouchScreen = 0x04,
                    kUsageTouchPad = 0x05;
+constexpr uint32_t kUsageConsumerMenu = 0x40;  // Menu: Home, the Digital Crown's press
 constexpr uint32_t kUsageStylus = 0x20;
 // The motion sensors, as the DeviceTree describes them (device-usage-page and device-usage
 // of accel, gyro and compass under the AOP): Apple's vendor page. Device motion and which
@@ -3597,8 +3598,12 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
-struct Finger { bool down, from_edge; int source; float x, y; };
+struct Finger { bool down, from_edge, waking; int source; float x, y; };
 Finger g_fingers[5], g_car_fingers[5];
+// The touchscreen's TouchDetectionMode, as backboardd last set it: 0 on, 0xFE wake on touch
+// (a Watch at rest, its display blanked), 0xFF off. backboardd sets it and takes the touches,
+// in this process.
+uint32_t g_touch_detection_mode = 0;
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
   bool down[2];
@@ -4682,6 +4687,11 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
     return;
   }
   if (!g_nodes[node].hotplug()) (void)apply_hid_params(v);
+  if (const Value* mode = v.get("TouchDetectionMode"); mode && mode->t == Value::kNumber) {
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    g_touch_detection_mode = static_cast<uint32_t>(mode->integer());
+    return;
+  }
   const Value* interval = v.get("ReportInterval");
   if (!interval || interval->t != Value::kNumber) return;
   const MotionSensor* m = motion_sensor_of(node);
@@ -5384,6 +5394,20 @@ void input_from_host(const hostlink::Input& in) {
         if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
         f.source = in.source;
       } else if (f.source != in.source) return;
+      // A Watch at rest blanks its display and sets its touchscreen to wake on touch; it then
+      // takes only a contact the sensor marks as a tap to wake, and that alone does not wake
+      // it here. A finger that comes down then presses and releases the Digital Crown, which
+      // does, and the rest of that contact is dropped: the first tap wakes the Watch, as on a
+      // real one. Awake, the mode is 0 and the crown is not pressed (it opens the app grid).
+      if (in.b == 0) f.waking = g_touch_detection_mode == 0xFE;
+      if (f.waking) {
+        if (in.b == 0) {
+          panel_key(kUsagePageConsumer << 16 | kUsageConsumerMenu, true);
+          panel_key(kUsagePageConsumer << 16 | kUsageConsumerMenu, false);
+        }
+        if (in.b >= 2) f.waking = false;
+        return;
+      }
       touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
     } else {
       if (in.kind == hostlink::Input::kTouch) {
