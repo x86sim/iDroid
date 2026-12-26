@@ -13,8 +13,11 @@
 // What does: the bundle goes into a bundle container of containermanagerd's, the app gets
 // its data container, and a rebuild of LaunchServices' database asks installd what is
 // installed: it reports the bundles of its containers, ours too, and they are registered
-// as user apps. Apps encrypted by the App Store (FairPlay) are refused: nothing here can
-// decrypt them. Unsigned arm64 Mach-O binaries in the bundle are given an ad-hoc code
+// as user apps. An IPA's app without extensions is registered alone instead, as installd
+// registers an install (registerOne): the rebuild has installd enumerate every installed
+// item (4758 on iOS 27.3.1, 32.6 s of a 35.5 s install of a small app on an iPhone 14 under
+// x86Sim; registering the one app took 0.1 s). Apps encrypted by the App Store (FairPlay)
+// are refused: nothing here can decrypt them. Unsigned arm64 Mach-O binaries in the bundle are given an ad-hoc code
 // signature (LC_CODE_SIGNATURE), because dyld refuses unsigned code even though ikernel
 // accepts any signature. The main executables among them (the app's, its extensions') are
 // signed—or re-signed if their existing signature lacks keychain entitlements—with a team
@@ -70,6 +73,12 @@ extern int proc_listpids(uint32_t type, uint32_t typeinfo, void* buffer, int buf
 - (BOOL)_LSPrivateRebuildApplicationDatabasesForSystemApps:(BOOL)system internal:(BOOL)internal user:(BOOL)user;
 - (BOOL)openSensitiveURL:(NSURL*)url withOptions:(NSDictionary*)options;
 - (BOOL)applicationIsInstalled:(NSString*)bundleID;
+- (id)registerContainerizedApplicationWithInstallInfo:(id)info operationUUID:(NSUUID*)uuid requestContext:(id)context
+                                         saveObserver:(id)observer registrationError:(NSError**)error;
+@end
+
+@interface LSInstallInfo : NSObject
+- (instancetype)initWithLegacyDictionaries:(NSArray<NSDictionary*>*)dictionaries personasWithAttributes:(NSArray*)personas;
 @end
 
 @interface IDroidAXServer : NSObject
@@ -404,6 +413,43 @@ static RegisterBundle const rebuildRegistration = ^BOOL(NSString* ident, NSStrin
   return rebuilt && (present ? path && registeredAt(ident, path, info) : !required);
 };
 
+// The app at `path` (in its bundle container) registered alone, as installd registers an install: the dictionary
+// installd gives LaunchServices for a containerized user app (MobileInstallation's legacy app dictionary: the keys of
+// iOS 27.3.1's for an ad-hoc app, the rest at their defaults) through LSInstallInfo. Needs the entitlement
+// com.apple.private.coreservices.can-register-install-results. NO for an app with extensions, which need records of
+// their own: the rebuild registers those.
+static BOOL registerOne(NSString* ident, NSString* path, NSDictionary* info) {
+  NSFileManager* fm = NSFileManager.defaultManager;
+  for (NSString* dir in @[@"PlugIns", @"Extensions"])
+    if ([fm contentsOfDirectoryAtPath:[path stringByAppendingPathComponent:dir] error:nil].count) return NO;
+  NSString* data = container(@"MCMAppDataContainer", ident, nil).path;
+  if (!data.length) return NO;
+  NSMutableDictionary* d = [@{
+    @"ApplicationType": @"User", @"CFBundleIdentifier": ident, @"Path": path,
+    @"BundleContainer": path.stringByDeletingLastPathComponent, @"Container": data, @"IsContainerized": @YES,
+    @"EnvironmentVariables": @{@"HOME": data, @"CFFIXED_USER_HOME": data, @"TMPDIR": [data stringByAppendingPathComponent:@"tmp"]},
+    @"CodeInfoIdentifier": ident, @"CodeSigningInfoNotAuthoritative": @YES, @"SignatureVersion": @132096,
+    @"IsAdHocSigned": @NO, @"IsDeletable": @YES, @"IsPlaceholder": @NO, @"CompatibilityState": @0, @"GroupContainers": @{},
+  } mutableCopy];
+  for (NSString* k in @[@"CFBundleShortVersionString", @"CFBundleVersion"])
+    if ([info[k] isKindOfClass:NSString.class]) d[k] = info[k];
+  LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
+  LSInstallInfo* record = [[NSClassFromString(@"LSInstallInfo") alloc] initWithLegacyDictionaries:@[d] personasWithAttributes:@[]];
+  NSError* err = nil;
+  NSDate* t0 = [NSDate date];
+  id done = record ? [ws registerContainerizedApplicationWithInstallInfo:record operationUUID:[NSUUID UUID] requestContext:nil
+                                                            saveObserver:nil registrationError:&err] : nil;
+  BOOL ok = done && [ws applicationIsInstalled:ident] && registeredAt(ident, path, info);
+  NSLog(@"%@ registered alone=%d in %.2f s%@", ident, ok, -t0.timeIntervalSinceNow,
+        err ? [@": " stringByAppendingString:err.localizedDescription] : @"");
+  return ok;
+}
+
+// An install's registration: the app alone where that works, else the rebuild.
+static RegisterBundle const installRegistration = ^BOOL(NSString* ident, NSString* path, BOOL required, NSDictionary* info) {
+  return (path && registerOne(ident, path, info)) || rebuildRegistration(ident, path, required, info);
+};
+
 // A data container can outlive its app. Only a registered, clipboard-capable
 // client may receive transfers. Assistant builds before 3 only handled sharing.
 static NSString *clipboardContainer(LSApplicationWorkspace *ws, NSString *ident) {
@@ -640,7 +686,7 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
   pthread_mutex_lock(&g_install_lock);
   NSString* failure = replaceIPA(kJBRegisteredApps, entry, bundle.path, bundleID, apps[0],
-                                [ws applicationIsInstalled:bundleID], info, rebuildRegistration, report);
+                                [ws applicationIsInstalled:bundleID], info, installRegistration, report);
   pthread_mutex_unlock(&g_install_lock);
   if (!failure) {
     *installedID = bundleID;
