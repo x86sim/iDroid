@@ -132,6 +132,14 @@ bool path_of(int32_t pid, char* out, size_t cap) {
   }
   return false;
 }
+// pid 100's executable has this LC_UUID (proc_pidinfo's p_uuid)
+const uint8_t kTestAppUuid[16] = {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 1, 2, 3, 4, 5, 6, 7, 8};
+bool image_of(int32_t pid, char*, size_t, ExecImage* out) {
+  if (pid != 100) return false;
+  *out = ExecImage{};
+  memcpy(out->uuid, kTestAppUuid, sizeof out->uuid);
+  return true;
+}
 bool cred_of_pid(int32_t pid, Cred* out) {
   if (pid == 100) {
     *out = g_caller_cred;
@@ -341,6 +349,14 @@ void test_pidinfo() {
   memcpy(&puniq64, uniq + 24, 8);
   memcpy(&ver, uniq + 32, 4);
   check(uid64 == 200 && puniq64 == 100 && ver == 1, "UNIQIDENTIFIERINFO fields match");
+  // p_uuid is the executable's LC_UUID: alone (17) and after proc_bsdinfo (18)
+  uint8_t uniq100[56] = {}, both100[192] = {};
+  auto ur = call_proc(2, 100, 17, 0, uniq100, sizeof uniq100);
+  check(!ur.err && ur.v0 == 56 && memcmp(uniq100, idroid::proc::kTestAppUuid, 16) == 0,
+        "UNIQIDENTIFIERINFO p_uuid is the executable's");
+  ur = call_proc(2, 100, 18, 0, both100, sizeof both100);
+  check(!ur.err && ur.v0 == 192 && memcmp(both100 + 136, idroid::proc::kTestAppUuid, 16) == 0,
+        "BSDINFOWITHUNIQID p_uuid is the executable's");
 
   uint32_t plat = 0;
   check(!call_proc(2, 100, 30, 0, &plat, sizeof plat).err && plat == 2, "PROC_PIDPLATFORMINFO returns platform");
