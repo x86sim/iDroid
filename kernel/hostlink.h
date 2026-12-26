@@ -46,6 +46,7 @@
 //     times. 0, and a client that never says: each happened when it arrived;
 //   request the clock used by IDTM (for clients on another clock): u32 'IDTS', then zeros;
 //   a phone button: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
+//   attach debugger to a guest pid: u32 'IDDB', u32 guest_pid, u32 0, 0, 0;
 //   a keyboard or mouse: u32 'IDKB' or 'IDMD', u32 slot (0..7 per kind), DeviceInfo (zero for detach);
 //   a keyboard key: u32 'IDKK', u32 slot, u32 HID page, u32 usage, u32 down;
 //   a controller: u32 'IDGD', u32 generation << 8 | slot (0..3), DeviceInfo (zero for detach);

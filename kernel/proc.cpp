@@ -50,6 +50,9 @@
 #include "ipc.h"
 #include "jetsam.h"
 #include "kevent.h"
+#if IDROID_JIT
+#include "gdbstub.h"
+#endif
 #include "loader.h"
 #include "log.h"
 #include "maps_reader.h"
@@ -1715,6 +1718,9 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   r.pc = dyld.entry;
   r.sp = sp;
   wait_task_hold();  // pid_suspend while this process was being made
+#if IDROID_JIT
+  gdbstub::init_from_env(envp_in);
+#endif
   idroid_enter_guest_regs(&r.x[0]);
 }
 

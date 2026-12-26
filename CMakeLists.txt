@@ -27,7 +27,7 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtt
                     -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 
 if(IDROID_JIT)
-  set(IDROID_BACKEND kernel/jit.cpp kernel/jit_fp16.cpp)
+  set(IDROID_BACKEND kernel/jit.cpp kernel/jit_fp16.cpp kernel/gdbstub.cpp)
   # Host backtraces in reports (jit.cpp walks the frame chain).
   add_compile_options(-fno-omit-frame-pointer)
 else()

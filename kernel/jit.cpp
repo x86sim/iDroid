@@ -63,6 +63,7 @@
 #include "avc.h"
 #include "isa_compat.h"
 #include "jit.h"
+#include "gdbstub.h"
 #include "jit_cache.h"
 #include "log.h"
 #include "signals.h"
@@ -237,6 +238,8 @@ thread_local u64 t_code_page __attribute__((tls_model("initial-exec"))) = ~0ull;
 // A code word for the translator. The first read of each page checks that it is readable, so a
 // branch to unmapped memory is the guest's fault (NoExecuteFault), not the translator's.
 std::optional<u32> code_word(u64 a) {
+  if (__builtin_expect(gdbstub::has_breakpoints(), 0))
+    if (auto w = gdbstub::read_code(a)) return w;
   const u64 p = (a & kTbi) >> 12;
   if (__builtin_expect(p != t_code_page, 0)) {
     u32 w;
@@ -316,7 +319,9 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
   volatile sig_atomic_t in_run = 0;  // inside Jit::Run
   volatile sig_atomic_t in_access = 0;  // in a memory callback (a fault there is the guest's)
   Exit exit = Exit::kNone;
+  uint32_t exc_swi = 0;
   int exc_sig = 0, exc_code = 0;
+  gdbstub::ThreadState dbg;
   u64 exc_addr = 0;
   u64 seen_gen = 0;
   bool looping = false;
@@ -367,8 +372,30 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
         slot = i;
         break;
       }
+    dbg.tid = static_cast<int>(gettid());
+    dbg.in_run = &in_run;
+    dbg.cpu = this;
+    dbg.halt = [](void* p) {
+      auto* self = static_cast<Cpu*>(p);
+      if (self->in_run) self->jit->HaltExecution(kHaltAsync);
+    };
+    dbg.step = [](void* p) {
+      auto* self = static_cast<Cpu*>(p);
+      self->sync_code();
+      self->load();
+      const u64 pc = self->jit->GetPC();
+      gdbstub::set_step_skip(pc);
+      self->in_run = 1;
+      self->jit->Step();
+      self->in_run = 0;
+      gdbstub::set_step_skip(0);
+      self->store();
+      invalidate(pc, 4);
+    };
+    gdbstub::register_thread(&dbg);
   }
   ~Cpu() override {
+    gdbstub::unregister_thread(&dbg);
     SpinHold h(g_cpus_lock);
     if (slot >= 0 && g_cpus[slot] == this) g_cpus[slot] = nullptr;
   }
@@ -434,7 +461,7 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
     exc_addr = pc;
     stop(Exit::kException, kHaltException);
   }
-  void CallSVC(u32) override { stop(Exit::kSvc, kHaltSvc); }
+  void CallSVC(u32 swi) override { exc_swi = swi; stop(Exit::kSvc, kHaltSvc); }
   void ExceptionRaised(u64 pc, Dynarmic::A64::Exception e) override {
     using E = Dynarmic::A64::Exception;
     jit->SetPC(pc);
@@ -539,7 +566,9 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
     sigsetjmp(top, 0);
     looping = true;
     guest_ucontext_t* uc = &th->fast_uc;
+    dbg.th = th;
     for (;;) {
+      if (__builtin_expect(gdbstub::pending_or_active(), 0)) gdbstub::point(&dbg);
       sync_code();
       load();
       exit = Exit::kNone;
@@ -555,6 +584,10 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
       store();
       switch (exit) {
         case Exit::kSvc:
+          if (__builtin_expect(exc_swi == gdbstub::kDbgSvc, 0)) {
+            gdbstub::on_breakpoint(&dbg, uc->uc_mcontext.pc - 4);
+            continue;
+          }
           if (__builtin_expect(++t_svcs % 512 == 0, 0)) {
             idle_helper_check();
             if (g_cache_on) {
@@ -566,6 +599,8 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
           idroid_fast_svc_dispatch(th, uc);
           continue;
         case Exit::kException:
+          if (__builtin_expect(gdbstub::active(), 0))
+            gdbstub::on_exception(&dbg, exc_sig, 1, static_cast<uint64_t>(exc_code), exc_addr);
           idroid_jit_exception(exc_sig, exc_code, exc_addr, uc);
           break;
         case Exit::kNone:
@@ -1275,6 +1310,13 @@ extern "C" void idroid_signal_entry(int sig, siginfo_t* si, void* ctx) {
   }
   if ((sig == SIGILL || sig == SIGTRAP || sig == SIGFPE || sig == SIGSYS) && si->si_code > 0)
     idroid::jit::host_fault(sig, si, hc);
+  if (sig == SIGUSR1 && si && si->si_code == SI_QUEUE &&
+      si->si_value.sival_int == idroid::gdbstub::kToolSigValue) {
+    idroid::gdbstub::note_request_signal();
+    if (c && c->in_run) c->jit->HaltExecution(idroid::jit::kHaltAsync);
+    errno = saved_errno;
+    return;
+  }
   if (sig == idroid::kDumpSignal && !(c && c->in_run)) {
     // Where the kernel itself is (symbolize with addr2line -e ikernel).
     const auto& g = hc->uc_mcontext.gregs;
@@ -1325,6 +1367,11 @@ extern "C" void idroid_jit_init() {
       },
       [] {
         if (g_shared) Dynarmic::A64::Jit::ResetSharedLockInChild(*g_shared);
+        idroid::gdbstub::reset_after_fork();
+        if (t_cpu) {
+          t_cpu->dbg.tid = static_cast<int>(gettid());
+          idroid::gdbstub::register_thread(&t_cpu->dbg);
+        }
         g_ring_lock.store(0);
         g_apply_lock.store(0);
         g_cpus_lock.store(0);
