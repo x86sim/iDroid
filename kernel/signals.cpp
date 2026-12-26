@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "signals.h"
+#if IDROID_JIT
+#include "gdbstub.h"
+#endif
 
 #include "arch.h"
 #include <climits>
@@ -89,7 +92,7 @@ static bool is_deliverable_darwin_sig(int dsig) {
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
       lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
-      lsig == kTerminateSignal)
+      lsig == kTerminateSignal || lsig == kDebugAttachSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -122,6 +125,7 @@ static int create_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
   sigaddset(&set, kTerminateSignal);
+  sigaddset(&set, kDebugAttachSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -173,6 +177,7 @@ static void dump_signal_mask(int how) {
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
   sigaddset(&set, kTerminateSignal);
+  sigaddset(&set, kDebugAttachSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
@@ -2301,6 +2306,7 @@ void install_signal_handlers() {
   for (int s : {SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE})
     if (sigaction(s, &sa, nullptr) != 0) fatal("sigaction %d", s);
   if (sigaction(kTerminateSignal, &sa, nullptr) != 0) fatal("sigaction %d", kTerminateSignal);
+  if (sigaction(kDebugAttachSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDebugAttachSignal);
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
@@ -2535,7 +2541,12 @@ int guest_sigwait(ThreadHost* th, uint64_t set_addr, uint64_t sig_addr) {
     // does, so one that comes between this look and the sleep is not the last). A signal of
     // ikernel's own for anything else (a suspension, a dump) only has the wait look again:
     // libc's sigwait() answers 0 for EINTR, so the guest must not see one without cause.
-    bool interrupted() const { return th && load(&th->terminating) != 0; }
+    bool interrupted() const {
+#if IDROID_JIT
+      gdbstub::poll_request();
+#endif
+      return th && load(&th->terminating) != 0;
+    }
     // A SIGCHLD taken here never reaches ikernel's handler, which is what asks for the
     // children of a process that does not wait for them to be collected.
     void dequeued(int dsig) const {

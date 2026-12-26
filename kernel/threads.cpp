@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "threads.h"
+#if IDROID_JIT
+#include "gdbstub.h"
+#endif
 #include "workqueue_pending.h"
 
 #include <linux/futex.h>
@@ -261,6 +264,9 @@ void* host_thread_main(void* arg) {
   for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;) {
     end_if_terminating();
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+#if IDROID_JIT
+    gdbstub::poll_request();
+#endif
   }
   if (hold) thread_mark_started(th);
   wait_task_hold();
@@ -608,8 +614,12 @@ void park_until_request(Worker* w) {
   // costs start_worker no wake of this thread on another CPU.
   while (!w->wake.load(std::memory_order_acquire)) {
     end_if_terminating();
-    if (!shm::spin_for_change(shm::SpinSite::kWorker, 0, &w->wake, 0, nullptr))
+    if (!shm::spin_for_change(shm::SpinSite::kWorker, 0, &w->wake, 0, nullptr)) {
       futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+#if IDROID_JIT
+      gdbstub::poll_request();
+#endif
+    }
   }
   t_constrained_worker = w->constrained;
 }

@@ -38,6 +38,7 @@ extern std::atomic<int> g_req;
 
 inline bool active() { return g_on.load(std::memory_order_acquire) != 0; }
 inline bool has_breakpoints() { return g_nbp.load(std::memory_order_acquire) != 0; }
+inline bool request_pending() { return g_req.load(std::memory_order_acquire) != 0; }
 inline bool pending_or_active() {
   return (g_on.load(std::memory_order_acquire) | g_req.load(std::memory_order_acquire)) != 0;
 }
@@ -54,10 +55,13 @@ void point(ThreadState* st);
 // Signal handler / startup / fork / exit hooks.
 void note_request_signal();
 void check_request();
+inline void poll_request() {
+  if (__builtin_expect(request_pending(), 0)) check_request();
+}
 void start(bool wait);
 void init_from_env(const char* const* envp);
 void reset_after_fork();
 void exiting_status(int status);
-void exiting_signal(int linux_sig);
+void exiting_signal(int darwin_sig);
 
 }  // namespace idroid::gdbstub

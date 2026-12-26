@@ -291,7 +291,7 @@ void* touch_main(void* arg) {
       if (int32_t hp = proc::host_pid_of(static_cast<int32_t>(w[0])); hp > 0) {
         sigval sv{};
         sv.sival_int = gdbstub::kToolSigValue;
-        sigqueue(hp, SIGUSR1, sv);
+        sigqueue(hp, kDebugAttachSignal, sv);
       }
 #endif
       continue;
