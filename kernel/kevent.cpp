@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "kevent.h"
+#if IDROID_JIT
+#include "gdbstub.h"
+#endif
 
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -1355,6 +1358,9 @@ void wait_busy_change() {
     threads::BlockingGuard bg;
     futex_call(&g_busy_seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
   }
+#if IDROID_JIT
+  gdbstub::poll_request();
+#endif
   g_lock.lock();
 }
 
@@ -2322,6 +2328,9 @@ int apply_workloop(int kq, const Kev& c) {
           threads::BlockingGuard bg;
           futex_call(&g_wl_seq[i], FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
         }
+#if IDROID_JIT
+        gdbstub::poll_request();
+#endif
         g_lock.lock();
       }
       --g_wl_waiters[i];
@@ -3077,6 +3086,9 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
       threads::BlockingGuard bg;
       futex_call(&g_kqs[kq].seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq), tp);
     }
+#if IDROID_JIT
+    gdbstub::poll_request();
+#endif
     g_kqs[kq].waiters.fetch_sub(1, std::memory_order_release);
     // thread_terminate has interrupted the wait: the thread ends without taking events.
     if (thread_ending()) {

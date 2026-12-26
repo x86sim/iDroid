@@ -2,6 +2,9 @@
 
 #include "arch.h"
 #include "shm.h"
+#if IDROID_JIT
+#include "gdbstub.h"
+#endif
 #include "threads.h"
 
 #include <fcntl.h>
@@ -376,7 +379,16 @@ bool wait_raw(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, boo
 
 bool wait(std::atomic<uint32_t>* w, uint32_t expect, int64_t timeout_ns, bool* interrupted) {
   threads::BlockingGuard bg;
-  return wait_raw(w, expect, timeout_ns, interrupted);
+  bool intr = false;
+  bool ok = wait_raw(w, expect, timeout_ns, &intr);
+#if IDROID_JIT
+  if (intr && gdbstub::request_pending()) {
+    gdbstub::check_request();
+    intr = false;
+  }
+#endif
+  if (interrupted) *interrupted = intr;
+  return ok;
 }
 
 uint32_t g_spin_cap_us = 200;

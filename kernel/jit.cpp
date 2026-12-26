@@ -1310,7 +1310,7 @@ extern "C" void idroid_signal_entry(int sig, siginfo_t* si, void* ctx) {
   }
   if ((sig == SIGILL || sig == SIGTRAP || sig == SIGFPE || sig == SIGSYS) && si->si_code > 0)
     idroid::jit::host_fault(sig, si, hc);
-  if (sig == SIGUSR1 && si && si->si_code == SI_QUEUE &&
+  if (sig == idroid::kDebugAttachSignal && si && si->si_code == SI_QUEUE &&
       si->si_value.sival_int == idroid::gdbstub::kToolSigValue) {
     idroid::gdbstub::note_request_signal();
     if (c && c->in_run) c->jit->HaltExecution(idroid::jit::kHaltAsync);

@@ -62,7 +62,8 @@ std::atomic<uint32_t> g_gen{0};
 std::atomic<bool> g_started{false};
 std::atomic<int> g_session_fd{-1};
 int g_evfd = -1;
-std::string g_sock_path;
+char g_sock_path[128] = {};
+std::atomic<bool> g_sock_ready{false};
 
 std::mutex g_thr_mu;
 std::vector<ThreadState*> g_threads;
@@ -1018,7 +1019,7 @@ void start(bool wait) {
   char path[108];
   snprintf(path, sizeof path, "%s/x86sim-dbg-%s-%d.sock", dbg_dir().c_str(),
            udid && *udid ? udid : "none", proc::self_pid());
-  g_sock_path = path;
+  snprintf(g_sock_path, sizeof g_sock_path, "%s", path);
   g_evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   sockaddr_un sa{};
@@ -1030,6 +1031,7 @@ void start(bool wait) {
     if (lfd >= 0) close(lfd);
     return;
   }
+  g_sock_ready.store(true, std::memory_order_release);
   chmod(path, 0600);
   if (wait) {
     g_on.store(1, std::memory_order_release);
@@ -1073,26 +1075,26 @@ void reset_after_fork() {
   g_bp_hi.store(0, std::memory_order_relaxed);
   for (auto& b : g_bp) b.store(0, std::memory_order_relaxed);
   g_evfd = -1;
-  g_sock_path.clear();
+  g_sock_ready.store(false, std::memory_order_relaxed);
+  g_sock_path[0] = 0;
   new (&g_thr_mu) std::mutex();
   g_threads.clear();
 }
 
 void exiting_status(int status) {
-  if (!g_sock_path.empty()) unlink(g_sock_path.c_str());
+  if (g_sock_ready.exchange(false, std::memory_order_acq_rel)) unlink(g_sock_path);
   int fd = g_session_fd.load(std::memory_order_acquire);
   if (fd < 0) return;
   Io io{fd, true, {}};
   io_send(io, fmt("W%02x", status & 0xff));
 }
 
-void exiting_signal(int linux_sig) {
-  if (!g_sock_path.empty()) unlink(g_sock_path.c_str());
+void exiting_signal(int darwin_sig) {
+  if (g_sock_ready.exchange(false, std::memory_order_acq_rel)) unlink(g_sock_path);
   int fd = g_session_fd.load(std::memory_order_acquire);
   if (fd < 0) return;
-  static const int darwin[32] = {0, 1, 2, 3, 4, 5, 6, 10, 8, 9, 30, 11, 31, 13, 14, 15};
   Io io{fd, true, {}};
-  io_send(io, fmt("X%02x", linux_sig > 0 && linux_sig < 16 ? darwin[linux_sig] : linux_sig));
+  io_send(io, fmt("X%02x", darwin_sig & 0xff));
 }
 
 }  // namespace idroid::gdbstub

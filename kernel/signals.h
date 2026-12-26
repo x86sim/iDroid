@@ -164,6 +164,9 @@ inline constexpr int kSuspendSignal = 63;  // a real-time signal no guest signal
 // blocked in inside a system call ends (the waits that would take a message or an event look
 // at thread_ending() before they do).
 inline constexpr int kTerminateSignal = 62;
+// x86sim debug runtime attach: like kTerminateSignal, without SA_RESTART so a blocked
+// guest syscall returns EINTR and starts the gdbstub immediately.
+inline constexpr int kDebugAttachSignal = 61;
 int thread_suspend_port(uint32_t port);
 int thread_resume_port(uint32_t port);
 // Mach thread_terminate on a thread of this process. As XNU, the thread's blocked wait is
