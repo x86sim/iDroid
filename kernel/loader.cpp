@@ -1425,6 +1425,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
       platform = rd<uint32_t>(cmds + off + 8);
     }
+    if (cmd == 0x1b /* LC_UUID */ && size >= 24) memcpy(out->uuid, cmds + off + 8, sizeof out->uuid);
     if (filetype == 2 && cmd == 0x1d /* LC_CODE_SIGNATURE */ && size >= 16) {
       const uint32_t dataoff = rd<uint32_t>(cmds + off + 8);
       const uint32_t datasize = rd<uint32_t>(cmds + off + 12);
@@ -1535,27 +1536,6 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
 }
 
 int map_executable(const char* guest_path, Image* out) { return map_macho(guest_path, 2, out); }
-
-bool exe_uuid(int fd, uint64_t size, uint8_t (&out)[16]) {
-  uint64_t base = 0, limit = size;
-  uint8_t hdr[macho::kHeaderSize];
-  if (!read_macho_header(fd, "", base, limit, hdr)) return false;
-  const macho::Header header = macho::parse_header(hdr);
-  if (header.magic != macho::kMagic64 || !macho::commands_in_file(header.sizeofcmds, limit)) return false;
-  std::vector<uint8_t> cmds(header.sizeofcmds);
-  if (!pread_all(fd, cmds.data(), cmds.size(), base + macho::kHeaderSize)) return false;
-  for (uint32_t i = 0, off = 0; i < header.ncmds; ++i) {
-    uint32_t cmd, len = macho::command_at(cmds.data(), header.sizeofcmds, off, &cmd);
-    if (!len) return false;
-    if (cmd == 0x1b /* LC_UUID */ && len >= 24) {
-      memcpy(out, cmds.data() + off + 8, sizeof out);
-      return true;
-    }
-    off += len;
-  }
-  return false;
-}
-
 int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_path, 7, out); }
 
 namespace {

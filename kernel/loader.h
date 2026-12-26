@@ -56,6 +56,7 @@ struct Image {
   uint32_t platform = 2;  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
   uint8_t cdhash[20] = {};
   bool has_cdhash = false;
+  uint8_t uuid[16] = {};  // LC_UUID (proc_pidinfo's p_uuid); zero without one
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
 int map_dylinker(const char* guest_path, Image* out);
@@ -63,9 +64,6 @@ int map_dylinker(const char* guest_path, Image* out);
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
-// The LC_UUID of the Mach-O open at fd (size bytes; of a fat file, the slice map_executable maps): false
-// without one.
-bool exe_uuid(int fd, uint64_t size, uint8_t (&out)[16]);
 
 // Allocates the main thread's stack and writes KernelArgs:
 //   [mh] [argc] argv... 0 envp... 0 apple... 0
