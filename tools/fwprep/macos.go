@@ -728,7 +728,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.wifiFirmwareLoader":               true,
 	"com.apple.bluetoothd":                       true,
 	"com.apple.CommCenter":                       true,
-	"com.apple.locationd":                        true,
 	"com.apple.cloudd":                           true,
 	"com.apple.apsd":                             true,
 	"com.apple.backupd":                          true,
@@ -881,7 +880,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.CommCenter-osx":                               true,
 	"com.apple.suggestd":                                     true,
 	"com.apple.AppSSOAgent":                                  true,
-	"com.apple.CoreLocationAgent":                            true,
 	"com.apple.AirPlayUIAgent":                               true,
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
@@ -969,8 +967,8 @@ func ensureMacHome(root string) error {
 	return nil
 }
 
-// mac-19: above both our mac-18 and upstream's mac-16, so that a root either pruned is pruned again
-const macLaunchdPruneVersion = "mac-19\n"
+// mac-20: above our mac-19 and upstream's mac-17, so that a root either pruned is pruned again
+const macLaunchdPruneVersion = "mac-20\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
@@ -1255,6 +1253,37 @@ func syncMacInputJob(path string, jobs map[string]any, installed bool) (bool, er
 
 // Register the Mac binaries installed by GuestFiles in one pass over launchd's
 // cache. dev.idroid.dns takes com.apple.dnssd.service over from mDNSResponder
+const macLocationProgram = "/usr/libexec/idroid-location"
+
+func syncMacLocationJob(path string, jobs map[string]any, installed bool) (bool, error) {
+	if !installed {
+		_, changed := jobs[locationJobKey]
+		delete(jobs, locationJobKey)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		return changed, nil
+	}
+	job := locationJob()
+	changed := !reflect.DeepEqual(jobs[locationJobKey], job)
+	jobs[locationJobKey] = job
+	b, err := plist.Marshal(job, plist.XMLFormat)
+	if err != nil {
+		return false, err
+	}
+	if cur, err := os.ReadFile(path); err != nil || !bytes.Equal(cur, b) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return false, err
+		}
+		if err := writeFileAtomic(path, b); err != nil {
+			return false, err
+		}
+		_ = os.Chmod(path, 0o444)
+		changed = true
+	}
+	return changed, nil
+}
+
 // while installed. The input agent is independent of the DNS service.
 func ensureMacGuestJobs(root string) error {
 	oldMask := syscall.Umask(0)
@@ -1281,6 +1310,15 @@ func ensureMacGuestJobs(root string) error {
 	if agentErr != nil && !os.IsNotExist(agentErr) {
 		return agentErr
 	}
+	locPath := filepath.Join(root, locationJobKey)
+	locInfo, locErr := os.Lstat(filepath.Join(root, macLocationProgram))
+	if locErr != nil && !os.IsNotExist(locErr) {
+		return locErr
+	}
+	_, locPlistErr := os.Lstat(locPath)
+	if locPlistErr != nil && !os.IsNotExist(locPlistErr) {
+		return locPlistErr
+	}
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
@@ -1289,9 +1327,10 @@ func ensureMacGuestJobs(root string) error {
 		}
 		return err
 	}
-	// Older installations without either helper need no decoding or rewriting.
+	// Older installations without any helper need no decoding or rewriting.
 	hasInput := inputErr == nil || agentErr == nil || bytes.Contains(raw, []byte(macInputJobKey))
-	if !hasInput && os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
+	hasLoc := locErr == nil || locPlistErr == nil || bytes.Contains(raw, []byte(locationJobKey))
+	if !hasInput && !hasLoc && os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
 		return nil
 	}
 	var doc map[string]any
@@ -1305,6 +1344,13 @@ func ensureMacGuestJobs(root string) error {
 	inputChanged := false
 	if hasInput {
 		inputChanged, err = syncMacInputJob(inputPath, lds, inputErr == nil && input.Mode().IsRegular())
+		if err != nil {
+			return err
+		}
+	}
+	locChanged := false
+	if hasLoc {
+		locChanged, err = syncMacLocationJob(locPath, lds, locErr == nil && locInfo.Mode().IsRegular())
 		if err != nil {
 			return err
 		}
@@ -1336,7 +1382,7 @@ func ensureMacGuestJobs(root string) error {
 			changed = true
 		}
 	}
-	if !changed && !inputChanged {
+	if !changed && !inputChanged && !locChanged {
 		return nil
 	}
 	pruneMacSystemLibraryTreeState(doc)

@@ -88,6 +88,12 @@ void signal_posts_all(int32_t pid, uint32_t (&out)[32]) {
   out[0] = 0;
   for (int s = 1; s < 32; ++s) out[s] = signal_posts(pid, s);
 }
+uint32_t memorystatus_state(uint32_t* flags_out) {
+  if (flags_out) *flags_out = 0;
+  return 0;
+}
+void set_memorystatus_watched(bool) {}
+uint32_t watch_memorystatus() { return 0; }
 }  // namespace proc
 
 namespace threads {

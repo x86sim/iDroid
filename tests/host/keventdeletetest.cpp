@@ -45,6 +45,12 @@ void event_states(EventState*, int) {}
 void signal_posts_all(int32_t, uint32_t (&out)[32]) {
   for (auto& n : out) n = 0;
 }
+uint32_t memorystatus_state(uint32_t* flags_out) {
+  if (flags_out) *flags_out = 0;
+  return 0;
+}
+void set_memorystatus_watched(bool) {}
+uint32_t watch_memorystatus() { return 0; }
 }
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}
