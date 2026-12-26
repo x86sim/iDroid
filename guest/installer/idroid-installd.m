@@ -13,7 +13,7 @@
 // What does: the bundle goes into a bundle container of containermanagerd's, the app gets
 // its data container, and a rebuild of LaunchServices' database asks installd what is
 // installed: it reports the bundles of its containers, ours too, and they are registered
-// as user apps. An IPA's app without extensions is registered alone instead, as installd
+// as user apps. An IPA's app is registered alone instead, with its plug-ins, as installd
 // registers an install (registerOne): the rebuild has installd enumerate every installed
 // item (4758 on iOS 27.3.1, 32.6 s of a 35.5 s install of a small app on an iPhone 14 under
 // x86Sim; registering the one app took 0.1 s). Apps encrypted by the App Store (FairPlay)
@@ -413,35 +413,60 @@ static RegisterBundle const rebuildRegistration = ^BOOL(NSString* ident, NSStrin
   return rebuilt && (present ? path && registeredAt(ident, path, info) : !required);
 };
 
-// The app at `path` (in its bundle container) registered alone, as installd registers an install: the dictionary
-// installd gives LaunchServices for a containerized user app (MobileInstallation's legacy app dictionary: the keys of
-// iOS 27.3.1's for an ad-hoc app, the rest at their defaults) through LSInstallInfo. Needs the entitlement
-// com.apple.private.coreservices.can-register-install-results. NO for an app with extensions, which need records of
-// their own: the rebuild registers those.
-static BOOL registerOne(NSString* ident, NSString* path, NSDictionary* info) {
-  NSFileManager* fm = NSFileManager.defaultManager;
-  for (NSString* dir in @[@"PlugIns", @"Extensions"])
-    if ([fm contentsOfDirectoryAtPath:[path stringByAppendingPathComponent:dir] error:nil].count) return NO;
-  NSString* data = container(@"MCMAppDataContainer", ident, nil).path;
-  if (!data.length) return NO;
+// One bundle's dictionary as installd gives it LaunchServices for a containerized app or plug-in (MobileInstallation's
+// legacy dictionary: the keys iOS 27.3.1's has for an ad-hoc one, the rest at their defaults); its data container is
+// `cls`'s, made if it is not there yet. nil without a container.
+static NSMutableDictionary* legacyDictionary(NSString* type, NSString* cls, NSString* ident, NSString* path,
+                                             NSDictionary* info) {
+  NSString* data = container(cls, ident, nil).path;
+  if (!data.length) return nil;
   NSMutableDictionary* d = [@{
-    @"ApplicationType": @"User", @"CFBundleIdentifier": ident, @"Path": path,
-    @"BundleContainer": path.stringByDeletingLastPathComponent, @"Container": data, @"IsContainerized": @YES,
+    @"ApplicationType": type, @"CFBundleIdentifier": ident, @"Path": path, @"Container": data, @"IsContainerized": @YES,
     @"EnvironmentVariables": @{@"HOME": data, @"CFFIXED_USER_HOME": data, @"TMPDIR": [data stringByAppendingPathComponent:@"tmp"]},
     @"CodeInfoIdentifier": ident, @"CodeSigningInfoNotAuthoritative": @YES, @"SignatureVersion": @132096,
-    @"IsAdHocSigned": @NO, @"IsDeletable": @YES, @"IsPlaceholder": @NO, @"CompatibilityState": @0, @"GroupContainers": @{},
+    @"IsAdHocSigned": @NO, @"IsPlaceholder": @NO, @"CompatibilityState": @0, @"GroupContainers": @{},
   } mutableCopy];
   for (NSString* k in @[@"CFBundleShortVersionString", @"CFBundleVersion"])
     if ([info[k] isKindOfClass:NSString.class]) d[k] = info[k];
+  return d;
+}
+
+// The app at `path` (in its bundle container) registered alone, as installd registers an install: its dictionary and
+// one for each of its plug-ins (PlugIns/*.appex: ApplicationType PluginKitPlugin, their own data containers,
+// PluginOwnerBundleID the app) through LSInstallInfo. Needs the entitlement
+// com.apple.private.coreservices.can-register-install-results. NO for an app with ExtensionKit extensions
+// (Extensions/), or one whose plug-ins do not all come out registered: the rebuild registers those.
+static BOOL registerOne(NSString* ident, NSString* path, NSDictionary* info) {
+  NSFileManager* fm = NSFileManager.defaultManager;
+  if ([fm contentsOfDirectoryAtPath:[path stringByAppendingPathComponent:@"Extensions"] error:nil].count) return NO;
+  NSMutableDictionary* d = legacyDictionary(@"User", @"MCMAppDataContainer", ident, path, info);
+  if (!d) return NO;
+  d[@"BundleContainer"] = path.stringByDeletingLastPathComponent;
+  d[@"IsDeletable"] = @YES;
+  NSMutableArray* all = [NSMutableArray arrayWithObject:d];
+  NSString* plugIns = [path stringByAppendingPathComponent:@"PlugIns"];
+  for (NSString* name in [fm contentsOfDirectoryAtPath:plugIns error:nil]) {
+    if (![name.pathExtension isEqualToString:@"appex"]) continue;
+    NSString* pp = [plugIns stringByAppendingPathComponent:name];
+    NSDictionary* pinfo = installDictionary([pp stringByAppendingPathComponent:@"Info.plist"]);
+    NSString* pid = [pinfo isKindOfClass:NSDictionary.class] ? pinfo[@"CFBundleIdentifier"] : nil;
+    NSMutableDictionary* pd = [pid isKindOfClass:NSString.class]
+        ? legacyDictionary(@"PluginKitPlugin", @"MCMPluginKitPluginDataContainer", pid, pp, pinfo) : nil;
+    if (!pd) return NO;
+    pd[@"PluginOwnerBundleID"] = ident;
+    [all addObject:pd];
+  }
   LSApplicationWorkspace* ws = [NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace];
-  LSInstallInfo* record = [[NSClassFromString(@"LSInstallInfo") alloc] initWithLegacyDictionaries:@[d] personasWithAttributes:@[]];
+  LSInstallInfo* record = [[NSClassFromString(@"LSInstallInfo") alloc] initWithLegacyDictionaries:all personasWithAttributes:@[]];
   NSError* err = nil;
   NSDate* t0 = [NSDate date];
   id done = record ? [ws registerContainerizedApplicationWithInstallInfo:record operationUUID:[NSUUID UUID] requestContext:nil
                                                             saveObserver:nil registrationError:&err] : nil;
-  BOOL ok = done && [ws applicationIsInstalled:ident] && registeredAt(ident, path, info);
-  NSLog(@"%@ registered alone=%d in %.2f s%@", ident, ok, -t0.timeIntervalSinceNow,
-        err ? [@": " stringByAppendingString:err.localizedDescription] : @"");
+  LSApplicationProxy* proxy = [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:ident];
+  NSUInteger plugs = proxy.plugInKitPlugins.count;
+  BOOL ok = done && [ws applicationIsInstalled:ident] && registeredAt(ident, path, info) && plugs == all.count - 1;
+  NSLog(@"%@ registered alone=%d with %lu of %lu plug-ins in %.2f s%@", ident, ok, (unsigned long) plugs,
+        (unsigned long) all.count - 1, -t0.timeIntervalSinceNow, err ? [@": " stringByAppendingString:err.localizedDescription] : @"");
   return ok;
 }
 
