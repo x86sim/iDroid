@@ -201,6 +201,7 @@ struct ExecImage {
   int64_t mtime_ns;
   int32_t host_pid;
   int32_t fd;
+  uint8_t uuid[16];  // its LC_UUID once mapped (proc_pidinfo's p_uuid); zero without one
 };
 // The guest path and the image of a process's executable (false: no such process).
 bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out);

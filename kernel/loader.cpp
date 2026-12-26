@@ -1461,6 +1461,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
       platform = rd<uint32_t>(cmds + off + 8);
     }
+    if (cmd == 0x1b /* LC_UUID */ && size >= 24) memcpy(out->uuid, cmds + off + 8, sizeof out->uuid);
     if (filetype == 2 && cmd == 0x1d /* LC_CODE_SIGNATURE */ && size >= 16) {
       const uint32_t dataoff = rd<uint32_t>(cmds + off + 8);
       const uint32_t datasize = rd<uint32_t>(cmds + off + 12);

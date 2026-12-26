@@ -1583,6 +1583,11 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     _exit(127);
   }
   {
+    // p_uuid (proc_pidinfo): logd matches a message's sender by it to the image its format strings are in
+    shm::Hold h(g->lock);
+    memcpy(self().image.uuid, exe.uuid, sizeof exe.uuid);
+  }
+  {
     char host_path[path::kMax], canonical_path[path::kMax];
     if (path::resolve(resolved, true, host_path, canonical_path) == 0) {
       struct stat st;

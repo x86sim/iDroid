@@ -56,6 +56,7 @@ struct Image {
   uint32_t platform = 2;  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
   uint8_t cdhash[20] = {};
   bool has_cdhash = false;
+  uint8_t uuid[16] = {};  // LC_UUID (proc_pidinfo's p_uuid); zero without one
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
 int map_dylinker(const char* guest_path, Image* out);
