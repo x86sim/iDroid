@@ -52,6 +52,9 @@
 #include "ipc.h"
 #include "jetsam.h"
 #include "kevent.h"
+#if IDROID_JIT
+#include "gdbstub.h"
+#endif
 #include "loader.h"
 #include "log.h"
 #include "maps_reader.h"
@@ -1828,6 +1831,9 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     launch_boost::begin_with(cpu_topo::info());
     if (gpu::frame_thread(false, true)) g_frame_thread_sent = true;
   }
+#if IDROID_JIT
+  gdbstub::init_from_env(envp_in);
+#endif
   idroid_enter_guest_regs(&r.x[0]);
 }
 

@@ -3,6 +3,9 @@
 #include "signals.h"
 #include "hostlink.h"
 #include "proc.h"
+#if IDROID_JIT
+#include "gdbstub.h"
+#endif
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -88,6 +91,7 @@ constexpr uint32_t kTrackpadMagic = 0x50544449;  // 'IDTP'
 constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kMemoryWarningMagic = 0x574d4449;  // 'IDMW'
+constexpr uint32_t kDebugAttachMagic = 0x42444449;  // 'IDDB'
 constexpr uint32_t kKeyboardKeyMagic = 0x4b4b4449;  // 'IDKK'
 constexpr uint32_t kKeyboardLedMagic = 0x4c4b4449;  // 'IDKL'
 struct KeyboardOutput {
@@ -281,6 +285,15 @@ void* touch_main(void* arg) {
       continue;
     } else if (magic == kMemoryWarningMagic) {
       proc::post_memorystatus(w[0] ? w[0] : 0x2u);
+      continue;
+    } else if (magic == kDebugAttachMagic) {
+#if IDROID_JIT
+      if (int32_t hp = proc::host_pid_of(static_cast<int32_t>(w[0])); hp > 0) {
+        sigval sv{};
+        sv.sival_int = gdbstub::kToolSigValue;
+        sigqueue(hp, SIGUSR1, sv);
+      }
+#endif
       continue;
     } else if (magic == kSensorMagic) {
       in.kind = Input::kSensor;

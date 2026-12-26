@@ -123,6 +123,11 @@ link = "panel"
 dir = "in"
 what = "x86sim: simulated memory warning (EVFILT_MEMORYSTATUS)"
 [[magic]]
+tag = "IDDB"
+link = "panel"
+dir = "in"
+what = "x86sim: attach debugger to guest pid (SIGUSR1 with tool sigval)"
+[[magic]]
 tag = "IDKB"
 link = "panel"
 dir = "in"
