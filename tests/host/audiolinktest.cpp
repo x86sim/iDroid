@@ -19,6 +19,7 @@
 
 namespace idroid {
 namespace identity { bool mac() { return false; } }
+namespace proc { void post_memorystatus(uint32_t) {} }
 void logf(const char*, ...) {}
 
 // Join the link thread in the test instead of detaching it.
