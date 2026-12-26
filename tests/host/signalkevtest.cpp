@@ -105,6 +105,12 @@ void unwatch_proc(int32_t pid) {
   if (pid != 101 || !g_proc_sub.exchange(0)) g_bad_unwatches.fetch_add(1);
 }
 bool poll_children() { return false; }
+uint32_t memorystatus_state(uint32_t* flags_out) {
+  if (flags_out) *flags_out = 0;
+  return 0;
+}
+void set_memorystatus_watched(bool) {}
+uint32_t watch_memorystatus() { return 0; }
 }  // namespace proc
 
 namespace threads {
