@@ -17,9 +17,9 @@
 // registers an install (registerOne): the rebuild has installd enumerate every installed
 // item (4758 on iOS 27.3.1, 32.6 s of a 35.5 s install of a small app on an iPhone 14 under
 // x86Sim; registering the one app took 0.1 s). Apps encrypted by the App Store (FairPlay)
-// are refused: nothing here can decrypt them. Unsigned arm64 Mach-O binaries in the bundle are given an ad-hoc code
-// signature (LC_CODE_SIGNATURE), because dyld refuses unsigned code even though ikernel
-// accepts any signature. The main executables among them (the app's, its extensions') are
+// are refused: nothing here can decrypt them. Unsigned arm64 Mach-O binaries in the
+// bundle are given an ad-hoc code signature (LC_CODE_SIGNATURE), because dyld refuses
+// unsigned code even though ikernel accepts any signature. The main executables among them (the app's, its extensions') are
 // signed—or re-signed if their existing signature lacks keychain entitlements—with a team
 // and the entitlements that make TEAM.BUNDLE_ID their keychain access group: securityd
 // refuses keychain calls from a client whose entitlements name no access group
