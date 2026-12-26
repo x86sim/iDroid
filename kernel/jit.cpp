@@ -263,7 +263,7 @@ struct Levers {
   // Speed 17: import stubs linked directly to their GOT slot's current target, guarded
   bool stublink = true;
   // Perf 14: guest registers kept in host registers across blocks (31: SP)
-  std::array<int8_t, 4> pins{-1, -1, -1, -1};
+  Dynarmic::A64::PinnedRegisters pins;
 };
 const Levers& levers() {
   static const Levers l = [] {
@@ -273,10 +273,9 @@ const Levers& levers() {
     v.interp = static_cast<size_t>(num("IDROID_JIT_INTERP", 2));
     v.stublink = num("IDROID_JIT_STUBLINK", 1) != 0;
     const char* pin = getenv("IDROID_JIT_PIN");
-    if (!pin) pin = "31,0,8,19";  // as libarm64jit
-    int i = 0;
-    for (const char* q = pin; *q && i < 4;) {
-      v.pins[i++] = static_cast<int8_t>(atoi(q));
+    if (!pin) pin = "31,0,8,19,1,30,20,9,10";  // as libarm64jit
+    for (const char* q = pin; *q;) {
+      v.pins.Add(atoi(q));
       while (*q && *q != ',') q++;
       if (*q == ',') q++;
     }
@@ -1130,7 +1129,7 @@ void set_cache_dir(const char* dir) {
   {
     const Levers& l = levers();
     u64 h = (l.unchecked ? 1 : 0) | (l.stublink ? 2 : 0) | (static_cast<u64>(l.interp) << 8);
-    for (int i = 0; i < 4; ++i) h = h * 131 + static_cast<uint8_t>(l.pins[i]);
+    l.pins.ForEach([&](int guest, int) { h = h * 131 + guest; });
     k ^= h * 0xd6e8feb86659fd93ull;
   }
   g_cache_key = k;
