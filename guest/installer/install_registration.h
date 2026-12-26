@@ -7,6 +7,7 @@
 - (NSURL*)bundleURL;
 - (NSString*)bundleIdentifier;
 - (NSString*)bundleVersion;
+- (NSArray*)plugInKitPlugins;
 @end
 
 // 旧记录和新版可能有相同的 ID。核对注册路径及构建号，允许 /var 和 /private/var 别名。
