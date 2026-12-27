@@ -91,3 +91,4 @@ Runtime-keep-renderable-two-plane-XR10-surface-targe.patch
 Runtime-query-the-copy-aspect-for-linear-image-align.patch
 Runtime-disable-tile-image-reads-on-Mali-r49p1.patch
 Runtime-use-a-second-Vulkan-queue-for-presenting-on-.patch
+Runtime-support-external-memory-drawables-in-GENERAL.patch

@@ -490,6 +490,8 @@ class Host {
       window.mode_width = static_cast<uint16_t>(display->width());
       window.mode_height = static_cast<uint16_t>(display->height());
       rvg_android_set_native_window(display->window());
+      const RvgAndroidAhbSink ahb_sink = display->ahb_sink();
+      rvg_android_set_ahb_sink(&ahb_sink);
       config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;
