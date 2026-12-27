@@ -54,6 +54,7 @@ gpu-resolve-real-host-VkDeviceAddress-for-unpinned-b.patch
 graphics-the-precompile-replay-s-marker-covers-its-l.patch
 guest-reclaim-idle-queue-buffers-on-region-exhaustio.patch
 Android-present-directly-via-AHardwareBuffer-and-SYN.patch
+pool-support-mapping-Shared-pool-pieces-via-exported.patch
 window-a-host-that-never-opens-the-window-takes-any-.patch
 device-choice-a-headless-build-takes-a-GPU-without-V.patch
 rt-platform-the-runtime-picks-a-pass-s-own-inputs-fo.patch

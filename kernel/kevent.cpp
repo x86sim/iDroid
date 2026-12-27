@@ -2736,7 +2736,10 @@ static void reset_queues(bool exec) {
       }
     }
   }
-  for (auto entry : g_queue_fds) close(entry.fd);
+  for (auto entry : g_queue_fds) {
+    if (trap::forget_exec_fd) trap::forget_exec_fd(entry.fd, 0);
+    close(entry.fd);
+  }
   g_queue_fds.clear();
   g_replacing.clear();
   g_workq_kq = -1;

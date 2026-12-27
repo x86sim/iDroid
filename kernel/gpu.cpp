@@ -49,6 +49,7 @@ constexpr int32_t kIOReturnNotOpen = static_cast<int32_t>(0xE00002CD);
 constexpr int32_t kIOReturnExclusiveAccess = static_cast<int32_t>(0xE00002C5);
 constexpr int32_t kIOReturnNotReady = static_cast<int32_t>(0xE00002D8);
 constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
+constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xE00002F0);
 
 // ---- the two interfaces, as their clients speak them ---------------------------------------------
 //
@@ -74,6 +75,8 @@ constexpr uint32_t kRgfxSelFeatures = 3;
 constexpr uint32_t kRgfxSelSubmitBatch = 5;
 constexpr uint32_t kRgfxSelTakeAnswers = 7;
 constexpr uint32_t kRgfxSelSurfaceRetire = 9;
+constexpr uint32_t kRgfxSelPoolTake = 16;
+constexpr uint32_t kRgfxSelPoolGive = 17;
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
 constexpr uint32_t kRgfxSelQueueCreate = 0x103;
@@ -323,7 +326,27 @@ std::vector<int> g_connecting;
 std::mutex g_connect_lock;
 uint32_t g_generation = 0;        // bumped at the client's end: a connection of before is stale
 std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
+struct PoolBlock {
+  uint64_t va;
+  uint64_t size;
+};
+std::map<uint64_t, PoolBlock> g_pool_blocks;  // pool offset -> mapped guest VA & size
+std::vector<int> g_pending_pool_fds;          // in-flight PoolTake dma-buf fds (g_lock)
 int g_opens = 0;  // the 'RGFX' connections this process holds
+
+void close_pending_pool_fd_locked(int& fd) {
+  if (fd < 0) return;
+  auto it = std::find(g_pending_pool_fds.begin(), g_pending_pool_fds.end(), fd);
+  if (it != g_pending_pool_fds.end()) g_pending_pool_fds.erase(it);
+  ::close(fd);
+  fd = -1;
+}
+
+void close_pending_pool_fd(int& fd) {
+  if (fd < 0) return;
+  std::lock_guard<std::mutex> hold(g_lock);
+  close_pending_pool_fd_locked(fd);
+}
 
 // --log frames: this process's calls to the host. The completion thread's sleep is
 // left out. Keep the lock off the log write, and out of a fork's child.
@@ -397,9 +420,12 @@ bool send_only(int fd, const gpulink::Request& rq, const void* struct_in) {
 }
 
 // One request and its reply. The reply's bytes past its header land in `bytes`, a file it
-// carries in *passed.
+// carries in *passed. When track_pool_fd is true (caller holds no locks), the reply's recvmsg
+// and descriptor registration into g_pending_pool_fds are serialized with fork under g_lock so
+// a forked child cannot inherit an untracked in-flight dma-buf fd.
 bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink::Reply& rp,
-              std::vector<uint8_t>& bytes, int* passed = nullptr, bool* submitted = nullptr) {
+              std::vector<uint8_t>& bytes, int* passed = nullptr, bool* submitted = nullptr,
+              bool track_pool_fd = false) {
   if (!send_only(fd, rq, struct_in)) return false;
   if (submitted) *submitted = true;
   ssize_t n;
@@ -416,6 +442,70 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   }
   iovec in = {recv_buf, recv_cap};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];
+  auto finish = [&](const msghdr& reply, ssize_t got_n) -> bool {
+    int got = -1;
+    bool cmsg_bad = false;
+    for (cmsghdr* cm = CMSG_FIRSTHDR(const_cast<msghdr*>(&reply)); cm;
+         cm = CMSG_NXTHDR(const_cast<msghdr*>(&reply), cm)) {
+      if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+      if (cm->cmsg_len < CMSG_LEN(0)) {
+        cmsg_bad = true;
+        continue;
+      }
+      const size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+      for (size_t i = 0; i < count; ++i) {
+        int fd_in = -1;
+        memcpy(&fd_in, CMSG_DATA(cm) + i * sizeof(int), sizeof fd_in);
+        if (got < 0) got = fd_in;
+        else if (fd_in >= 0) {
+          ::close(fd_in);
+          cmsg_bad = true;
+        }
+      }
+    }
+    bool ok = got_n >= static_cast<ssize_t>(sizeof rp) && !cmsg_bad &&
+              (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
+    if (ok) {
+      memcpy(&rp, recv_buf, sizeof rp);
+      ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(got_n) &&
+           rp.scalars_out <= gpulink::kScalars;
+    }
+    if (ok) {
+      if (rp.struct_out_size) bytes.assign(recv_buf + sizeof rp, recv_buf + got_n);
+      else bytes.clear();
+    }
+    if (ok && passed) {
+      if (track_pool_fd && got >= 0) g_pending_pool_fds.push_back(got);
+      *passed = got;
+    } else if (got >= 0) {
+      ::close(got);
+    }
+    return ok;
+  };
+  if (track_pool_fd) {
+    for (;;) {
+      pollfd pfd{fd, POLLIN, 0};
+      const int pr = poll(&pfd, 1, -1);
+      if (pr < 0) {
+        if (errno == EINTR && !thread_ending()) continue;
+        return false;
+      }
+      if (pr == 0) continue;
+      msghdr reply{};
+      reply.msg_iov = &in;
+      reply.msg_iovlen = 1;
+      reply.msg_control = control;
+      reply.msg_controllen = sizeof control;
+      std::lock_guard<std::mutex> hold(g_lock);
+      n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+      if (n < 0) {
+        if ((errno == EINTR && !thread_ending()) || errno == EAGAIN || errno == EWOULDBLOCK)
+          continue;
+        return false;
+      }
+      return finish(reply, n);
+    }
+  }
   msghdr reply{};
   reply.msg_iov = &in;
   reply.msg_iovlen = 1;
@@ -426,45 +516,20 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   do n = recvmsg(fd, &reply, MSG_CMSG_CLOEXEC);
   while (n < 0 && errno == EINTR && !thread_ending());
   if (n < 0) return false;  // No control message was received.
-  int got = -1;
-  bool cmsg_bad = false;
-  for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm)) {
-    if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
-    if (cm->cmsg_len < CMSG_LEN(0)) {
-      cmsg_bad = true;
-      continue;
-    }
-    const size_t count = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-    for (size_t i = 0; i < count; ++i) {
-      int fd_in = -1;
-      memcpy(&fd_in, CMSG_DATA(cm) + i * sizeof(int), sizeof fd_in);
-      if (got < 0) got = fd_in;
-      else if (fd_in >= 0) {
-        ::close(fd_in);
-        cmsg_bad = true;
-      }
-    }
-  }
-  bool ok = n >= static_cast<ssize_t>(sizeof rp) && !cmsg_bad &&
-            (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
-  if (ok) {
-    memcpy(&rp, recv_buf, sizeof rp);
-    ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
-  }
-  if (ok) {
-    if (rp.struct_out_size) bytes.assign(recv_buf + sizeof rp, recv_buf + n);
-    else bytes.clear();
-  }
-  if (ok && passed) *passed = got;
-  else if (got >= 0) ::close(got);
-  return ok;
+  return finish(reply, n);
 }
 
 // A connection of this process's client for one call, the client opened at the first.
 // When require_open is true, returns -2 if the shared client has no open contexts (g_opens == 0).
-int take_connection(uint32_t* generation, uint64_t* owner, bool require_open) {
+// When only_gen is non-null, refuses to open or reuse a different client generation/owner and
+// returns -3 if the specified client has already ended.
+int take_connection(uint32_t* generation, uint64_t* owner, bool require_open,
+                    const uint32_t* only_gen = nullptr, const uint64_t* only_owner = nullptr) {
   {
     std::lock_guard<std::mutex> hold(g_lock);
+    if (only_gen &&
+        (g_generation != *only_gen || g_client == 0 || (only_owner && g_client != *only_owner)))
+      return -3;
     if (require_open && g_opens == 0) return -2;
     *generation = g_generation;
     if (!g_idle.empty()) {
@@ -481,6 +546,9 @@ int take_connection(uint32_t* generation, uint64_t* owner, bool require_open) {
   uint64_t client = 0, key = 0;
   {
     std::lock_guard<std::mutex> hold(g_lock);
+    if (only_gen &&
+        (g_generation != *only_gen || g_client == 0 || (only_owner && g_client != *only_owner)))
+      return -3;
     if (*generation != g_generation) return -2;
     if (!g_idle.empty()) {
       int fd = g_idle.back();
@@ -605,13 +673,18 @@ ShmUpgrade attach_shm_rpc(int fd, gpulink::ShmRpc** out_rpc) {
 }
 
 // Dedicated ordered socket (and optional shared-memory RPC ring) for one-way calls and ordered
-// synchronous calls (g_ordered_lock held).
-int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rpc, bool require_open) {
+// synchronous calls (g_ordered_lock held). When only_gen is non-null, returns -3 if that client
+// generation/owner has already ended instead of opening or attaching to a reopened client.
+int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rpc, bool require_open,
+                 const uint32_t* only_gen = nullptr, const uint64_t* only_owner = nullptr) {
   *out_rpc = nullptr;
   int fd = -1;
   bool try_shm = false;
   {
     std::lock_guard<std::mutex> hold(g_lock);
+    if (only_gen &&
+        (g_generation != *only_gen || g_client == 0 || (only_owner && g_client != *only_owner)))
+      return -3;
     if (require_open && g_opens == 0) return -2;
     *generation = g_generation;
     if (g_ordered_fd >= 0) {
@@ -630,7 +703,7 @@ int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rp
     }
   }
   if (fd < 0) {
-    fd = take_connection(generation, owner, require_open);
+    fd = take_connection(generation, owner, require_open, only_gen, only_owner);
     if (fd < 0) return fd;
     std::lock_guard<std::mutex> hold(g_lock);
     auto it = std::find(g_busy.begin(), g_busy.end(), fd);
@@ -698,7 +771,9 @@ void forget_queue_locked(uint64_t obj_id) { std::erase(g_queues, obj_id); }
 
 bool is_long_blocking_call(gpulink::Op op, uint32_t selector, const std::string& struct_in) {
   if (op == gpulink::kEventExport || op == gpulink::kEventImport) return true;
-  if (selector == kRgfxSelTakeAnswers || selector == kRgfxSelSurfaceBlock) return true;
+  if (selector == kRgfxSelTakeAnswers || selector == kRgfxSelSurfaceBlock ||
+      selector == kRgfxSelPoolTake)
+    return true;
   if (selector == kRgfxSelSubmit && struct_in.size() >= sizeof(uint32_t)) {
     uint32_t type = 0;
     memcpy(&type, struct_in.data(), sizeof type);
@@ -820,6 +895,7 @@ void end_client() {
   g_region_fd = -1;
   g_client = g_key = 0;
   g_blocks.clear();
+  g_pool_blocks.clear();
   g_generation++;
 }
 
@@ -989,19 +1065,40 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   uint32_t generation = 0;
   uint64_t owner = 0;
   gpulink::Reply rp{};
+  int recv_fd = -1;
   bool submitted = false;
   bool answered = false;
 
   if (!pooled) {
     std::lock_guard<std::mutex> order(g_ordered_lock);
     bool one_way = false;
+    bool have_give_target = false;
+    uint32_t give_gen = 0;
+    uint64_t give_owner = 0;
     {
       std::lock_guard<std::mutex> hold(g_lock);
       if (require_open && g_opens == 0) return kIOReturnNotOpen;
+      if (op == gpulink::kMethod && selector == kRgfxSelPoolGive && in.size() == 1 && out.empty()) {
+        // Unmap the Shared pool block before telling the host to give it back, and pin the
+        // give to this exact client generation/owner so a concurrent close+reopen cannot give
+        // back a new client's block at the same pool offset.
+        auto it = g_pool_blocks.find(in[0]);
+        if (it == g_pool_blocks.end()) return kIOReturnNotFound;
+        const PoolBlock b = it->second;
+        g_pool_blocks.erase(it);
+        vm::release(b.va, b.size);
+        memobj::bump_maps_gen();
+        have_give_target = true;
+        give_gen = g_generation;
+        give_owner = g_client;
+      }
       one_way = can_send_one_way_locked(op, selector, in, struct_in, out);
     }
     gpulink::ShmRpc* rpc = nullptr;
-    const int fd = take_ordered(&generation, &owner, &rpc, require_open);
+    const int fd = take_ordered(&generation, &owner, &rpc, require_open,
+                                have_give_target ? &give_gen : nullptr,
+                                have_give_target ? &give_owner : nullptr);
+    if (fd == -3) return 0;  // owning client ended; CONTEXT_CLOSE already reclaimed its pool blocks
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
     if (one_way) {
@@ -1028,7 +1125,9 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     const int fd = take_connection(&generation, &owner, require_open);
     if (fd == -2) return kIOReturnNotOpen;
     if (fd < 0) return kIOReturnNotReady;
-    answered = exchange(fd, rq, struct_in.data(), rp, struct_out, nullptr, &submitted);
+    answered = exchange(fd, rq, struct_in.data(), rp, struct_out,
+                        selector == kRgfxSelPoolTake ? &recv_fd : nullptr, &submitted,
+                        selector == kRgfxSelPoolTake);
     // Closing the accelerator shuts down the socket even if the host has
     // not yet entered surface_block. Remember this connection's client id,
     // not the possibly reopened client. A failed send cannot have queued a packet.
@@ -1037,13 +1136,17 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     give_connection(fd, generation, answered);
   }
   if (!answered) {
+    close_pending_pool_fd(recv_fd);
     // The client ended under the call (its close here, or the host's end).
     struct_out.clear();
     return selector == kRgfxSelWaitCompletions ? kIOReturnNotOpen : kIOReturnAborted;
   }
   for (size_t i = 0; i < out.size(); ++i) out[i] = rp.out[i];
   if (struct_out.size() > struct_out_max) struct_out.resize(struct_out_max);
-  if (rp.result != 0) return rp.result;
+  if (rp.result != 0) {
+    close_pending_pool_fd(recv_fd);
+    return rp.result;
+  }
   if (op == gpulink::kMethod &&
       (selector == kRgfxSelQueueCreate || selector == kRgfxSelQueueDestroy ||
        selector == kRgfxSelSubmit || selector == kRgfxSelSubmitBatch)) {
@@ -1074,6 +1177,64 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       }
     }
   }
+  if (op == gpulink::kMethod && selector == kRgfxSelPoolTake) {
+    bool map_failed = false;
+    uint64_t give_offset = 0;
+    {
+      std::lock_guard<std::mutex> hold(g_lock);
+      if (generation != g_generation) {
+        close_pending_pool_fd_locked(recv_fd);
+        return kIOReturnNotOpen;
+      }
+      if (recv_fd < 0 || rp.map_size == 0 || out.size() < 3 || out[2] != rp.map_size) {
+        close_pending_pool_fd_locked(recv_fd);
+        map_failed = true;
+        give_offset = out.size() >= 2 ? out[1] : 0;
+      } else {
+        const uint64_t va = vm::allocate(rp.map_size);
+        void* mapped =
+            va ? mmap(reinterpret_cast<void*>(va), rp.map_size, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_FIXED, recv_fd, static_cast<off_t>(rp.map_offset))
+               : MAP_FAILED;
+        const int err = errno;
+        close_pending_pool_fd_locked(recv_fd);
+        if (!va || mapped == MAP_FAILED) {
+          if (va) vm::release(va, rp.map_size);
+          logf("ikernel: no mapping of GPU pool block at %#llx (%llu bytes, off %#llx, errno %d)",
+               (unsigned long long)out[1], (unsigned long long)rp.map_size,
+               (unsigned long long)rp.map_offset, err);
+          map_failed = true;
+          give_offset = out[1];
+        } else {
+          out[0] = va;
+          g_pool_blocks[out[1]] = {va, rp.map_size};
+          memobj::bump_maps_gen();
+          return 0;
+        }
+      }
+    }
+    if (map_failed) {
+      // Return the unmapped block to gpu-host ONLY if this exact client generation/owner is still
+      // alive; otherwise its close already reclaimed every pool block via CONTEXT_CLOSE.
+      uint32_t g2 = 0;
+      uint64_t o2 = 0;
+      const int gfd = take_connection(&g2, &o2, false, &generation, &owner);
+      if (gfd >= 0) {
+        gpulink::Request grq{};
+        grq.magic = gpulink::kMagic;
+        grq.op = gpulink::kMethod;
+        grq.selector = kRgfxSelPoolGive;
+        grq.scalars_in = 1;
+        grq.in[0] = give_offset;
+        gpulink::Reply grp{};
+        std::vector<uint8_t> gbytes;
+        const bool gok = exchange(gfd, grq, nullptr, grp, gbytes);
+        give_connection(gfd, g2, gok);
+      }
+      return kIOReturnNoMemory;
+    }
+  }
+  if (recv_fd >= 0) ::close(recv_fd);
   if (selector != kRgfxSelOpenContext && rp.map_size == 0) return 0;
   std::lock_guard<std::mutex> hold(g_lock);
   if (generation != g_generation) return kIOReturnNotOpen;
@@ -1171,6 +1332,13 @@ bool pci_ids(uint32_t* vendor_id, uint32_t* device_id) {
   return true;
 }
 bool is_host_pidfd(int fd) { return fd >= 0 && fd == g_host_pidfd; }
+
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  if (is_host_pidfd(fd)) return true;
+  std::lock_guard<std::mutex> hold(g_ram_lock);
+  return fd == g_ram_fd;
+}
 bool has_host() {
   if (!g_present || g_host.empty() || g_host_pid <= 0) return false;
   if (g_host_pidfd < 0) return kill(g_host_pid, 0) == 0 || errno == EPERM;
@@ -1280,6 +1448,8 @@ void close(uint32_t type) {
   if (!g_host.empty()) {
     // The process's connections share its one client at the host, which the last ends.
     if (g_opens > 0) return;
+    // Unmap Shared pool blocks before closing the host client (and posting CONTEXT_CLOSE).
+    for (const auto& [offset, b] : g_pool_blocks) vm::release(b.va, b.size);
     end_client();
     if (g_window) vm::release(g_window, g_record.region_size);
     g_window = 0;
@@ -1299,6 +1469,8 @@ void reset() {
     g_calls = {};
   }
   std::lock_guard<std::mutex> hold(g_lock);
+  for (int fd : g_pending_pool_fds) ::close(fd);
+  g_pending_pool_fds.clear();
   g_opens = 0;
   g_window = 0;  // vm::reset dropped it
   if (!g_host.empty()) {
@@ -1309,6 +1481,8 @@ void reset() {
 }
 
 void before_fork() {
+  // Keep pool/region mapping publication and teardown on one side of fork (before vm::before_fork).
+  g_lock.lock();
   g_plain_lock.lock();
   // Keep recvmsg, relocation and cache publication on one side of fork.
   g_ram_lock.lock();
@@ -1318,6 +1492,7 @@ void after_fork(bool child) {
   g_ram_lock.unlock();
   if (child) close_plain();
   g_plain_lock.unlock();
+  g_lock.unlock();
 }
 
 void reset_after_fork() {
@@ -1364,6 +1539,12 @@ void reset_after_fork() {
     g_client = g_key = 0;
     g_blocks.clear();
   }
+  // Drop inherited in-flight PoolTake fds and writable Shared pool mappings without sending
+  // PoolGive for the parent's blocks.
+  for (int fd : g_pending_pool_fds) ::close(fd);
+  g_pending_pool_fds.clear();
+  for (const auto& [offset, b] : g_pool_blocks) vm::release(b.va, b.size);
+  g_pool_blocks.clear();
   if (g_window) vm::release(g_window, g_record.region_size);
   g_window = 0;
   g_opens = 0;

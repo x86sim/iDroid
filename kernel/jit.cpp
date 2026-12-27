@@ -66,6 +66,7 @@
 #include "gdbstub.h"
 #include "jit_cache.h"
 #include "log.h"
+#include "pthread_cancel.h"
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
@@ -151,6 +152,39 @@ idroid_guest_word_fault_hi:
 idroid_guest_word_recover:
     movl $-1, %eax
     ret
+    .section .text.cancel_syscall,"ax",@progbits
+    .p2align 4
+    .globl idroid_cancel_syscall
+    .globl idroid_cancel_syscall_lo
+    .globl idroid_cancel_syscall_hi
+    .globl idroid_cancel_syscall_eintr
+    .type idroid_cancel_syscall, @function
+idroid_cancel_syscall:
+    movq %rdi, %r11
+    movq %rsi, %rax
+    movq %rdx, %rdi
+    movq %rcx, %rsi
+    movq %r8, %rdx
+    movq %r9, %r10
+    movq 8(%rsp), %r8
+    movq 16(%rsp), %r9
+    testq %r11, %r11
+    jz .Lcs_plain
+idroid_cancel_syscall_lo:
+    movl (%r11), %ecx
+    andl $0x3c, %ecx
+    cmpl $0x08, %ecx
+    je idroid_cancel_syscall_eintr
+    syscall
+idroid_cancel_syscall_hi:
+    ret
+.Lcs_plain:
+    syscall
+    ret
+idroid_cancel_syscall_eintr:
+    movq $-4, %rax
+    ret
+    .size idroid_cancel_syscall, .-idroid_cancel_syscall
     .section .note.GNU-stack,"",@progbits
     .text
 )");
@@ -1310,6 +1344,15 @@ extern "C" void idroid_signal_entry(int sig, siginfo_t* si, void* ctx) {
   }
   if ((sig == SIGILL || sig == SIGTRAP || sig == SIGFPE || sig == SIGSYS) && si->si_code > 0)
     idroid::jit::host_fault(sig, si, hc);
+  if (sig == idroid::kCancelSignal) {
+    if (idroid::ThreadHost* th = idroid::current_thread()) {
+      if (rip >= reinterpret_cast<uint64_t>(idroid_cancel_syscall_lo) &&
+          rip < reinterpret_cast<uint64_t>(idroid_cancel_syscall_hi) &&
+          idroid::pthread_cancel::should_cancel_active(&th->cancel_flags)) {
+        hc->uc_mcontext.gregs[REG_RIP] = reinterpret_cast<greg_t>(idroid_cancel_syscall_eintr);
+      }
+    }
+  }
   if (sig == idroid::kDebugAttachSignal && si && si->si_code == SI_QUEUE &&
       si->si_value.sival_int == idroid::gdbstub::kToolSigValue) {
     idroid::gdbstub::note_request_signal();

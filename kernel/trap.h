@@ -8,6 +8,7 @@
 //   0               indirect BSD syscall, number in x0, arguments from x1
 //   positive        BSD syscall; on error PSTATE.C is set and x0 = errno
 #pragma once
+#include <sys/types.h>
 #include <cstddef>
 #include <cstdint>
 #include "arch.h"
@@ -53,6 +54,12 @@ bool synthetic_device(const char* host_path);
 bool is_anonymous_pipe(int fd);
 int guest_pipe2(int* fds, int flags);
 void close_exec_pipes();
+void begin_in_flight_cloexec() __attribute__((weak));
+void end_in_flight_cloexec() __attribute__((weak));
+void record_exec_cloexec(int fd) __attribute__((weak));
+void forget_exec_fd(int fd, uint64_t gen = 0) __attribute__((weak));
+void reconcile_exec_fds_after_fork() __attribute__((weak));
+int replace_matching_slot(int source, int target, dev_t old_dev, ino_t old_ino) __attribute__((weak));
 
 // NECP result readiness and lifetime (bsd_net.cpp) and effective en0 IPv4 (bsd_if.cpp).
 uint32_t net_ipv4_source();
@@ -63,6 +70,7 @@ void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);
 int necp_clofork(int fd, int flags = -1);
 void net_fd_closed(int fd);
+void net_fd_received(int fd);
 bool net_is_internal_fd(int fd);
 bool icmp_poll_err_is_readable(int fd);
 ssize_t icmp_format_errqueue_packet(int fd, uint8_t ee_type, uint8_t ee_code, uint32_t offender_ip,
@@ -86,6 +94,7 @@ void codesign_after_fork(bool child);
 
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
+Sys set_fd_nosigpipe(int fd, bool on);
 int spawn_open(const char* name, int flags, unsigned mode);
 Sys checked_truncate(const char* name, int64_t length);
 bool is_open_receiver(int fd);

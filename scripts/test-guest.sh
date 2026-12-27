@@ -22,6 +22,9 @@ if [ -z "$*" ]; then TESTS="$TESTS sigwait"; fi
 if [ -z "$*" ]; then TESTS="$TESTS cpunumber"; fi
 if [ -z "$*" ]; then TESTS="$TESTS clockrate"; fi
 if [ -z "$*" ]; then TESTS="$TESTS spawncred"; fi
+if [ -z "$*" ]; then TESTS="$TESTS spawnsetsid"; fi
+if [ -z "$*" ]; then TESTS="$TESTS socknosigpipe"; fi
+if [ -z "$*" ] && [ "${IDROID_TARGET:-shell}" != shell ]; then TESTS="$TESTS localpeer"; fi
 if [ "${IDROID_PREPARE:-}" != skip ]; then
   # The isolated HID tests stage themselves. Only prepare the shared system
   # (which stops a running shell guest) if a test actually needs it.

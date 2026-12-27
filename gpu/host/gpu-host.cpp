@@ -90,6 +90,7 @@
 #include "RgfxDeferredAnswers.hpp"
 #include "RgfxFeatures.hpp"
 #include "RgfxIdChunks.hpp"
+#include "RgfxPoolBlocks.hpp"
 #include "RgfxQueuePublish.hpp"
 #include "RgfxRegionSpans.hpp"
 #include "RgfxSharedEventPorts.hpp"
@@ -201,6 +202,7 @@ constexpr int32_t kIOReturnNotOpen = static_cast<int32_t>(0xE00002CD);
 constexpr int32_t kIOReturnTimeout = static_cast<int32_t>(0xE00002D6);
 constexpr int32_t kIOReturnNotReady = static_cast<int32_t>(0xE00002D8);
 constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
+constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xE00002F0);
 
 // The guest's page: a block's granularity, as the arm64 kext's.
 constexpr uint64_t kPage = 0x4000;
@@ -214,6 +216,9 @@ constexpr uint64_t kDisplayBlock = 0x10000;
 // surface block's parts (RgfxSurfaceBlocks.hpp): the span its holders map, the hold room, the
 // runs, one run a surface here.
 constexpr uint64_t kSurfaceRamBase = 0x100000000ull;
+// The Shared pool's guest physical range, well clear of kSurfaceRamBase and 2 MiB-aligned.
+constexpr uint64_t kPoolPhysBaseMin = 0x1000000000ull;
+constexpr uint64_t kPoolPhysLen = 2ull << 30;
 constexpr uint64_t kSurfaceSpan = kPage;
 constexpr uint64_t kSurfaceRunsFrom = kSurfaceSpan + RGFX_SURFACE_HOLD_ROOM;
 constexpr uint64_t kSurfaceTotal = kSurfaceRunsFrom + 0x1000;
@@ -240,6 +245,7 @@ bool g_trace = false;  // --trace: a line for each command buffer the GPU comple
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
 bool g_trace_pipelines = false;  // Correlate device-loss records even when a command buffer never completes.
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
+bool g_pool = true;  // --no-pool: disable the Shared pool (shared buffers fall back to region)
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 bool g_guest_work_hint = true;  // account for app work before the host's display copy
 
@@ -387,6 +393,7 @@ struct Client {
   uint32_t context = 0;
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
+  std::map<uint64_t, uint64_t> pool_blocks;  // pool offset -> bytes
   // Under blocks_lock_. A guest can retry a failed allocation thousands of times a second.
   uint64_t block_misses = 0, last_miss_log_ns = 0;
   std::vector<Queue> queues;
@@ -483,6 +490,14 @@ class Host {
     config.struct_size = sizeof config;
     config.callbacks = &cb;
     config.guest_arch = RVG_GUEST_ARCH_ARM64;
+    if (g_pool) {
+      constexpr uint64_t kPoolAlign = 2ull << 20;
+      const uint64_t after_ram = (kSurfaceRamBase + ram_size_ + kPoolAlign - 1) & ~(kPoolAlign - 1);
+      cb.pool_add_fd = &Host::on_pool_add_fd;
+      cb.pool_remove = &Host::on_pool_remove;
+      config.pool_physical_address = std::max(kPoolPhysBaseMin, after_ram);
+      config.pool_physical_length = kPoolPhysLen;
+    }
     // The display's window, the image reader's: the library draws what is presented into it.
     RvgWindowConfig window = {};
     window.struct_size = sizeof window;
@@ -500,6 +515,8 @@ class Host {
       say("no graphics device (status %u)", status);
       return false;
     }
+    pool_base_ = rvg_graphics_device_pool_range(device_, &pool_len_);
+    if (pool_len_ > 0) pool_worker_ = std::thread([this] { pool_worker_loop(); });
     region_ = static_cast<volatile uint8_t*>(rvg_graphics_device_region(device_, &size_));
     // The framebuffer driver's start (ReimsGraphics::start): the device checked, reset, its
     // features taken, the control rings' counts taken as they stand, then the driver ready.
@@ -530,9 +547,12 @@ class Host {
     // texture.
     uint32_t carried = RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_COMMIT_ORDER;
     if (surfaces_in_place_) carried |= RGFX_FEATURE_SURFACE_ORDER;
+    if (pool_len_ > 0 && (features_ & RGFX_FEATURE_POOL))
+      carried |= RGFX_FEATURE_MANAGED_BUFFER_SLABS;
     write_reg(RGFX_REG_DRIVER_FEATURES_LO, static_cast<uint32_t>(features_) & carried);
-    constexpr uint64_t kCarriedHi = RGFX_FEATURE_PIPELINE_KEYS | RGFX_FEATURE_PIPELINE_ANSWERS;
-    write_reg(RGFX_REG_DRIVER_FEATURES_HI, static_cast<uint32_t>((features_ & kCarriedHi) >> 32));
+    uint64_t carried_hi = RGFX_FEATURE_PIPELINE_KEYS | RGFX_FEATURE_PIPELINE_ANSWERS;
+    if (pool_len_ > 0) carried_hi |= RGFX_FEATURE_POOL | RGFX_FEATURE_POOL_ADDRESSES;
+    write_reg(RGFX_REG_DRIVER_FEATURES_HI, static_cast<uint32_t>((features_ & carried_hi) >> 32));
     produced_ = load64(ring0_submit() + kProducer);
     consumed_ = load64(ring0_complete() + kConsumer);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY);
@@ -573,6 +593,11 @@ class Host {
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
+    say("pool: %s (%llu MiB at %#llx)",
+        (taken_ & RGFX_FEATURE_POOL)
+            ? ((taken_ & RGFX_FEATURE_POOL_ADDRESSES) ? "shared dma-buf, addressed" : "shared dma-buf")
+            : "none (shared buffers in region)",
+        (unsigned long long)(pool_len_ >> 20), (unsigned long long)pool_base_);
     apply_placement();
     MemWarm::SurfaceProvider surface_provider{};
     surface_provider.ctx = this;
@@ -638,6 +663,7 @@ class Host {
       gpulink::Reply rp = {};
       struct_out.clear();
       int pass_fd = -1;
+      bool close_pass_fd = false;
       switch (rq.op) {
         case gpulink::kHello: {
           Record r = {};
@@ -906,11 +932,15 @@ class Host {
             break;
           }
           rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out);
+          rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out,
+                           &pass_fd, &close_pass_fd);
           if (rp.result != kIOReturnSuccess)
             VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
                     rq.selector, rp.result);
-          if (rq.op == gpulink::kMethodNoReply) continue;
+          if (rq.op == gpulink::kMethodNoReply) {
+            if (close_pass_fd && pass_fd >= 0) close(pass_fd);
+            continue;
+          }
           break;
         case gpulink::kAttachShmRpc: {
           if (!client) {
@@ -951,7 +981,9 @@ class Host {
           rp.result = kIOReturnUnsupported;
       }
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
-      if (!send_packet(fd, rp, struct_out, pass_fd)) break;
+      const bool sent = send_packet(fd, rp, struct_out, pass_fd);
+      if (close_pass_fd && pass_fd >= 0) close(pass_fd);
+      if (!sent) break;
     }
   serve_done:
     if (peer) {
@@ -1054,6 +1086,13 @@ class Host {
             (unsigned long long)b.ram_offset, b.holds.size(), (unsigned long long)b.cpu_gen,
             b.making ? ", making" : "", b.releasing ? ", releasing" : "", b.idle ? ", idle" : "",
             b.written ? ", written" : "", b.writes.size());
+    }
+    {
+      std::lock_guard<std::mutex> phold(pool_lock_);
+      uint64_t total_pool = 0;
+      for (const auto& [gpa, p] : pool_pieces_) total_pool += p.length;
+      say("pool: %zu pieces (%llu MiB mapped of %llu MiB range)", pool_pieces_.size(),
+          (unsigned long long)(total_pool >> 20), (unsigned long long)(pool_len_ >> 20));
     }
     for (auto& [id, c] : clients_) {
       say("client %llu (%s): context %llu, %zu queues, %d calls in flight, wakes %llu%s", (unsigned long long)id,
@@ -1752,11 +1791,13 @@ class Host {
   void close_context(Client& c) {
     std::vector<Queue> queues;
     std::map<uint64_t, uint64_t> blocks;
+    std::map<uint64_t, uint64_t> pool_blocks;
     bool had;
     {
       std::lock_guard<std::mutex> hold(lock_);
       queues.swap(c.queues);
       blocks.swap(c.blocks);
+      pool_blocks.swap(c.pool_blocks);
       if (!queues.empty()) queue_waiters_.removed();
       had = c.has_context;
     }
@@ -1803,7 +1844,8 @@ class Host {
         blocks_changed_.notify_all();
       }
     }
-    VERBOSE("context %u closed (%zu queues, %zu blocks)", c.context, queues.size(), blocks.size());
+    VERBOSE("context %u closed (%zu queues, %zu blocks, %zu pool blocks)", c.context, queues.size(),
+            blocks.size(), pool_blocks.size());
   }
 
   // ikernel has already unmapped a freed block. A device release may still take a whole
@@ -2083,14 +2125,15 @@ class Host {
   }
 
   int32_t call(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
-               const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+               const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out,
+               int* pass_fd = nullptr, bool* close_pass_fd = nullptr) {
     {
       std::lock_guard<std::mutex> hold(lock_);
       if (c.closed) return kIOReturnNotOpen;
       c.calls++;
     }
     const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out);
+    int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out, pass_fd, close_pass_fd);
     const uint64_t took =
         g_verbose
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
@@ -2147,7 +2190,8 @@ class Host {
   }
 
   int32_t dispatch(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
-                   const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+                   const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out,
+                   int* pass_fd = nullptr, bool* close_pass_fd = nullptr) {
     const uint64_t* in = rq.in;
     uint64_t* out = rp.out;
     const uint32_t n_in = rq.scalars_in, n_out = rq.scalars_out;
@@ -2173,7 +2217,9 @@ class Host {
         out[1] = kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
                  kRgfxKextFeatureDeferredAnswers |
                  (taken_ & RGFX_FEATURE_PIPELINE_KEYS ? uint64_t{kRgfxKextFeatureSharedPipelines} : 0) |
-                 (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0);
+                 (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0) |
+                 (taken_ & RGFX_FEATURE_POOL ? uint64_t{kRgfxKextFeaturePool} : 0) |
+                 (taken_ & RGFX_FEATURE_POOL_ADDRESSES ? uint64_t{kRgfxKextFeaturePoolAddresses} : 0);
         out[2] = kRgfxSelectorMap;
         return kIOReturnSuccess;
       case kRgfxAccelMethodDeviceInfo: {
@@ -2801,6 +2847,102 @@ class Host {
         surface_writes_.retire(in[0], in[1]);
         // Keep current lifetime/disconnect progress wakes separate from writer targeting.
         if (surface_retire_waiters_) surface_changed_.notify_all();
+        return kIOReturnSuccess;
+      }
+      case kRgfxAccelMethodPoolTake: {
+        if (n_in != 1 || (n_out != 3 && n_out != 4)) return kIOReturnBadArgument;
+        if (!pool_len_ || !(taken_ & RGFX_FEATURE_POOL) || !pass_fd || !close_pass_fd)
+          return kIOReturnUnsupported;
+        if (!rgfxPoolTakeLength(in[0])) return kIOReturnBadArgument;
+        uint32_t context = 0;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          if (!c.has_context) return kIOReturnBadArgument;
+          context = c.context;
+        }
+        RgfxPoolTake take = {};
+        take.header.type = RGFX_CMD_POOL_TAKE;
+        take.context = context;
+        take.length = in[0];
+        std::vector<uint8_t> reply;
+        const int32_t r = post(bytes_of(take), RGFX_EVT_POOL_BLOCK, &reply, nullptr, gone, false, 0,
+                               &c.closed);
+        if (r != kIOReturnSuccess) return r;
+        if (!rgfxPoolAnswerWhole(static_cast<uint32_t>(reply.size()))) return kIOReturnInternalError;
+        RgfxPoolBlock answer = {};
+        memcpy(&answer, reply.data(), std::min(sizeof answer, reply.size()));
+        switch (answer.status) {
+          case RGFX_STATUS_OK:
+            break;
+          case RGFX_STATUS_REFUSED:
+            return kIOReturnNoMemory;
+          case RGFX_STATUS_INVALID_ARGUMENT:
+            return kIOReturnBadArgument;
+          default:
+            return kIOReturnInternalError;
+        }
+        if (!rgfxPoolAnswerFits(pool_len_, in[0], answer.pool_offset, answer.length))
+          return kIOReturnInternalError;
+        const uint64_t gpa = pool_base_ + answer.pool_offset;
+        int duped = -1;
+        uint64_t fd_offset = 0;
+        {
+          std::lock_guard<std::mutex> phold(pool_lock_);
+          auto it = pool_pieces_.upper_bound(gpa);
+          if (it != pool_pieces_.begin()) {
+            --it;
+            if (it->second.fd >= 0 && gpa >= it->first &&
+                answer.length <= it->second.length && gpa - it->first <= it->second.length - answer.length) {
+              duped = fcntl(it->second.fd, F_DUPFD_CLOEXEC, 3);
+              fd_offset = it->second.fd_offset + (gpa - it->first);
+            }
+          }
+        }
+        if (duped < 0) {
+          say("pool: no dmabuf piece for gpa %#llx len %#llx (giving back)",
+              (unsigned long long)gpa, (unsigned long long)answer.length);
+          RgfxPoolGive give = {};
+          give.header.type = RGFX_CMD_POOL_GIVE;
+          give.context = context;
+          give.pool_offset = answer.pool_offset;
+          give.length = answer.length;
+          post(bytes_of(give));
+          return kIOReturnNoMemory;
+        }
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          c.pool_blocks[answer.pool_offset] = answer.length;
+        }
+        out[0] = 0;  // mapped guest VA, filled by ikernel
+        out[1] = answer.pool_offset;
+        out[2] = answer.length;
+        if (n_out == 4)
+          out[3] = (taken_ & RGFX_FEATURE_POOL_ADDRESSES) ? answer.gpu_address : 0;
+        rp.map_offset = fd_offset;
+        rp.map_size = answer.length;
+        *pass_fd = duped;
+        *close_pass_fd = true;
+        return kIOReturnSuccess;
+      }
+      case kRgfxAccelMethodPoolGive: {
+        if (n_in != 1 || n_out != 0) return kIOReturnBadArgument;
+        uint32_t context = 0;
+        uint64_t length = 0;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          if (!c.has_context) return kIOReturnBadArgument;
+          auto it = c.pool_blocks.find(in[0]);
+          if (it == c.pool_blocks.end()) return kIOReturnNotFound;
+          context = c.context;
+          length = it->second;
+          c.pool_blocks.erase(it);
+        }
+        RgfxPoolGive give = {};
+        give.header.type = RGFX_CMD_POOL_GIVE;
+        give.context = context;
+        give.pool_offset = in[0];
+        give.length = length;
+        post(bytes_of(give));
         return kIOReturnSuccess;
       }
       default:
@@ -4911,6 +5053,81 @@ class Host {
   uint64_t shown_block_ = 0;    // its in-place block's offset, 0 if unknown
   uint32_t presents_refused_ = 0;
 
+  static void on_pool_add_fd(void* ctx, uint64_t gpa, void* /*host_ptr*/, uint64_t len,
+                             int dmabuf_fd, uint64_t fd_offset) {
+    Host* h = static_cast<Host*>(ctx);
+    const int duped = dmabuf_fd >= 0 ? fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 3) : -1;
+    if (duped < 0) {
+      say("pool: reject piece at %#llx (dmabuf_fd=%d, dup failed: %s)", (unsigned long long)gpa,
+          dmabuf_fd, dmabuf_fd >= 0 ? strerror(errno) : "invalid fd");
+      {
+        std::lock_guard<std::mutex> hold(h->pool_lock_);
+        h->pool_events_.push_back({false, gpa});
+      }
+      h->pool_cv_.notify_one();
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> hold(h->pool_lock_);
+      auto it = h->pool_pieces_.find(gpa);
+      if (it != h->pool_pieces_.end() && it->second.fd >= 0) close(it->second.fd);
+      h->pool_pieces_[gpa] = {duped, fd_offset, len};
+      h->pool_events_.push_back({true, gpa});
+    }
+    h->pool_cv_.notify_one();
+  }
+
+  static void on_pool_remove(void* ctx, uint64_t gpa, uint64_t /*len*/) {
+    Host* h = static_cast<Host*>(ctx);
+    {
+      std::lock_guard<std::mutex> hold(h->pool_lock_);
+      auto it = h->pool_pieces_.find(gpa);
+      if (it != h->pool_pieces_.end()) {
+        if (it->second.fd >= 0) close(it->second.fd);
+        h->pool_pieces_.erase(it);
+      }
+      h->pool_events_.push_back({false, gpa});
+    }
+    h->pool_cv_.notify_one();
+  }
+
+  void pool_worker_loop() {
+    pthread_setname_np(pthread_self(), "gpu-pool");
+    for (;;) {
+      PoolEvent ev{};
+      {
+        std::unique_lock<std::mutex> hold(pool_lock_);
+        pool_cv_.wait(hold, [&] { return !pool_events_.empty(); });
+        ev = pool_events_.front();
+        pool_events_.pop_front();
+      }
+      if (ev.add) {
+        const RvgStatus st = rvg_graphics_device_pool_added(device_, ev.gpa);
+        if (st != RVG_OK) say("pool: pool_added(%#llx) failed (%u)", (unsigned long long)ev.gpa, st);
+      } else {
+        const RvgStatus st = rvg_graphics_device_pool_removed(device_, ev.gpa);
+        if (st != RVG_OK) say("pool: pool_removed(%#llx) failed (%u)", (unsigned long long)ev.gpa, st);
+      }
+    }
+  }
+
+  struct PoolPiece {
+    int fd = -1;
+    uint64_t fd_offset = 0;
+    uint64_t length = 0;
+  };
+  struct PoolEvent {
+    bool add = false;
+    uint64_t gpa = 0;
+  };
+  uint64_t pool_base_ = 0;
+  uint64_t pool_len_ = 0;
+  std::mutex pool_lock_;
+  std::condition_variable pool_cv_;
+  std::map<uint64_t, PoolPiece> pool_pieces_;
+  std::deque<PoolEvent> pool_events_;
+  std::thread pool_worker_;
+
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
   GpuPerf perf_{say};
@@ -5087,6 +5304,8 @@ int main(int argc, char** argv) {
       }
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
+    } else if (!strcmp(argv[arg], "--no-pool")) {
+      g_pool = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
       g_frame_hint = false;
     } else if (!strcmp(argv[arg], "--no-guest-work-hint")) {
@@ -5112,6 +5331,7 @@ int main(int argc, char** argv) {
             "  --trace-frames   display request stages in monotonic ns, including failed copies\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
+            "  --no-pool        disable the Shared pool (shared buffers fall back to the region)\n"
             "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
             "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
             "  --no-guest-work-hint  use the host's work duration for both frame hint sessions\n"

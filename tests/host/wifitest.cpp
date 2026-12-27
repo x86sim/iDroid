@@ -9,6 +9,7 @@
 //    data-link "en" unit 0, effective en0 IPv4 transitions (VPN/handover), and Wi-Fi
 //    loss with cellular active.
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -1454,6 +1455,49 @@ void test_idle_bssid_noise_suppressed() {
   close(fd);
 }
 
+void test_kev_socket_cloexec_and_fork() {
+  int fd = wifi::open_kev_socket();
+  check(fd >= 0, "open_kev_socket succeeds for cloexec check");
+  if (fd < 0) return;
+
+  // Guest-facing endpoint must match XNU PF_SYSTEM SYSPROTO_EVENT (F_GETFD == 0).
+  int guest_fl = fcntl(fd, F_GETFD);
+  check(guest_fl == 0, "open_kev_socket guest endpoint has F_GETFD == 0");
+
+  // Private writer peer (>= 920) must keep FD_CLOEXEC and be reported internal.
+  int peer_fd = -1;
+  for (int cand = 920; cand < 1024; ++cand) {
+    if (wifi::is_internal_fd(cand)) {
+      peer_fd = cand;
+      break;
+    }
+  }
+  check(peer_fd >= 920, "open_kev_socket private writer peer is registered internal");
+  check(peer_fd >= 0 && fcntl(peer_fd, F_GETFD) == FD_CLOEXEC,
+        "open_kev_socket private writer peer keeps FD_CLOEXEC");
+
+  // Across fork, the guest endpoint remains open with F_GETFD == 0 while the
+  // internal writer peer is closed in the child.
+  wifi::before_fork();
+  pid_t child = fork();
+  wifi::after_fork(child == 0);
+  check(child >= 0, "fork for kev inheritance check");
+  if (child == 0) {
+    int cfl = fcntl(fd, F_GETFD);
+    int pfl = peer_fd >= 0 ? fcntl(peer_fd, F_GETFD) : -1;
+    int perr = peer_fd >= 0 ? errno : EBADF;
+    _exit((cfl == 0 && pfl < 0 && perr == EBADF) ? 0 : 1);
+  }
+  if (child > 0) {
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "fork child inherits kev guest endpoint with F_GETFD == 0 and closes internal peer");
+  }
+
+  wifi::on_fd_closed(fd);
+  close(fd);
+}
+
 }  // namespace
 
 int main() {
@@ -1469,6 +1513,7 @@ int main() {
   test_bad_guest_pointers();
   test_kev_filter_and_concurrency();
   test_idle_bssid_noise_suppressed();
+  test_kev_socket_cloexec_and_fork();
 
   if (g_failures) {
     fprintf(stderr, "wifitest: %d failure(s)\n", g_failures);

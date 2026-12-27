@@ -48,12 +48,15 @@ is built and is tested: [gpu/README.md](../../gpu/README.md).
     queues; deterministic `out[0] = count`).
 
   All other calls — including `SurfaceBlockRelease` (selector `8`, which validates the
-  caller's hold synchronously while offloading device writeback), single-object `Submit`
-  (selector `0x105`, which returns a nonzero host sequence number for non-queue destroys),
-  and tracked queue destroys — remain synchronous `kMethod` calls. Long-blocking calls
-  (`TakeAnswers`, `SurfaceBlock`, `kEventExport`, `kEventImport`, and shader/pipeline
-  compilation `Submit`s) use separate pooled connections and drain pending one-way packets
-  on the ordered connection first via a synchronous `Features` (selector `3`) barrier.
+  caller's hold synchronously while offloading device writeback), `PoolGive` (selector `17`,
+  which unmaps the Shared pool block in `ikernel` before returning it on the ordered channel
+  so preceding destroys arrive first), single-object `Submit` (selector `0x105`, which returns
+  a nonzero host sequence number for non-queue destroys), and tracked queue destroys — remain
+  synchronous `kMethod` calls. Long-blocking calls (`TakeAnswers`, `SurfaceBlock`, `PoolTake`
+  [selector `16`, which also receives a `dma-buf` fd via `SCM_RIGHTS`], `kEventExport`,
+  `kEventImport`, and shader/pipeline compilation `Submit`s) use separate pooled connections
+  and drain pending one-way packets on the ordered connection first via a synchronous
+  `Features` (selector `3`) barrier.
 - **G3. The device is described before it is opened.** `kHello` returns a device record
   that the bundle is answered from. `--gpu-record FILE` answers from a stored record with
   no host: a device object, nothing drawn (`gpu/record/`).
@@ -63,6 +66,10 @@ is built and is tested: [gpu/README.md](../../gpu/README.md).
     (`map_offset`, `map_size` in a reply);
   - the surface RAM (`kSurfaceRam`), one file from which `ikernel` allocates every
     IOSurface, in whole 16 KiB pages, so the GPU works on a surface's own pages in place;
+  - optionally, Shared pool blocks (`kMethod`, selector `16` `PoolTake`), where the host
+    passes a `dma-buf` fd via `SCM_RIGHTS` alongside a descriptor-relative `map_offset` and
+    `map_size` so `ikernel` maps coherent GPU memory directly into the guest process and
+    unmaps it before `PoolGive` (selector `17`) or client close;
   - optionally, a per-client shared-memory SPSC RPC ring (`kAttachShmRpc`, when `kOpen`
     advertises `kOpenShmRpc`) carrying ordered `kMethod` and `kMethodNoReply` calls
     (`kernel/gpu_shm_rpc.h`).
