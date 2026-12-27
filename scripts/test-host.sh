@@ -684,7 +684,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/procpathtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    tests/host/procpathtest.cpp kernel/proc.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/commpage.cpp \
+    tests/host/procpathtest.cpp kernel/proc.cpp kernel/path.cpp kernel/darwin.cpp kernel/shm.cpp kernel/counter.cpp kernel/commpage.cpp kernel/jetsam.cpp \
     -o build/host/procpathtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/fchmodexttest ]; then
