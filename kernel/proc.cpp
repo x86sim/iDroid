@@ -1757,7 +1757,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
                    __ATOMIC_RELEASE);
   // libpthread learns this class at bsdthread_register and need never set it again.
   // Initialize it only on exec so a later registration cannot replace an explicit policy.
-  threads::qos_nice_reset_self(qos_nice::main_class(spawned_as_app()));
+  threads::qos_nice_reset_self(qos_nice::main_class(spawned_as_app() || is_ui_shell(resolved)));
 
   uint64_t lo, hi;
   auto stack = [&] { return loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port); };
@@ -1854,6 +1854,16 @@ static std::atomic<int> g_ending{0};
 static uint32_t g_proc_type = 0;
 
 bool spawned_as_app() { return g_proc_type == 0x100 || g_proc_type == 0x200; }
+
+bool is_ui_shell(const char* path) {
+  if (!path || !*path) return false;
+  const std::string_view gp(path);
+  return gp == "/System/Library/CoreServices/SpringBoard.app/SpringBoard" ||
+         gp == "/System/Library/CoreServices/Carousel.app/Carousel" ||
+         gp == "/Applications/PineBoard.app/PineBoard";
+}
+
+bool interactive_main_thread() { return spawned_as_app() || (g && is_ui_shell(self().path)); }
 
 bool frame_thread_sent() { return g_frame_thread_sent; }
 

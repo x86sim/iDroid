@@ -4849,7 +4849,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       uint32_t mts_off = threads::g_reg.mach_thread_self_offset;
       const bool has_56 = a[3] && a[4] >= 56;
       const bool has_16 = a[3] && a[4] >= 16;
-      const bool app = proc::spawned_as_app();
+      const bool app = proc::interactive_main_thread();
       if (has_56) {
         uint8_t data[56];
         if (!copy_in(data, a[3], sizeof data)) return Sys::fail(d::EFAULT_);

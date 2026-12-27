@@ -138,7 +138,18 @@ enum Op : uint32_t {
   // A CPU published surface in[0] while still writing it. Invalidate a clean
   // device copy only; this is not a lock or a request for the GPU's pixels.
   kSurfacePublish = 20,
+  // A fire-and-forget client call (same fields as kMethod, no reply packet). Only sent
+  // when the host advertised kOpenOneWay in kOpen's reply, on the client's dedicated
+  // ordered socket so it executes in strict FIFO order ahead of later client calls.
+  kMethodNoReply = 21,
+  // Upgrades an already-open/attached client connection to a shared-memory SPSC RPC ring
+  // (kernel/gpu_shm_rpc.h): replies with out[0] = ring mapping bytes and SCM_RIGHTS memfd,
+  // then serves kMethod / kMethodNoReply records from that mapping while keeping the socket
+  // open for peer-disconnect detection. Only sent when kOpen advertised kOpenShmRpc.
+  kAttachShmRpc = 22,
 };
+inline constexpr uint64_t kOpenOneWay = 1u;
+inline constexpr uint64_t kOpenShmRpc = 2u;
 inline constexpr unsigned kSurfacePolling = 1u;
 inline constexpr unsigned kTimeline = 1u, kTransit = 2u;
 inline constexpr unsigned kShownMax = (kScalars - 1) / 3;
