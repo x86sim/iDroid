@@ -40,6 +40,8 @@ bool pci_ids(uint32_t* vendor_id, uint32_t* device_id);
 bool has_host();
 // The immutable boot-time liveness descriptor, inherited by guest forks.
 bool is_host_pidfd(int fd);
+// Any long-lived GPU-internal descriptor (host pidfd or cached surface RAM fd).
+bool is_internal_fd(int fd);
 // --gpu-only NAME (repeatable): only these programs may see an accelerator.
 void allow_only(const char* program);
 bool restricted();

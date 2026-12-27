@@ -220,8 +220,8 @@ en: Get started
 ru: Начало работы
 en: No computer needed.
 ru: Компьютер не нужен.
-en: Download the app and open it: it walks you through setup on the phone itself, from checking your device to the first boot.
-ru: Скачайте приложение и откройте его: оно проведёт вас через установку прямо на телефоне, от проверки устройства до первого запуска.
+en: <a href="/download/">Download iDroid</a> and open it: it walks you through setup on the phone itself, from checking your device to the first boot.
+ru: <a href="/download/">Скачайте iDroid</a> и откройте его: он проведёт вас через установку прямо на телефоне, от проверки устройства до первого запуска.
 en: Check
 ru: Проверить
 en: The guide checks the processor, kernel, memory, storage and GPU.
@@ -373,10 +373,10 @@ ru: Root внутри ядра: пользоваться им и даже вид
 
 # ---------- /download/ ----------
 
-en: Download iDroid {{version}}: the official APK
-ru: Скачать iDroid {{version}} на Android: официальный APK
-en: Download iDroid {{version}}, the official APK from the project's GitHub releases: free and open source, with its SHA-256 to check. Not on Google Play; there is no paid or MOD version.
-ru: Скачать iDroid {{version}} бесплатно: официальный APK со страницы проекта на GitHub, с открытым кодом и SHA-256 для проверки. В Google Play его нет; платных и MOD-версий не существует.
+en: Download iDroid APK for Android: latest official version
+ru: Скачать iDroid на Android: официальный APK, последняя версия
+en: Download the latest version of iDroid, the official APK: {{apk_mb}} MB, for arm64 phones with Android 11 or later. Free and open source, with its SHA-256 to check. There is no paid or MOD version.
+ru: Скачать последнюю версию iDroid бесплатно: официальный APK, {{apk_mb}} МБ, для телефонов arm64 с Android 11 и новее. Открытый код и SHA-256 для проверки. Платных и MOD-версий не существует.
 en: Download iDroid
 ru: Скачать iDroid
 en: iDroid is one Android app, free and open source. It installs like any other APK; the app then downloads iOS, or <a href="/systems/">another of the systems it runs</a>, from Apple's servers and prepares it on the phone.

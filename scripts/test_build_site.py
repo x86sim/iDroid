@@ -263,7 +263,7 @@ class SiteBuild(unittest.TestCase):
 
     def russian(self, out, apk_url):
         page = (out / "ru/download/index.html").read_text(encoding="utf-8")
-        for part in ('<html lang="ru" data-lang="ru">', "<title>Скачать iDroid 0.10 ", f'href="{apk_url}"',
+        for part in ('<html lang="ru" data-lang="ru">', "<title>Скачать iDroid ", f'href="{apk_url}"',
                      "17 декабря 2026 г.", '<link rel="canonical" href="https://idroid.run/ru/download/">',
                      # Its own pages where there are Russian ones, else the English ones.
                      'class="brand" href="/ru/"', 'href="/devices/"', 'href="/releases/0.10/"'):

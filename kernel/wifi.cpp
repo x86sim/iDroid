@@ -1510,15 +1510,15 @@ bool associated() {
 }
 
 int open_kev_socket() {
+  std::lock_guard<std::mutex> hold(g_kev_lock);
   int pair[2];
-  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair) != 0) return -1;
+  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair) != 0) return -1;
   int write_fd = fcntl(pair[1], F_DUPFD_CLOEXEC, 920);
   close(pair[1]);
   if (write_fd < 0) {
     close(pair[0]);
     return -1;
   }
-  std::lock_guard<std::mutex> hold(g_kev_lock);
   g_kev_sockets.push_back(KevSocket{pair[0], write_fd, 0, 0, 0, false});
   ensure_kev_watcher_locked();
   return pair[0];

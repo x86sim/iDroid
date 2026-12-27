@@ -100,6 +100,8 @@ bool net_is_internal_fd(int) { return false; }
 void net_fd_closed(int) {}
 void necp_duplicated(int, int) {}
 void note_exec_pipe(int) {}
+uint64_t exec_fd_gen(int) { return 0; }
+void forget_exec_fd(int, uint64_t) {}
 int spawn_open(const char*, int, unsigned) { std::abort(); }
 Lock g_open_lock, g_pipe_exec_lock, fd_slots[256];
 std::vector<int> g_pending_opens, g_pending_pipe_dups;

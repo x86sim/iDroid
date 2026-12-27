@@ -131,7 +131,7 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
 // Reports exit; the parent releases kernel objects after confirming host process death.
 void on_exit(int status);
 // Records a suspected culprit tweak .dylib from a SpringBoard crash backtrace (or loaded list)
-// so the safe-mode fallback notice can report which tweak to remove in Sileo.
+// so the safe-mode fallback notice can report which tweak to remove.
 void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 
 // Safe to check while holding a shared lock. Never park a thread with a lock held.
@@ -642,7 +642,7 @@ extern int g_ninsert_libraries;
 // Optional comma-separated executable names for cluster affinity.
 extern const char* g_p_core_programs;
 extern const char* g_e_core_programs;
-extern bool g_sileo_enabled;  // read-only boot decision for the installer
+extern bool g_packages_enabled;  // read-only boot decision for the installer
 extern bool g_tweaks_enabled;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
@@ -696,6 +696,14 @@ void issue_container(int32_t pid, const char* path);
 bool consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
+// The guest process with this host PID, read under one hold of the process table's lock (the
+// LOCAL_PEER* socket options). False: it is no guest process, or one that has been reaped.
+struct PeerIdentity {
+  int32_t pid;
+  Cred cred;
+  bool exited;  // ended, and not reaped yet
+};
+bool peer_identity_of_host_pid(int32_t host_pid, PeerIdentity* out);
 // RUSAGE_CHILDREN: the usage of the guest children this process's wait4 collected (Linux
 // layout). ikernel's own helper processes are not among them.
 void children_usage(struct rusage* out);

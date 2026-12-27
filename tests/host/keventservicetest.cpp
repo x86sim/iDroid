@@ -491,6 +491,13 @@ uint32_t memorystatus_state(uint32_t* flags_out) {
 void set_memorystatus_watched(bool) {}
 uint32_t watch_memorystatus() { return 0; }
 }
+
+#if IDROID_JIT
+namespace gdbstub {
+std::atomic<int> g_req{0};
+void check_request() {}
+}  // namespace gdbstub
+#endif
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}
 void kevent_request(bool manager) { ++requests[manager]; }

@@ -3264,7 +3264,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       const int timeout = static_cast<int>(a[2]);
       int r;
-      {
+      if (n == B_poll && c.th) {
+        r = guest_cancelable_poll(c.th, fds, nfds, timeout);
+      } else {
         threads::BlockingGuard bg(timeout != 0);
         r = poll(fds, nfds, timeout);
       }
@@ -3347,6 +3349,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         uint32_t mask;
         if (!copy_in(&mask, a[5], sizeof mask)) { *out = Sys::fail(d::EFAULT_); return true; }
         r = guest_masked_poll(c.th, mask, fds, nfds, timeout);
+      } else if ((n == B_select || n == B_pselect) && c.th) {
+        r = guest_cancelable_poll(c.th, fds, nfds, timeout);
       } else {
         threads::BlockingGuard bg(timeout != 0);
         r = poll(fds, nfds, timeout);

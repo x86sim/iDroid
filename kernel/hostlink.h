@@ -347,5 +347,6 @@ extern const char* g_volume_socket;
 int volume_open(bool cloexec);
 void volume_before_fork();
 void volume_after_fork(bool child);
+bool is_internal_fd(int fd);
 
 }  // namespace idroid::hostlink

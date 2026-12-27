@@ -229,8 +229,13 @@ struct Reply {
   uint32_t reserved;
   uint64_t client;
   uint64_t key;
-  // A block of the region the client now holds, to map at its window's base + the offset;
-  // a size of 0 is none.
+  // A block to map into the guest process; a size of 0 is none.
+  // - For region-backed calls (Alloc, SurfaceBlock): region offset in the client's kOpen region fd,
+  //   mapped at g_window + map_offset.
+  // - For Shared pool takes (kMethod, selector kRgfxAccelMethodPoolTake = 16): byte offset inside
+  //   the dma-buf fd passed via SCM_RIGHTS on that reply, mapped into a fresh guest VA (returned
+  //   to the guest in out[0]). The guest returns the block via kRgfxAccelMethodPoolGive = 17 after
+  //   ikernel unmaps it.
   uint64_t map_offset;
   uint64_t map_size;
   uint64_t out[kScalars];

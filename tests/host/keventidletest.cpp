@@ -96,6 +96,13 @@ void set_memorystatus_watched(bool) {}
 uint32_t watch_memorystatus() { return 0; }
 }  // namespace proc
 
+#if IDROID_JIT
+namespace gdbstub {
+std::atomic<int> g_req{0};
+void check_request() {}
+}  // namespace gdbstub
+#endif
+
 namespace threads {
 static std::atomic<int> g_wl_requests{0};
 static std::atomic<uint64_t> g_last_wl_id{0};
