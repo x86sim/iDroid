@@ -92,20 +92,20 @@ struct Knote {
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
+  bool pw_listed;             // on this process's EVFILT_PROC/SIGNAL list (see pw_add)
   int edge_fd = -1;
   uint64_t watch_key;  // edge token or Mach port identity, depending on filter
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
+  bool busy;                  // being produced (g_lock may be dropped meanwhile)
+  bool dying;                 // being dropped (g_lock may be dropped meanwhile)
+  bool defer_delete;          // a delete was answered EINPROGRESS (the owner acknowledges)
   proc::ExitWatch* exit_watch;
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
   int32_t p_status;           // its exit status
   uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
   uint32_t mem_seq;             // EVFILT_MEMORYSTATUS: last seen mem_pressure_seq
-  bool busy;                  // being produced (g_lock may be dropped meanwhile)
-  bool dying;                 // being dropped (g_lock may be dropped meanwhile)
-  bool defer_delete;          // a delete was answered EINPROGRESS (the owner acknowledges)
-  bool pw_listed;             // on this process's EVFILT_PROC/SIGNAL list (see pw_add)
   uint32_t wait_token;        // a SYNC_WAIT knote: its waiter's token (0 once the slot is reused)
   uint32_t delivered;         // events handed out (diagnostics)
   uint32_t activations;       // activate() calls: tells one that came while g_lock was dropped
