@@ -1448,12 +1448,19 @@ Sys duplicated(int from, int to, bool clofork = false) {
 // share this lock across fork and descriptor passing. Never hold it over a write.
 shm::Lock* g_status_lock;
 
-// F_SETNOSIGPIPE belongs to the open file description. On anonymous pipes there
-// is no file access time to maintain, so a Linux flag hidden from Darwin keeps
-// the bit across dup, fork and descriptor passing, and drops it on last close.
 bool anonymous_pipe(int fd) {
   struct statfs fs;
   return fstatfs(fd, &fs) == 0 && fs.f_type == PIPEFS_MAGIC;
+}
+
+// F_SETNOSIGPIPE belongs to the open file description. A Linux flag hidden from
+// Darwin (O_NOATIME) keeps the bit across dup, fork and descriptor passing, and
+// drops it on last close. That works for pipes and for FIFOs that have a name:
+// neither has an access time that matters. (Linux lets only a file's owner set
+// the flag; the guest's files are all of the user ikernel runs as.)
+bool pipe_or_fifo(int fd) {
+  struct stat st;
+  return fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode);
 }
 
 // Guest exec replaces the image without a host execve. Host helpers also
@@ -1488,7 +1495,7 @@ template <typename Write, typename ShortWrite>
 ssize_t pipe_write(int fd, Write op, ShortWrite short_write) {
   int flags = fcntl(fd, F_GETFL);
   const bool may_block = flags >= 0 && !(flags & O_NONBLOCK);
-  if (flags < 0 || !(flags & O_NOATIME) || !anonymous_pipe(fd)) {
+  if (flags < 0 || !(flags & O_NOATIME) || !pipe_or_fifo(fd)) {
     threads::BlockingGuard bg(may_block);
     return op();
   }
@@ -1575,7 +1582,7 @@ Sys do_fcntl(const uint64_t* a) {
       shm::Hold hold(*g_status_lock);
       int flags = fcntl(fd, F_GETFL);
       if (flags < 0) return host(flags);
-      if (!anonymous_pipe(fd)) return Sys::fail(d::EINVAL_);
+      if (!pipe_or_fifo(fd)) return Sys::fail(d::EINVAL_);
       if (cmd == 74) return Sys::ok((flags & O_NOATIME) != 0);
       return host(fcntl(fd, F_SETFL, arg ? flags | O_NOATIME : flags & ~O_NOATIME));
     }

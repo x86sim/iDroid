@@ -105,6 +105,13 @@ void record_exec_image(const char* guest_path, char* canonical_out, size_t canon
 int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type,
                     uint16_t* jetsam_flags = nullptr, int32_t* jetsam_priority = nullptr);
 
+// Copy and validate a guest _posix_spawn_posix_cred_info block (XNU bsd/sys/spawn_internal.h).
+// A zero size or null pointer leaves *present false and returns 0. Otherwise returns ERANGE
+// for a size mismatch, EPERM when !privileged, EFAULT on copy_in failure, or EINVAL when
+// POSIX_SPAWN_POSIX_CRED_GROUPS names more than 16 groups.
+int read_spawn_posix_cred(uint64_t addr, uint64_t size, bool privileged,
+                          idroid::cred::SpawnPosixCred* out, bool* present);
+
 // Resolves the executable path for posix_spawn, copying and validating guest
 // _posix_spawn_file_actions via trap::copy_in and applying PSFA_CHDIR sequentially.
 // When `actions_out` is non-null, writes the validated action snapshot into it so the
@@ -608,6 +615,9 @@ Cred& cred();
 // lock (as set_ids), so fork and spawn copy the old list or the new one whole, and
 // groups_seq around the change, so group_list reads one or the other. 0 or an errno.
 int set_groups(const uint32_t* gids, uint32_t n);
+// Apply validated _posix_spawn_posix_cred_info overrides (gid, groups, uid) to `cr`.
+// Caller holds the process table lock (or operates on an unpublished child credential).
+void adopt_posix_cred(Cred& cr, const idroid::cred::SpawnPosixCred& info);
 // Decide and commit under the process lock; result is the selected credential after commit.
 bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result);
 inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
