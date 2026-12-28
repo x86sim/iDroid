@@ -68,7 +68,7 @@ class PointerPacer {
       next_ = 0;
       pad_ = pad;
     }
-    if (move && tick) align(now, tick);
+    if (move && tick) steer(now, tick);
     // A small margin absorbs wakeup jitter at the panel's own rate. Anchor
     // to the previous deadline so it doesn't shorten successive intervals.
     if (now + period_ / 8 < next_) {
@@ -87,27 +87,14 @@ class PointerPacer {
   }
 
  private:
-  // WindowServer samples the pointer on its own beat. When a faster
-  // stream is already being coalesced, aim halfway between samples.
-  // At panel rate, intervene only after missed beats near a deadline.
-  void align(uint64_t now, uint64_t tick) {
-    const uint64_t gap = now - last_;
-    if (!next_ || gap > period_ * 3 / 2) {
-      aligned_ = false;
-      misses_ = 0;
-      previous_ = 0;
-    } else if (!aligned_ && tick <= now && now - tick < period_) {
-      if (gap < period_ * 2 / 3 && tick >= last_) {
-        next_ = tick + period_ / 2;
-        aligned_ = true;
-      } else if (previous_ && tick > previous_ + period_ * 3 / 2 &&
-                 now - tick >= period_ * 2 / 3 && ++misses_ >= 2) {
-        next_ = tick + period_ + period_ / 6;
-        aligned_ = true;
-      }
-    }
-    last_ = now;
-    previous_ = tick;
+  // A dragged window is moved by the moves of the beat before: one that comes about when
+  // WindowServer looks (5 to 7 ms after its cursor's tick on a Ryzen 9800X3D, sooner on a slower
+  // processor) is a beat early or late by chance, and the window stood still every other refresh.
+  // A move due then waits until the moment is past; so do those after it, with the deadline.
+  void steer(uint64_t now, uint64_t tick) {
+    if (tick > now || now - tick > period_ * 60) return;
+    const uint64_t due = std::max(now, next_), place = (due - tick) % period_;
+    if (place >= period_ / 10 && place < period_ * 3 / 5) next_ = due - place + period_ * 3 / 5;
   }
 
   template <class Emit>
@@ -118,9 +105,6 @@ class PointerPacer {
 
   static constexpr unsigned kCapacity = 8;
   uint64_t period_, next_ = 0;
-  uint64_t last_ = 0, previous_ = 0;
-  unsigned misses_ = 0;
-  bool aligned_ = false;
   unsigned sources_ = 0;
   bool pad_ = false;
   unsigned count_ = 0;
