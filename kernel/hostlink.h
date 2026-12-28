@@ -72,8 +72,9 @@
 //     bit 2 eraser, bit 3 barrel), f32 x, f32 y (0..1 across the panel);
 //   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle, 8 back, 16 forward),
 //     u32 flags (bit 0: absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
-//   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, then
-//     zeros;
+//   a scroll: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, u32 ScrollKind, u32 0:
+//     a wheel's turn in its units (0), or a touchpad's (a Mac): fingers moving, in points (1), and
+//     lifted (2);
 //   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
@@ -190,6 +191,8 @@ extern DeviceInfo boot_mice[kMice];
 extern DeviceInfo boot_gamepads[kGamepads];
 void keyboard_leds(unsigned slot, int source, uint32_t mask);
 
+enum ScrollKind : uint32_t { kWheelTurn, kTouchpadMove, kTouchpadEnd };
+
 struct Input {
   enum Kind : uint32_t { kTouch, kTrackpad, kKey, kStylus, kDisconnected, kWheel, kSensor, kDeviceMotion, kGamepad, kMouse,
                          kMouseDevice, kKeyboard, kKeyboardKey, kGamepadDevice, kPadSensor, kPadTouch, kPointer,
@@ -197,7 +200,7 @@ struct Input {
   unsigned slot;
   const DeviceInfo* device;  // device inventory, valid for the synchronous sink call
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; gamepad: buttons; pointer: buttons, flags; compass: 0, cal_flags
+  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor; gamepad: buttons; pointer: buttons, flags; compass: 0, cal_flags; wheel: ScrollKind
   float x, y, z;  // touch: x, y; wheel: x, y; pointer: dx, dy; sensor: x, y, z
   float pressure;  // stylus tip pressure (0..1)
   float altitude;  // stylus tilt from vertical in radians (0..pi/2, 0 = perpendicular)

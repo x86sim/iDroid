@@ -54,10 +54,10 @@ static bool pointer_samples() {
   sent.clear();
   pacer = PointerPacer(100);
   source = {};
-  send(10000, 0, 1, 9000);
-  send(12000, 0, 1, 11000);
-  send(13500, 0, 1, 11000);
-  if (pacer.deadline(0) != 16000 || sent.size() != 1) return false;
+  send(10000, 0, 1, 10000);
+  send(12000, 0, 1, 10000);
+  send(13500, 0, 1, 10000);
+  if (pacer.deadline(0) != 20000 || sent.size() != 1) return false;
   send(14000, 1);
   send(15000);
   if (sent != std::vector<uint64_t>{10000000, 13500000, 14000000, 15000000} ||
@@ -79,18 +79,28 @@ static bool pointer_samples() {
   for (size_t i = 0; i < sent.size(); ++i)
     if (sent[i] != (15100 + i * 100) * 1000) return false;
 
-  // At the panel's own rate, do not shift delivery on a single missed tick.
+  // WindowServer's beat every 10 ms: moves that come 4 ms after it wait until 6, each in its own
+  // beat, a mouse's own small drift and a missing tick aside; those at 8 pass as they come.
   sent.clear();
-  send(20000, 0, 1, 11000);
-  send(30000, 0, 1, 11000);
-  send(40000, 0, 1, 31000);
-  send(50000, 0, 1, 31000);
-  send(60000, 0, 1, 51000);
-  if (pacer.deadline(0) != 62666 || sent.size() != 4) return false;
+  for (uint64_t t : {24000, 34100, 43900, 54000}) {
+    send(t, 0, 1, t == 43900 ? 30000 : t / 10000 * 10000);
+    if (pacer.deadline(0) != t / 10000 * 10000 + 6000) return false;
+    pacer.flush(emit);
+  }
+  if (sent.size() != 4) return false;
+  send(78000, 0, 1, 70000);
+  send(88000, 0, 1, 80000);
+  if (sent.size() != 6 || pacer.deadline(0)) return false;
+  // At four moves a beat too, all of a drag's are handed on together past the moment.
+  send(100000, 1);
+  sent.clear();
+  for (uint64_t t = 112500; t <= 122500; t += 2500) {
+    if (pacer.deadline(0) && pacer.deadline(0) <= t) pacer.flush(emit);
+    send(t, 1, 1, t / 10000 * 10000);
+  }
+  if (sent.size() != 2 || pacer.deadline(0) != 126000) return false;
   pacer.flush(emit);
-  send(100000, 0, 1, 51000);
-  if (sent.size() != 6 || sent[4] != 60000000 || sent.back() != 100000000 ||
-      pacer.deadline(0)) return false;
+  if (sent.size() != 5) return false;
 
   sent.clear();
   pacer = PointerPacer(100);

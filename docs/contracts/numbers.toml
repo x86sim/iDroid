@@ -186,7 +186,7 @@ what = "a pointer event"
 tag = "IDCR"
 link = "panel"
 dir = "in"
-what = "a wheel's turn"
+what = "a scroll: a wheel's turn or a touchpad's move"
 [[magic]]
 tag = "IDSN"
 link = "panel"

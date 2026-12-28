@@ -669,7 +669,7 @@ func TestMacTouchRegistry(t *testing.T) {
 		{"HIDPointerAccelerationType", vStr("HIDTrackpadAcceleration")},
 		{"HIDScrollAccelerationType", vStr("HIDTrackpadScrollAcceleration")},
 		{"HIDPointerResolution", vU32(400 << 16)},
-		{"HIDScrollResolution", vU32(9 << 16)},
+		{"HIDScrollResolution", vU32(400 << 16)},
 	}) {
 		if got, _ := pointer.props.get(want.k); got != want.v {
 			t.Errorf("pointer %s = %v, want %v", want.k, got, want.v)

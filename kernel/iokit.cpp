@@ -3869,6 +3869,7 @@ struct {
   double scroll_x, scroll_y;
   uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
+struct { double x, y; bool open; int source; } g_scroll{};  // points not sent yet; a gesture its end is owed to
 constexpr uint32_t kPointerButtonCount = 5;  // IDPT: left, right, middle, back, forward
 constexpr uint32_t kPointerButtonMask = (1u << kPointerButtonCount) - 1;
 struct PointerButtons { int source; uint32_t mask; };
@@ -4448,7 +4449,7 @@ struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
 };
 static_assert(sizeof(HidScrollEventData) == 28);
 
-void scroll_event(HidService& d, float x, float y, uint64_t timestamp, float z = 0.0f) {
+void scroll_event(HidService& d, float x, float y, uint64_t timestamp, float z = 0.0f, uint32_t options = 0) {
   if (!(fabsf(x) < 32768 && fabsf(y) < 32768 && fabsf(z) < 32768)) return;
   struct {
     HidEventHeader h;
@@ -4459,10 +4460,48 @@ void scroll_event(HidService& d, float x, float y, uint64_t timestamp, float z =
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 6;  // scroll
+  q.e.options = options;
   q.e.x = static_cast<int32_t>(roundf(x * 65536.f));
   q.e.y = static_cast<int32_t>(roundf(y * 65536.f));
   q.e.z = static_cast<int32_t>(roundf(z * 65536.f));
   hid_enqueue(d, &q, sizeof q);
+}
+
+constexpr float kWheelPoints = 40.0f;  // a wheel's unit, as WebKit scrolls a line
+
+// A device that scrolls by points, as WindowServer decides it (a Mac's trackpad, fwprep's macTrackpadService)
+bool scrolls_by_points(const HidService& d) {
+  const Value* v = g_nodes[d.node].props.get("HIDScrollResolution");
+  return v && v->t == Value::kNumber && v->num > (18u << 16);
+}
+
+// A scroll of such a device, as a trackpad's driver sends it: whole points (WindowServer drops the rest of one),
+// taken as they are (no wheel acceleration: a 5 point move went 57), with the gesture's phase. A gesture gets
+// AppKit's responsive scrolling: Settings' sidebar ran at 48 fps by wheel events and runs at 60 so. A wheel's turn
+// has no phase: Maps zooms on it, and pans on a gesture.
+void scroll_points(HidService& d, double x, double y, hostlink::ScrollKind kind, int source, uint64_t timestamp) {
+  constexpr uint32_t kPixelUnits = 4, kAccelerated = 1u << 16, kPhaseShift = 24;
+  enum : uint32_t { kNone = 0, kBegan = 1, kChanged = 2, kEnded = 4 };
+  const uint32_t options = kHidOptAbsolute | kPixelUnits | kAccelerated;
+  if (g_scroll.open && (kind != hostlink::kTouchpadMove || g_scroll.source != source)) {
+    if (kind == hostlink::kTouchpadEnd && g_scroll.source != source) return;
+    scroll_event(d, 0, 0, timestamp, 0, options | kEnded << kPhaseShift);
+    g_scroll = {};
+  }
+  if (kind == hostlink::kTouchpadEnd) return;
+  g_scroll.x += x;
+  g_scroll.y += y;
+  const double px = trunc(g_scroll.x), py = trunc(g_scroll.y);
+  if (px == 0 && py == 0) return;
+  g_scroll.x -= px;
+  g_scroll.y -= py;
+  uint32_t phase = kNone;
+  if (kind == hostlink::kTouchpadMove) {
+    phase = g_scroll.open ? kChanged : kBegan;
+    g_scroll.open = true;
+    g_scroll.source = source;
+  }
+  scroll_event(d, static_cast<float>(px), static_cast<float>(py), timestamp, 0, options | phase << kPhaseShift);
 }
 
 struct HidMotionEventData {  // IOHIDMotionEventData, 40 bytes (tests/guest/hidmotion.c)
@@ -5005,6 +5044,7 @@ void reset_hid_after_fork() {
   memset(g_car_fingers, 0, sizeof g_car_fingers);
   g_stylus = {};
   g_trackpad = {};
+  g_scroll = {};
 }
 
 // IOHIDEventCreateWithBytesInternal reads doubles and a header per child,
@@ -5612,6 +5652,8 @@ void input_from_host(const hostlink::Input& in) {
         if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
       }
     }
+    if (HidService* p = g_scroll.open ? hid_service_for(kUsagePageGenericDesktop, kUsagePointer) : nullptr)
+      scroll_points(*p, 0, 0, hostlink::kTouchpadEnd, in.source, mach_time_of(p->input_time, 0));
     bool release = false;
     if (g_trackpad.source == in.source) {
       release = g_trackpad.dragging;
@@ -5709,10 +5751,9 @@ void input_from_host(const hostlink::Input& in) {
         const double slop = g_trackpad.scrolling ? 0.5 : 4.0;
         if (sx * sx + sy * sy <= slop * slop) return;
         g_trackpad.moved = g_trackpad.scrolling = true;
-        // One Mac wheel unit moves a WebKit document by 40 points.
-        constexpr double kWheelPerPixel = -1.0 / 40.0;
-        scroll_event(*p, static_cast<float>(sx * kWheelPerPixel), static_cast<float>(sy * kWheelPerPixel),
-                     mach_time_of(p->input_time, g_trackpad.sample_ns));
+        const uint64_t at = mach_time_of(p->input_time, g_trackpad.sample_ns);
+        if (scrolls_by_points(*p)) scroll_points(*p, -sx, -sy, hostlink::kTouchpadMove, in.source, at);
+        else scroll_event(*p, static_cast<float>(-sx / kWheelPoints), static_cast<float>(-sy / kWheelPoints), at);
         g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
       };
       if (in.b == 0) {  // finger down
@@ -5802,6 +5843,8 @@ void input_from_host(const hostlink::Input& in) {
       } else {  // finger up / cancel
         if (g_trackpad.pending && in.b == 2) finish_sample();
         g_trackpad.pending = false;
+        if (g_trackpad.two_finger && g_trackpad.scrolling && scrolls_by_points(*p))
+          scroll_points(*p, 0, 0, hostlink::kTouchpadEnd, in.source, mach_time_of(p->input_time, in.time_ns));
         if (in.b == 3) g_trackpad.moved = true;  // a later up cannot complete a cancelled tap
         g_trackpad.down[fi] = false;
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
@@ -5881,8 +5924,15 @@ void input_from_host(const hostlink::Input& in) {
   } else if (in.kind == hostlink::Input::kWheel) {
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
-    if (d && fabsf(in.x) < 4096 && fabsf(in.y) < 4096)
-      scroll_event(*d, in.x, in.y, mach_time_of(d->input_time, 0));
+    if (d && fabsf(in.x) < 4096 && fabsf(in.y) < 4096) {
+      const auto kind = static_cast<hostlink::ScrollKind>(in.a);
+      const uint64_t at = mach_time_of(d->input_time, 0);
+      if (kind > hostlink::kTouchpadEnd) return;
+      const float unit = kind == hostlink::kWheelTurn ? kWheelPoints : 1.0f;
+      if (scrolls_by_points(*d)) scroll_points(*d, in.x * unit, in.y * unit, kind, in.source, at);
+      else if (kind != hostlink::kTouchpadEnd)
+        scroll_event(*d, in.x * unit / kWheelPoints, in.y * unit / kWheelPoints, at);
+    }
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
