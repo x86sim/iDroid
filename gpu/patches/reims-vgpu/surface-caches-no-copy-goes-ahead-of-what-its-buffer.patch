@@ -28,10 +28,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  2 files changed, 289 insertions(+), 16 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index e173438a12aaa105fb027098bdc2b75de933e14f..8244beea8ea0164852456181789ae8999057f276 100644
+index a80df473382c8e47b111cde385c120d89e10a3a4..ac10a7e29b476f17a00897a3fb88e38f959d3520 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -2784,7 +2784,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2813,7 +2813,9 @@ impl<P: Platform> GraphicsDecoder<P> {
          // Its records go at its commit where the platform may hold it, or a buffer before it on
          // its queue, for a buffer of another queue on the GPU ([`Line`]); else at its scheduling,
          // where they did not go at its take.
@@ -42,7 +42,7 @@ index e173438a12aaa105fb027098bdc2b75de933e14f..8244beea8ea0164852456181789ae899
          let order_hold = waits_for_order.then(|| line.ordered_hold());
          let noted = scheduled.clone().map(|s| (submitted.clone(), s));
          let unposted = scheduled.clone().filter(|s| !s.is_posted());
-@@ -2857,6 +2859,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2886,6 +2888,9 @@ impl<P: Platform> GraphicsDecoder<P> {
              // through textures over laid-out caches or their wide homes, the shapes it saw
              // written, and the blocks whose caches' buffers it named objects over told first.
              Some(mut uses) => {

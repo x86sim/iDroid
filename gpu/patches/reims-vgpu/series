@@ -55,6 +55,12 @@ graphics-the-precompile-replay-s-marker-covers-its-l.patch
 guest-reclaim-idle-queue-buffers-on-region-exhaustio.patch
 Android-present-directly-via-AHardwareBuffer-and-SYN.patch
 pool-support-mapping-Shared-pool-pieces-via-exported.patch
+cmdbuf-deal-buffers-with-leading-waits-and-trailing-.patch
+pool-support-guest-write-protection-watch-sync-for-S.patch
+Android-query-driver-AHB-usage-flags-and-allow-mutab.patch
+graphics-use-hardware-sRGB-views-for-linear-RGB-disp.patch
+cmdbuf-forward-used-color-attachment-mask-to-runtime.patch
+graphics-pass-matrix-only-display-colour-via-flat-ve.patch
 window-a-host-that-never-opens-the-window-takes-any-.patch
 device-choice-a-headless-build-takes-a-GPU-without-V.patch
 rt-platform-the-runtime-picks-a-pass-s-own-inputs-fo.patch

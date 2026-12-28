@@ -25,6 +25,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "persona.h"
 #include "mig.h"
 #include "proc.h"
 #include "shm.h"
@@ -187,7 +188,7 @@ PersonaTable* personas() {
       // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it.
       persona_fill(g_personas->info[0], 1000, 5 /*PERSONA_DEFAULT*/, 501,
                    "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
-      persona_fill(g_personas->info[1], 1001, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
+      persona_fill(g_personas->info[1], kPresetProxyPersona, 6 /*PERSONA_SYSTEM_PROXY*/, 0, "systemproxy");
       g_personas->n = 2;
       g_personas->next_id = 2;
       // A watch's launchd spawns nothing into a persona, and its daemons still ask for the
@@ -388,6 +389,15 @@ Sys persona_call(Ctx& c, const uint64_t* a) {
 
 }  // namespace
 
+uint32_t received_persona(uint32_t sent) {
+  const uint32_t own = proc::self_persona();
+  if (own == sent) return sent;
+  PersonaTable* t = personas();
+  if (!t) return sent;
+  shm::Hold h(t->lock);
+  return persona_for_receiver(t->info, t->n, own, sent);
+}
+
 int32_t audit_auid_of(int32_t asid) {
   auto* t = audit_table();
   shm::Hold h(t->lock);
@@ -399,6 +409,13 @@ AuditIdentity audit_identity_of_pid(int32_t pid) {
   shm::Hold change(audit_table()->changes);
   int32_t asid = proc::asid_of_pid(pid);
   return {asid, audit_auid_of(asid)};
+}
+
+bool responsible_identity(int32_t pid, proc::ResponsibleProcess* out, int32_t* auid) {
+  shm::Hold change(audit_table()->changes);
+  if (!proc::responsible_process_of(pid, out)) return false;
+  *auid = audit_auid_of(out->asid);
+  return true;
 }
 
 // launchd's exit status after reboot(): the app (Kernel.watchEnd) tells a shut down from a

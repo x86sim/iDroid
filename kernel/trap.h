@@ -17,6 +17,9 @@
 
 namespace idroid {
 struct ThreadHost;
+namespace proc {
+struct ResponsibleProcess;
+}
 }
 
 namespace idroid::trap {
@@ -48,8 +51,9 @@ Sys bsd(Ctx& c, int num, const uint64_t* a);
 void task_counters(int host_pid, uint8_t (&task)[96], bool want_vsize = true);
 uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
-// In a forked child: forget the parent's psynch mutex handoffs.
-void reset_sync_after_fork();
+// In a forked child, or on exec once the other threads have ended: forget the old psynch
+// mutex handoffs.
+void reset_sync_after_fork(bool exec = false);
 bool synthetic_device(const char* host_path);
 bool is_anonymous_pipe(int fd);
 int guest_pipe2(int* fds, int flags);
@@ -256,10 +260,17 @@ void event_created(const char* host);
 // The audit user id (auid) for an audit session id (bsd_misc.cpp), or -1 (AU_DEFAUDITID).
 int32_t audit_auid_of(int32_t asid);
 
+// The persona a voucher received in a message has for this process (bsd_misc.cpp), given
+// the one it was sent with.
+uint32_t received_persona(uint32_t sent);
+
 // Snapshot membership and metadata across session adoption/reclamation. Call outside
 // the IPC lock; message construction already pins its lookup with that lock.
 struct AuditIdentity { int32_t asid, auid; };
 AuditIdentity audit_identity_of_pid(int32_t pid);
+// The same for the process that answers for pid (proc::responsible_process_of), with its
+// session's auid. false: no such process.
+bool responsible_identity(int32_t pid, proc::ResponsibleProcess* out, int32_t* auid);
 
 // fchmod_extended(fd, uid, gid, mode, xsecurity) (bsd_fs.cpp): the owner and the mode of a
 // descriptor together, an id or a mode of -1 leaving it alone, ACLs not kept; the superuser
@@ -268,6 +279,7 @@ int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode);
 
 // POSIX named semaphores (bsd_fs.cpp).
 Sys named_sem_open(const char* name, int oflag, uint32_t value);
+Sys freadlink(int fd, uint64_t buf, size_t cap);
 Sys named_sem_unlink(const char* name);
 
 // APFS fsctl/ffsctl handlers, path getattrlist, and fd setattrlist (bsd_fs.cpp).
@@ -277,5 +289,7 @@ Sys fsetattrlist_fd(int fd, uint64_t alist, uint64_t buf, size_t size, uint64_t 
 
 const char* bsd_name(int num);
 const char* mach_name(int num);
+bool is_internal_exec_fd(int fd);
+void reset_darwin_proc_prio();
 
 }  // namespace idroid::trap

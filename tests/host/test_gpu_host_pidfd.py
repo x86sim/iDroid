@@ -49,6 +49,7 @@ class GpuHostPidfdTest(unittest.TestCase):
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -97,6 +98,11 @@ struct Ctx {};
 struct Sys { int err; static Sys ok() { return {0}; } static Sys fail(int e) { return {e}; } };
 bool is_open_receiver(int) { return false; }
 bool net_is_internal_fd(int) { return false; }
+bool is_internal_exec_fd(int fd) {
+  return proc::is_image_fd(fd) || fileport::is_internal_fd(fd) ||
+         kevent::is_internal_fd(fd) || wifi::is_internal_fd(fd) || gpu::is_host_pidfd(fd) ||
+         is_open_receiver(fd) || net_is_internal_fd(fd);
+}
 void net_fd_closed(int) {}
 void necp_duplicated(int, int) {}
 void note_exec_pipe(int) {}

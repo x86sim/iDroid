@@ -2,20 +2,23 @@
 
 package main
 
-// Launch daemons of packages. A package of the rootless bootstrap (the opt-in package manager
-// setting) that carries a daemon puts its job in /var/jb/Library/LaunchDaemons, as on a
-// jailbroken device, where a jailbreak's launchctl loads it. Here launchd reads its jobs
-// from /System/Library/xpc/launchd.plist only, so `fwprep job -packages`, which the app
-// runs before a boot with the setting on, copies them there; without -packages (the
-// setting off, a safe boot) it takes them out again.
+// Legacy package launchd cache cleanup and host-supplied LaunchDaemons.
 //
-// A package's job is its own, beside the system's: it cannot take the label of one of the
-// cache's other jobs, nor a Mach service one of them has. One that would is left out, with
-// a line saying why in the app's fwprep-job.log.
+// Earlier builds copied /var/jb/Library/LaunchDaemons/*.plist statically into
+// /System/Library/xpc/launchd.plist under synthetic /System/Library/LaunchDaemons/dev.idroid.package.*
+// keys and maintained a static tweak-daemons list. That caused package upgrades and
+// `launchctl bootout` calls targeting real plist paths to miss the synthetic cache keys.
 //
-// A host app's own daemons (x86Sim's guest helper) come the same way, from
+// Package LaunchDaemons are now loaded dynamically at runtime by idroid-daemon under
+// each plist's real path (matching vphone-cli's vphoned), and tweak loading is owned by
+// launchdhook-idroid.dylib + SystemHook-idroid.dylib. syncPackageJobs / syncTweakDaemons
+// now only clean up stale synthetic entries left in launchd.plist or tweak-daemons by
+// earlier versions.
+//
+// A host app's own daemons (x86Sim's guest helpers) still come from
 // /private/var/idroid/LaunchDaemons, which the host fills before the boot: `fwprep job`
-// registers what is there every time, and takes out what is no longer there.
+// registers what is there every time via hostJobSource, and takes out what is no longer
+// there.
 
 import (
 	"bytes"
@@ -30,39 +33,26 @@ import (
 )
 
 const (
-	packageJobDir = "/var/jb/Library/LaunchDaemons"
-	// A package's job in the cache, before its file's name. launchd starts only the jobs
-	// whose key is under /System/Library/LaunchDaemons (the key of one under /var/jb is
-	// there and never run), so they have keys there, as iDroid's own jobs do, that no file
-	// of the firmware has.
-	packageJobKey = "/System/Library/LaunchDaemons/dev.idroid.package."
+	packageJobKey    = "/System/Library/LaunchDaemons/dev.idroid.package."
+	tweakDaemonsPath = "System/Library/Caches/idroid/tweak-daemons"
 	// More than a job is: a file of another kind is not read into memory.
-	packageJobMaxSize = 1 << 20
+	hostJobMaxSize = 1 << 20
 )
-
-// Jobs of the bootstrap itself that have nothing to do here.
-var packageJobsLeftOut = map[string]string{
-	// Asks Apple's signing server for the tickets of the device it runs on, every week.
-	"us.diatr.shshd": "it saves a device's signing tickets, and this is not one",
-}
 
 func isPackageJobKey(key string) bool {
 	return strings.HasPrefix(key, packageJobKey)
 }
 
-// Where jobs come from that are not the firmware's: their folder in the root, the prefix of
-// their keys in launchd's cache (a key under /System/Library/LaunchDaemons that no file of
-// the firmware has: launchd starts only those), and what the log calls one.
+// Where host-supplied jobs come from: their folder in the root, the prefix of their keys
+// in launchd's cache (a key under /System/Library/LaunchDaemons that no file of the
+// firmware has: launchd starts only those), and what the log calls one.
 type jobSource struct{ dir, key, what string }
 
-var (
-	packageJobSource = jobSource{filepath.Join("private", packageJobDir), packageJobKey, "package job"}
-	hostJobSource    = jobSource{"private/var/idroid/LaunchDaemons", "/System/Library/LaunchDaemons/dev.idroid.host.", "host job"}
-)
-
-func packageJobs(root string) map[string]map[string]any { return packageJobSource.jobs(root) }
-
-func syncPackageJobs(root string, enable bool) error { return packageJobSource.sync(root, enable) }
+var hostJobSource = jobSource{
+	"private/var/idroid/LaunchDaemons",
+	"/System/Library/LaunchDaemons/dev.idroid.host.",
+	"host job",
+}
 
 // jobs reads the source's jobs, by their key in launchd's cache. A file that is not a job is
 // reported and left out.
@@ -78,7 +68,7 @@ func (src jobSource) jobs(root string) map[string]map[string]any {
 		if !strings.HasSuffix(name, ".plist") {
 			continue
 		}
-		job, err := readPackageJob(filepath.Join(dir, name))
+		job, err := readHostJob(filepath.Join(dir, name))
 		if err != nil {
 			fmt.Printf("%s %s left out: %v\n", src.what, name, err)
 			continue
@@ -88,12 +78,12 @@ func (src jobSource) jobs(root string) map[string]map[string]any {
 	return jobs
 }
 
-func readPackageJob(path string) (map[string]any, error) {
+func readHostJob(path string) (map[string]any, error) {
 	st, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !st.Mode().IsRegular() || st.Size() > packageJobMaxSize {
+	if !st.Mode().IsRegular() || st.Size() > hostJobMaxSize {
 		return nil, fmt.Errorf("not a job's file")
 	}
 	raw, err := os.ReadFile(path)
@@ -107,9 +97,6 @@ func readPackageJob(path string) (map[string]any, error) {
 	label, _ := job["Label"].(string)
 	if label == "" {
 		return nil, fmt.Errorf("no Label")
-	}
-	if why, out := packageJobsLeftOut[label]; out {
-		return nil, fmt.Errorf("%s", why)
 	}
 	program, _ := job["Program"].(string)
 	if args, _ := job["ProgramArguments"].([]any); program == "" && len(args) > 0 {
@@ -175,7 +162,7 @@ func (src jobSource) sync(root string, enable bool) error {
 		for key := range found {
 			keys = append(keys, key)
 		}
-		sort.Strings(keys) // of two packages after one name, the same one wins at every boot
+		sort.Strings(keys)
 		for _, key := range keys {
 			job := found[key]
 			label := job["Label"].(string)
@@ -217,10 +204,47 @@ func (src jobSource) sync(root string, enable bool) error {
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)
 	}
-	if err := writeLaunchdCache(cachePath, out); err != nil {
-		return err
+	return writeLaunchdCache(cachePath, out)
+}
+
+// syncPackageJobs removes any legacy synthetic dev.idroid.package.* entries from
+// /System/Library/xpc/launchd.plist. Package daemons are loaded dynamically by
+// idroid-daemon under their real paths instead of statically cached here.
+func syncPackageJobs(root string, _ bool) error {
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	raw, err := os.ReadFile(cachePath)
+	if os.IsNotExist(err) {
+		return nil
 	}
-	return nil
+	if err != nil {
+		return fmt.Errorf("read launchd.plist: %w", err)
+	}
+	if !bytes.Contains(raw, []byte(packageJobKey)) && !bytes.Contains(raw, utf16BE(packageJobKey)) {
+		return nil
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("unmarshal launchd.plist: %w", err)
+	}
+	lds, ok := doc["LaunchDaemons"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("launchd.plist has no LaunchDaemons")
+	}
+	changed := false
+	for key := range lds {
+		if isPackageJobKey(key) {
+			delete(lds, key)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	out, err := plist.Marshal(doc, plist.BinaryFormat)
+	if err != nil {
+		return fmt.Errorf("marshal launchd.plist: %w", err)
+	}
+	return writeLaunchdCache(cachePath, out)
 }
 
 func utf16BE(ascii string) []byte {
@@ -243,97 +267,13 @@ func machServices(job map[string]any) map[string]any {
 	return services
 }
 
-// The daemons tweaks ask to be loaded into. A tweak is a library in
-// /var/jb/usr/lib/TweakInject with a property list beside it whose Filter says where it
-// goes: Bundles (SpringBoard and the apps, where ikernel loads the injector anyway) or
-// Executables, by name. Those names are listed here before the boot, one a line, for
-// ikernel (proc.cpp, load_tweak_daemons): it has no reader of property lists, and loads the
-// injector into no daemon that no tweak asks for.
-const tweakDaemonsPath = "System/Library/Caches/idroid/tweak-daemons"
-
-// As many as ikernel keeps, of names as long as it keeps.
-const (
-	tweakDaemonsMax     = 64
-	tweakDaemonNameSize = 48
-)
-
-func tweakDaemons(root string) []string {
-	seen := map[string]bool{}
-	for _, dir := range []string{"usr/lib/TweakInject", "Library/MobileSubstrate/DynamicLibraries"} {
-		dir = filepath.Join(root, "private/var/jb", dir)
-		entries, err := os.ReadDir(dir) // (the second is a link to the first where the app has made it one)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			name, ok := strings.CutSuffix(e.Name(), ".plist")
-			if !ok {
-				continue
-			}
-			if _, err := os.Stat(filepath.Join(dir, name+".dylib")); err != nil {
-				continue
-			}
-			st, err := os.Lstat(filepath.Join(dir, e.Name()))
-			if err != nil || !st.Mode().IsRegular() || st.Size() > packageJobMaxSize {
-				continue
-			}
-			raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
-			if err != nil {
-				continue
-			}
-			var doc map[string]any
-			if _, err := plist.Unmarshal(raw, &doc); err != nil {
-				fmt.Printf("tweak %s: its filter is not a property list: %v\n", name, err)
-				continue
-			}
-			filter, _ := doc["Filter"].(map[string]any)
-			executables, _ := filter["Executables"].([]any)
-			for _, x := range executables {
-				exe, _ := x.(string)
-				if exe == "" || strings.ContainsAny(exe, "/\n\r\x00") || len(exe) >= tweakDaemonNameSize ||
-					exe == "launchd" || strings.HasPrefix(exe, "idroid-") {
-					continue
-				}
-				if !seen[exe] {
-					fmt.Printf("tweak %s: asks for %s\n", name, exe)
-				}
-				seen[exe] = true
-			}
-		}
-	}
-	names := make([]string, 0, len(seen))
-	for name := range seen {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	if len(names) > tweakDaemonsMax {
-		fmt.Printf("tweaks ask for %d daemons: only the first %d are listed\n", len(names), tweakDaemonsMax)
-		names = names[:tweakDaemonsMax]
-	}
-	return names
-}
-
-// syncTweakDaemons writes that list (enable), or removes it.
-func syncTweakDaemons(root string, enable bool) error {
+// syncTweakDaemons removes any legacy static tweak-daemons list now that SystemHook owns
+// tweak injection.
+func syncTweakDaemons(root string, _ bool) error {
 	path := filepath.Join(root, tweakDaemonsPath)
-	var want []byte
-	if enable {
-		if names := tweakDaemons(root); len(names) > 0 {
-			want = []byte(strings.Join(names, "\n") + "\n")
-		}
-	}
-	have, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if string(have) == string(want) && (err == nil) == (want != nil) {
+	err := os.Remove(path)
+	if os.IsNotExist(err) {
 		return nil
 	}
-	if want == nil {
-		return os.Remove(path)
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return writeFileAtomic(path, want)
+	return err
 }

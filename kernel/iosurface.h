@@ -34,6 +34,9 @@ struct Props {
   uint8_t element_width, element_height;
   Plane planes[4];
   uint64_t offset = 0;  // IOSurfaceOffset: byte offset of visible pixel (0, 0) for single-plane surfaces
+  // The matrix its Y'CbCr was made with, as hold() found it: a code of the CICP video standard
+  // (ITU-T H.273, table 4), 0 where the surface does not say.
+  uint8_t matrix = 0;
 };
 
 // Derives missing stride/size fields and checks that explicit strides and sizes hold every row's elements.

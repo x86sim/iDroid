@@ -1949,6 +1949,7 @@ struct Address {
   sockaddr_storage storage{};
   socklen_t len = sizeof storage;
   int dir = -1;  // a local address's directory, where its host path is too long (read_local)
+  std::string daemon_host_path;  // host-side socket path outside guest root for idroid-daemon
 
   LoDir lo_dir;
   Address() = default;
@@ -2013,8 +2014,26 @@ struct Address {
     name[n] = 0;
     char ignored[path::kMax], resolved[path::kMax];
     if (int e = path::resolve(name, !for_bind, ignored, resolved)) return e;
-    std::string host(path::root(), path::root_len());
-    host += resolved;
+    std::string host;
+    if (strcmp(resolved, "/private/var/idroid/daemon.sock") == 0) {
+      // Keep the privileged idroid-daemon control socket outside the mounted guest root
+      // so sandboxed guest apps sharing the host Linux UID cannot connect to it directly.
+      if (!for_bind || strcmp(g_exe_path, "/usr/libexec/idroid-daemon") != 0) return d::EACCES_;
+      std::string_view root(path::root(), path::root_len());
+      size_t rslash = root.rfind('/');
+      if (rslash != std::string_view::npos && rslash > 0) {
+        host.assign(root.data(), rslash);
+        host += "/idroid-daemon.sock";
+      } else {
+        host.assign(root.data(), root.size());
+        host += "/../idroid-daemon.sock";
+      }
+      daemon_host_path = host;
+      unlink(host.c_str());
+    } else {
+      host.assign(path::root(), path::root_len());
+      host += resolved;
+    }
     if (host.size() < sizeof un.sun_path) {
       memcpy(un.sun_path, host.c_str(), host.size() + 1);
       len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + host.size() + 1);
@@ -2080,7 +2099,19 @@ struct Address {
     size_t have = len > offsetof(sockaddr_un, sun_path) ? len - offsetof(sockaddr_un, sun_path) : 0;
     std::string_view host(un.sun_path, strnlen(un.sun_path, have));
     std::string_view root(path::root(), path::root_len());
-    if (!host.empty() && host.starts_with(root) &&
+    std::string daemon_host;
+    if (size_t rslash = root.rfind('/'); rslash != std::string_view::npos && rslash > 0) {
+      daemon_host.assign(root.data(), rslash);
+      daemon_host += "/idroid-daemon.sock";
+    } else {
+      daemon_host.assign(root.data(), root.size());
+      daemon_host += "/../idroid-daemon.sock";
+    }
+    if (!host.empty() && host == daemon_host) {
+      static constexpr std::string_view kDaemonGuest = "/private/var/idroid/daemon.sock";
+      memcpy(out + 2, kDaemonGuest.data(), kDaemonGuest.size());
+      n = static_cast<uint32_t>(2 + kDaemonGuest.size() + 1);
+    } else if (!host.empty() && host.starts_with(root) &&
         (host.size() == root.size() || host[root.size()] == '/')) {
       std::string_view guest = host.substr(root.size());
       if (guest.empty()) guest = "/";
@@ -3063,7 +3094,11 @@ bool filter_carplay_peer(int fd, uint32_t peer) {
 
 Sys bind_guest(int fd, Address& addr) {
   const auto link = wifi::carplay_link();
-  auto ordinary = [&] { return host(bind(fd, addr.ptr(), addr.len)); };
+  auto ordinary = [&] {
+    Sys res = host(bind(fd, addr.ptr(), addr.len));
+    if (!res.err && !addr.daemon_host_path.empty()) chmod(addr.daemon_host_path.c_str(), 0600);
+    return res;
+  };
   const bool is_airplay = !strcmp(g_exe_path, "/usr/libexec/airplayd");
   if (!link || (!is_airplay && !is_carplay_media_daemon(g_exe_path))) return ordinary();
   uint16_t req_port_be = 0;
@@ -3579,7 +3614,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   Address peer;
   int conn = pthread_cancel::use_cancel_syscall()
                  ? static_cast<int>(pthread_cancel::raw_or_cancel(
-                       SYS_accept, fd, reinterpret_cast<long>(peer.ptr()),
+                       SYS_accept4, fd, reinterpret_cast<long>(peer.ptr()),
                        reinterpret_cast<long>(&peer.len)))
                  : accept(fd, peer.ptr(), &peer.len);
   if (conn < 0) return Sys::fail(d::err(errno));
@@ -4169,18 +4204,29 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
   const bool type_query = get && level == 0xffff && opt == 0x1008 && domain == AF_UNIX;
   const bool route_type = type_query && net_route_fd(fd);
   // A local socket's buffer sizes are real: Firefox's IPC channel (ipc_channel_posix.cc
-  // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0.
-  if (get && domain == AF_UNIX && level == 0xffff && (opt == 0x1001 || opt == 0x1002)) {
+  // SetPipe) asks SO_SNDBUF of its socket pair and aborts on an answer of 0; SwiftNIO
+  // also configures SO_SNDBUF/SO_RCVBUF and queries SO_ERROR on AF_UNIX channels.
+  if (domain == AF_UNIX && level == 0xffff && (opt == 0x1001 || opt == 0x1002)) {
+    const int lopt = opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF;
+    if (get) {
+      int value = 0;
+      socklen_t size = sizeof value;
+      if (getsockopt(fd, SOL_SOCKET, lopt, &value, &size) < 0)
+        return Sys::fail(d::err(errno));
+      return option_result(a, value);
+    }
     int value = 0;
-    socklen_t size = sizeof value;
-    if (getsockopt(fd, SOL_SOCKET, opt == 0x1001 ? SO_SNDBUF : SO_RCVBUF, &value, &size) < 0)
+    if (!a[3] || a[4] < sizeof value) return Sys::fail(d::EINVAL_);
+    if (!copy_in(&value, a[3], sizeof value)) return Sys::fail(d::EFAULT_);
+    if (setsockopt(fd, SOL_SOCKET, lopt, &value, sizeof value) < 0)
       return Sys::fail(d::err(errno));
-    return option_result(a, value);
+    return Sys::ok();
   }
-  // Local sockets also have real send/receive deadlines, readable data, and SO_NOSIGPIPE.
+  // Local sockets also have real send/receive deadlines, SO_ERROR, readable data, and SO_NOSIGPIPE.
   // Use the same Darwin conversions as Internet sockets.
   const bool local_io = domain == AF_UNIX && level == 0xffff &&
-                        (opt == 0x1005 || opt == 0x1006 || opt == 0x1022 || (get && opt == 0x1020));
+                        (opt == 0x1005 || opt == 0x1006 || opt == 0x1022 ||
+                         (get && (opt == 0x1007 || opt == 0x1020)));
   if (domain != AF_INET && domain != AF_INET6 && !local_io &&
       !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0) && !type_query) {
     // Local socket pairs and inert control sockets have advisory options.
@@ -5082,11 +5128,45 @@ size_t format_dns_agent_plist(char* out, size_t cap) {
   return pos;
 }
 
+// What a client's parameters say about its route. A loopback address at either end, or lo0
+// asked for by name, goes through lo0; a listener needs no route.
+struct NecpDestination { bool loopback, listener; };
+NecpDestination necp_destination(const uint8_t* params, size_t size) {
+  // NECP_CLIENT_PARAMETER_* (bsd/net/necp.h): a name with its NUL; an address after its prefix length.
+  constexpr uint8_t kBoundInterface = 9, kLocalAddress = 12, kRemoteAddress = 13, kFlags = 250;
+  constexpr uint32_t kFlagListener = 8;
+  NecpDestination to{};
+  uint32_t length;
+  for (size_t at = 0; at + 5 <= size; at += 5 + length) {
+    memcpy(&length, params + at + 1, 4);
+    if (length > size - at - 5) break;
+    const uint8_t type = params[at], *value = params + at + 5;
+    if (type == kFlags && length >= 4) {
+      uint32_t flags;
+      memcpy(&flags, value, 4);
+      to.listener = flags & kFlagListener;
+    } else if (type == kBoundInterface) {
+      to.loopback |= length >= 4 && !memcmp(value, "lo0", 4);
+    } else if ((type == kLocalAddress || type == kRemoteAddress) && length >= 1 + 28) {
+      // Darwin's sockaddr_in or sockaddr_in6, always in room for the larger one: length, family,
+      // port, then sin_addr at 4 or sin6_addr at 8.
+      constexpr uint8_t kLoopback6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+      constexpr uint8_t kMapped[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1};
+      const uint8_t* sa = value + 1;
+      if (sa[1] == 2 /*AF_INET*/) to.loopback |= sa[4] == 127;
+      else if (sa[1] == 30 /*AF_INET6*/)
+        to.loopback |= !memcmp(sa + 8, kLoopback6, 16) || !memcmp(sa + 8, kMapped, 16);
+    }
+  }
+  return to;
+}
+
 // A client's result in XNU's order (necp_update_client_result): its flags, its id, the
 // policy result, then, with a route, the interface it routes through, the effective MTU,
 // en0's DNS config netagent, and that interface again, as its generation and index.
 // TLVs have a one-byte type and a 32-bit length.
-size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out) {
+size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* out) {
+  const NecpDestination to = necp_destination(c.params, c.nparams);
   size_t n = 0;
   auto put = [&](uint8_t type, const void* value, uint32_t length) {
     out[n] = type;
@@ -5095,10 +5175,15 @@ size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out
     n += 5 + length;
   };
   auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
-  put32(7, up ? 0x100024u : 0u);  // FLAGS: HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET
-  put(1, id, 16);             // CLIENT_ID
+  // FLAGS: IS_LOCAL | IS_DIRECT | SATISFIED; HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET; SATISFIED
+  put32(7, to.loopback ? 0x23u : up ? 0x100024u : to.listener ? 0x20u : 0u);
+  put(1, c.id, 16);           // CLIENT_ID
   put32(2, 1);                // POLICY_RESULT: pass
-  if (up) {
+  if (to.loopback) {          // whatever Android's network does
+    put32(5, 1);                        // INTERFACE_INDEX: lo0
+    const uint32_t iface[2] = {1, 1};   // INTERFACE: generation, index
+    put(8, iface, sizeof iface);
+  } else if (up) {
     put32(5, kInterfaceIndex);  // INTERFACE_INDEX
     put32(10, 1500);            // EFFECTIVE_MTU
     struct {
@@ -5347,7 +5432,7 @@ Sys necp_action(const uint64_t* a) {
       if (!c) return Sys::fail(d::ENOENT_);
       if (action != 4 && c->read) return Sys::ok();  // nothing new
       uint8_t out[kNecpResultMax];
-      size_t n = necp_result(c->id, state.route.routed(), state.generation, out);
+      size_t n = necp_result(*c, state.route.routed(), state.generation, out);
       if (size < n) {
         if (action == 26) c->read = true;
         state.sync(fd);
