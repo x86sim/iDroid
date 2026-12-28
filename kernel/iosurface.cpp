@@ -1954,6 +1954,11 @@ void cpu_reads(uint32_t id) {
   if (pin.state_addr && word(pin.state_addr, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
 }
 
+void drawn(uint32_t id) {
+  SurfacePin pin(id, Access::Read);
+  if (pin.state_addr && word(pin.state_addr, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_drawn(id);
+}
+
 void cpu_writes(uint32_t id) {
   SurfacePin pin(id, Access::Read);
   if (!pin.state_addr) return;

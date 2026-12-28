@@ -134,6 +134,7 @@ uint32_t g_changes = 0;  // changed() calls (under g_lock)
 uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (under g_lock)
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
 std::atomic<void (*)()> g_scanout_unlock{nullptr};
+std::atomic<bool> g_watched{false};  // a client takes the pictures as they come
 bool g_power = true;
 uint32_t g_brightness = 0;  // slider + 1, zero until CoreBrightness publishes a position (this process)
 // Guest set_properties runs in children. The framebuffer-owning guest often serves the
@@ -801,7 +802,9 @@ void* serve_client(void* arg) {
       const int cap_fps = g_refresh_hz > 0 && g_refresh_hz < kMaxFps ? g_refresh_hz : kMaxFps;
       uint64_t rem_us = pacer.wait_us(now, cap_fps);
       // No one looks: one picture a second, and the newest at once when a reader comes.
-      if (g_panel_ring && now - scanned_us < 1000000 && !ring.watched()) {
+      const bool watched = !g_panel_ring || ring.watched();
+      g_watched.store(watched, std::memory_order_relaxed);
+      if (now - scanned_us < 1000000 && !watched) {
         ring.hold(true);
         rem_us = std::max<uint64_t>(rem_us, 20000);
       }
@@ -2396,6 +2399,8 @@ bool sensor_interval_of(Sensor sensor, uint32_t* out_us) {
   pthread_mutex_unlock(&g_lock);
   return set;
 }
+
+bool watched() { return g_watched.load(std::memory_order_relaxed); }
 
 void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
   g_scanout_lock.store(lock);

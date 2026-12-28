@@ -99,6 +99,8 @@ void let_go(uint32_t id);
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 void cpu_reads(uint32_t id);
+// The GPU has drawn the surface as given to it so far, its pages not made current.
+void drawn(uint32_t id);
 // Before this process writes the pixels of surface `id` without a lock of the client's (the
 // scaler's copy into it): the GPU reads them at its next use, and the seed changes as at a
 // writer's unlock.

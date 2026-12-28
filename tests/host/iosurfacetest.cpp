@@ -171,6 +171,7 @@ uint32_t released_surfaces(std::span<const uint32_t> ids) {
   return mask;
 }
 std::function<void()> g_during_lock;
+void surface_drawn(uint32_t) {}
 void surface_lock(uint32_t, bool) {
   if (g_during_lock) g_during_lock();
 }

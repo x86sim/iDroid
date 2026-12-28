@@ -2755,6 +2755,8 @@ void surface_publish(uint32_t id) { any_call(gpulink::kSurfacePublish, {id}); }
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
 
+void surface_drawn(uint32_t id) { any_call(gpulink::kSurfaceLock, {id, 2u}); }
+
 bool surface_gone(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id}) == 0; }
 
 bool surface_client_gone(uint64_t client) {
