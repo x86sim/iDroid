@@ -305,10 +305,15 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
   int self = caller;
   int32_t target_ppid = 0;
   char target_path[path::kMax] = {};
+  proc::ExecImage image;
   if (call == 2) {
     // Any process in the table: answers are about it (`self` below means the target).
     int32_t t = pid ? pid : self;
-    if (!proc::path_of(t, target_path, sizeof target_path)) return Sys::fail(d::ESRCH_);
+    if (flavor == 17 || flavor == 18) {
+      if (!proc::image_of(t, target_path, sizeof target_path, &image)) return Sys::fail(d::ESRCH_);
+    } else if (!proc::path_of(t, target_path, sizeof target_path)) {
+      return Sys::fail(d::ESRCH_);
+    }
     target_ppid = proc::ppid_of(t);
     self = t;
     pid = t;
@@ -351,7 +356,8 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
           uint32_t nfiles = visible_fd_count(pid, caller);
           memcpy(b + 96, &nfiles, 4);
         }
-        uint32_t pgid = static_cast<uint32_t>(self);
+        int32_t target_pgid = proc::pgid_of(self);
+        uint32_t pgid = static_cast<uint32_t>(target_pgid > 0 ? target_pgid : self);
         memcpy(b + 100, &pgid, 4);
         // pbi_start_tvsec and pbi_start_tvusec: when the process started.
         int64_t sec;
@@ -362,11 +368,6 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
         }
         const uint64_t tv[2] = {static_cast<uint64_t>(sec), static_cast<uint64_t>(usec)};
         memcpy(b + 120, tv, 16);
-      };
-      // proc_uniqidentifierinfo's p_uuid: the main executable's LC_UUID (kept at exec)
-      auto p_uuid = [pid](uint8_t* b) {
-        proc::ExecImage img{};
-        if (proc::image_of(pid, nullptr, 0, &img)) memcpy(b, img.uuid, sizeof img.uuid);
       };
       auto taskinfo = [pid](uint8_t* b) {
         uint8_t task[96] = {};
@@ -446,10 +447,10 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
         case 18: {  // PROC_PIDT_BSDINFOWITHUNIQID: proc_bsdinfo + proc_uniqidentifierinfo
           uint8_t b[192] = {};
           bsdinfo(b);
-          p_uuid(b + 136);
           uint64_t uniq = static_cast<uint64_t>(self);
           uint64_t parent = target_ppid > 0 ? static_cast<uint64_t>(target_ppid) : 0;
           int32_t version = 1;
+          memcpy(b + 136, image.uuid, sizeof image.uuid);
           memcpy(b + 136 + 16, &uniq, 8);
           memcpy(b + 136 + 24, &parent, 8);
           memcpy(b + 136 + 32, &version, 4);
@@ -457,9 +458,9 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
         }
         case 17: {  // PROC_PIDUNIQIDENTIFIERINFO: uuid, uniqueid, puniqueid, idversion
           uint8_t b[56] = {};
-          p_uuid(b);
           uint64_t uniq = static_cast<uint64_t>(self);
           uint64_t puniq = target_ppid > 0 ? static_cast<uint64_t>(target_ppid) : 0;
+          memcpy(b, image.uuid, sizeof image.uuid);
           memcpy(b + 16, &uniq, 8);
           memcpy(b + 24, &puniq, 8);
           int32_t idv = 1;

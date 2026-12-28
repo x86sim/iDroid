@@ -112,6 +112,7 @@ int ppid_of(int32_t pid) {
   if (pid == 200) return 100;
   return 0;
 }
+int32_t pgid_of(int32_t pid) { return pid; }
 int host_pid_of(int32_t pid) {
   if (pid == 100 || pid == 200) return getpid();
   return 0;
@@ -137,10 +138,13 @@ bool path_of(int32_t pid, char* out, size_t cap) {
 }
 // pid 100's executable has this LC_UUID (proc_pidinfo's p_uuid)
 const uint8_t kTestAppUuid[16] = {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 1, 2, 3, 4, 5, 6, 7, 8};
-bool image_of(int32_t pid, char*, size_t, ExecImage* out) {
-  if (pid != 100) return false;
+bool image_of(int32_t pid, char* path, size_t cap, ExecImage* out) {
+  if (path && cap && !path_of(pid, path, cap)) return false;
+  if (!path && pid != 100 && pid != 200 && pid != 300 && pid != 400) return false;
   *out = ExecImage{};
-  memcpy(out->uuid, kTestAppUuid, sizeof out->uuid);
+  if (pid == 100) memcpy(out->uuid, kTestAppUuid, sizeof out->uuid);
+  else if (pid == 200)
+    for (unsigned i = 0; i < sizeof out->uuid; ++i) out->uuid[i] = i + 1;
   return true;
 }
 bool cred_of_pid(int32_t pid, Cred* out) {
@@ -359,6 +363,10 @@ void test_pidinfo() {
 
   uint8_t uniq[56] = {};
   check(!call_proc(2, 200, 17, 0, uniq, sizeof uniq).err, "PROC_PIDUNIQIDENTIFIERINFO succeeds");
+  uint8_t combined[192] = {};
+  check(!call_proc(2, 200, 18, 0, combined, sizeof combined).err, "BSDINFOWITHUNIQID succeeds");
+  for (unsigned i = 0; i < 16; ++i)
+    check(uniq[i] == i + 1 && combined[136 + i] == uniq[i], "both flavors report the target UUID");
   uint64_t uid64 = 0, puniq64 = 0;
   int32_t ver = 0;
   memcpy(&uid64, uniq + 16, 8);

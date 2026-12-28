@@ -166,6 +166,9 @@ int main() {
   const size_t before_res = count_resident(src_p, kLen, hpage);
 
   check(vm::make_shareable(src, kLen, PROT_READ | PROT_WRITE), "make_shareable succeeds on 32 MiB sparse mapping");
+  // Once for the fault this thread may have taken meanwhile; any later one is no matter of it.
+  const bool first_fault = vm::write_held(src), next_fault = vm::write_held(src);
+  check(first_fault && !next_fault, "a write fault is taken for make_shareable's once");
   check(vm::share_at(src, kLen, dst), "share_at remaps shared memfd to alias");
 
   if (pm_ok) {

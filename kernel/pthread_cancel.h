@@ -190,6 +190,10 @@ inline bool use_cancel_syscall() {
 
 // Issues a raw Linux syscall via entry.S idroid_cancel_syscall with zero lost-wakeup
 // window before `svc #0`. Translates Linux -errno returns into -1 + errno like libc.
+// `num` must be a call Android's app seccomp filter allows, which is what bionic itself
+// uses (its SYSCALLS.TXT and allowlists): any other kills the process with SIGSYS. On arm64
+// that is accept4, not accept. Neither `adb shell` nor `run-as` has the filter, so tests
+// there do not catch it.
 inline long raw_or_cancel(long num, long a0 = 0, long a1 = 0, long a2 = 0,
                           long a3 = 0, long a4 = 0, long a5 = 0) {
   const long r = g_cancel_syscall(t_active_cancel_flags, num, a0, a1, a2, a3, a4, a5);

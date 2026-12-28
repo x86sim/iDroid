@@ -703,16 +703,18 @@ var macCoreDaemons = map[string]bool{
 // Keep softwareupdated on demand as well. With only mobile.softwareupdated,
 // Safari repeatedly fails to connect to com.apple.softwareupdated and logs
 // each failed scan to install.log even while showing a static local page.
-// Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
+// Telemetry (analyticsd, SubmitDiagInfo) stays cut: the pane does not wait for it.
 // com.apple.biometrickitd is kept too: SecurityAgent's authorization sheet asks coreauthd
 // for a LocalAuthentication context, and coreauthd looks the daemon up through launchd.
-// With the job cut, that lookup answers error 3 (No such process) and the sheet never gets
-// a context, so the password it is given is never verified and the sheet only shakes
-// (issue #3317, twelve "Unable to get LA context" entries in the guest's unified log).
+// With the job cut, that lookup answers error 3 (No such process). The password itself is
+// checked by the kernel's credential manager (kernel/acm_password.h, issue #3317).
 // It stays on demand like the rest of this list: launchd spawns it when a client asks.
 // com.apple.suhelperd is kept on demand as well: softwareupdated asks it to create the
 // download folder of an update, and with the job cut every download (the Command Line
 // Tools that xcode-select and Homebrew install) fails as "could not be verified".
+// The agent com.apple.replayd is kept on demand too: it serves ScreenCaptureKit, and
+// screencapture goes through it. With the job cut its lookup answers error 3 (No such
+// process) and a capture ends with "could not create image from display" (issue #5266).
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -911,7 +913,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.appleseed.seedusaged.postinstall":             true,
 	"com.apple.StatusKitAgent":                               true,
 	"com.apple.PowerUIAgent":                                 true,
-	"com.apple.replayd":                                      true,
 	"com.apple.syncdefaultsd":                                true,
 	"com.apple.sociallayerd":                                 true,
 	"com.apple.SecureBackupDaemon":                           true,
@@ -967,8 +968,8 @@ func ensureMacHome(root string) error {
 	return nil
 }
 
-// mac-20: above our mac-19 and upstream's mac-17, so that a root either pruned is pruned again
-const macLaunchdPruneVersion = "mac-20\n"
+// mac-21: above our mac-20 and upstream's mac-18 (keeps com.apple.replayd), so that a root either pruned is pruned again
+const macLaunchdPruneVersion = "mac-21\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job

@@ -1563,6 +1563,10 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
     if (!size) { close(fd); return 8; }
+    // LC_UUID (mach-o/loader.h): the selected slice's uuid_command is a
+    // load_command followed by 16 opaque bytes, independent of the slide.
+    if (cmd == 0x1b && size == 8 + sizeof out->uuid)
+      memcpy(out->uuid, cmds + off + 8, sizeof out->uuid);
     if (cmd == macho::kEncryptionInfo || cmd == macho::kEncryptionInfo64) {
       uint32_t at = 0, len = 0;
       if (int e = macho::encrypted_errno(cmds + off, size, &at, &len)) {
@@ -1648,7 +1652,6 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
       platform = rd<uint32_t>(cmds + off + 8);
     }
-    if (cmd == 0x1b /* LC_UUID */ && size >= 24) memcpy(out->uuid, cmds + off + 8, sizeof out->uuid);
     if (filetype == 2 && cmd == 0x1d /* LC_CODE_SIGNATURE */ && size >= 16) {
       const uint32_t dataoff = rd<uint32_t>(cmds + off + 8);
       const uint32_t datasize = rd<uint32_t>(cmds + off + 12);

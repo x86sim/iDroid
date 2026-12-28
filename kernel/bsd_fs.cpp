@@ -57,6 +57,13 @@ namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
 
+std::atomic<int> g_darwin_proc_prio{0};
+}  // namespace
+
+void reset_darwin_proc_prio() { g_darwin_proc_prio.store(0, std::memory_order_relaxed); }
+
+namespace {
+
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
@@ -1228,6 +1235,21 @@ constexpr uint64_t kAttrMaxBuffer = 8192;
 // was checked is not held until the file is changed. A call that asks for it is refused
 // before anything is looked at, not answered as if the restriction held.
 constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
+
+// Read-only fsctl queries must also work with a full descriptor table.
+// Validate the resolved path without allocating a temporary descriptor.
+int control_path(uint64_t addr, uint64_t options, char* guest) {
+  char name[kDarwinPathMax], hp[path::kMax];
+  if (int e = copy_in_path(addr, name)) return e;
+  const bool no_links = (options & kFsoptNoFollowAny) != 0;
+  const bool dir_only = name[0] && name[strlen(name) - 1] == '/';
+  const bool follow = dir_only || !(options & (kFsoptNoFollow | kFsoptNoFollowAny));
+  if (int e = path::resolve(name, follow, hp, guest, nullptr, no_links)) return e;
+  if (sandbox::host_path_denied(hp, false)) return d::EPERM_;
+  struct stat st;
+  if (lstat(hp, &st)) return d::err(errno);
+  return dir_only && !S_ISDIR(st.st_mode) ? d::ENOTDIR_ : 0;
+}
 
 // Whether the caller may write the file, by the guest's owner and mode of it (the host's
 // say nothing: every guest user is the one host user).
@@ -2726,6 +2748,22 @@ int sem_host_path(const char* nm, char* hp, size_t cap) {
 }
 }  // namespace
 
+// freadlink: the target of the link an O_SYMLINK descriptor holds. Validate the open
+// descriptor with fstat first so non-link descriptors return EINVAL (Linux readlinkat
+// with an empty path returns ENOENT on regular files) and read directly from the fd.
+Sys freadlink(int fd, uint64_t buf, size_t cap) {
+  if (cap == 0) return Sys::fail(d::EINVAL_);
+  struct stat fd_st{};
+  if (fstat(fd, &fd_st) != 0) return Sys::fail(d::err(errno));
+  if (!S_ISLNK(fd_st.st_mode)) return Sys::fail(d::EINVAL_);
+  char target[path::kMax];
+  ssize_t n = readlinkat(fd, "", target, sizeof target);
+  if (n < 0) return Sys::fail(d::err(errno));
+  const size_t take = std::min(cap, static_cast<size_t>(n));
+  if (take && !copy_out(buf, target, take)) return Sys::fail(d::EFAULT_);
+  return Sys::ok(take);
+}
+
 Sys named_sem_open(const char* nm, int oflag, uint32_t value) {
   char hp[path::kMax];
   if (int e = sem_host_path(nm, hp, sizeof hp)) return Sys::fail(e);
@@ -3087,7 +3125,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool ctl = n == B_fsctl || n == B_ffsctl;
       const uint32_t req = static_cast<uint32_t>(a[1]);
       if (ctl && req != kCasBsdFlags) {
-        if (apfs_fsctl(n == B_ffsctl ? static_cast<int>(a[0]) : -1, a[0], req, a[2], a[3], out)) return true;
+        // The APFS helper uses -1 for a pathname. Reject an invalid
+        // descriptor before it can be mistaken for a path pointer.
+        const int fd = n == B_ffsctl ? static_cast<int>(a[0]) : -1;
+        if (n == B_ffsctl && fd < 0) { *out = Sys::fail(d::EBADF_); return true; }
+        if (apfs_fsctl(fd, a[0], req, a[2], a[3], out)) return true;
+        if (fd >= 0) {
+          struct stat st;
+          if (fstat(fd, &st)) { *out = Sys::fail(d::err(errno)); return true; }
+        } else if ((e = control_path(a[0], a[3], nullptr))) {
+          *out = Sys::fail(e);
+          return true;
+        }
         // Unhandled file-system private requests: no snapshot, sealed state or device status.
         uint32_t len = (req >> 16) & 0x1FFF;
         ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
@@ -3896,21 +3945,40 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0] && a[1] >= 5 && !copy_out(a[0], "root", 5)) { *out = Sys::fail(d::EFAULT_); return true; }
       *out = Sys::ok();
       return true;
-    case B_getpriority:
-      *out = a[0] == 6 ? proc::get_darwin_role(static_cast<int32_t>(a[1])) : Sys::ok(0);
+    case B_getpriority: {
+      if (a[0] == 6) {  // PRIO_DARWIN_ROLE
+        *out = proc::get_darwin_role(static_cast<int32_t>(a[1]));
+      } else if (a[0] == 4 && (a[1] == 0 || static_cast<int32_t>(a[1]) == proc::self_pid())) {
+        // PRIO_DARWIN_PROCESS
+        *out = Sys::ok(g_darwin_proc_prio.load(std::memory_order_relaxed));
+      } else {
+        *out = Sys::ok(0);
+      }
       return true;
+    }
     case B_setpriority:
-      // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state,
-      // as the host's niceness (threads.h). Anything else is accepted and does nothing.
+      // (PRIO_DARWIN_THREAD / PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG or 0): background state.
       if (a[0] == 6) {  // PRIO_DARWIN_ROLE
         *out = proc::set_darwin_role(static_cast<int32_t>(a[1]), static_cast<int32_t>(a[2]));
         return true;
       }
-      if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
-      // (PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG or 0): RunningBoard backgrounds a process; the
-      // host's jetsam reads it (jetsam.h)
-      if (a[0] == 4) (void)proc::darwin_background(static_cast<int32_t>(a[1]), a[2] & 0x1000);
+      if (a[0] == 4) {
+        if (a[1] == 0 || static_cast<int32_t>(a[1]) == proc::self_pid()) {
+          const int val = static_cast<int>(a[2]);
+          g_darwin_proc_prio.store(val, std::memory_order_relaxed);
+          threads::qos_nice_background(val & 0x1000);
+        }
+        // (PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG or 0): RunningBoard backgrounds a process; the
+        // host's jetsam reads it (jetsam.h)
+        (void)proc::darwin_background(static_cast<int32_t>(a[1]), a[2] & 0x1000);
+      } else if (a[0] == 3 && a[1] == 0) {
+        threads::qos_nice_background(a[2] & 0x1000);
+      }
       *out = Sys::ok();
+      return true;
+    case B_fs_snapshot:
+      // Android host filesystems (ext4/f2fs) have no APFS snapshots.
+      *out = Sys::fail(d::ENOTSUP_);
       return true;
     case B_mount: case B_unmount: case B_fmount: case B_funmount: {
       char mtype[64] = {};
@@ -3958,12 +4026,7 @@ bool apfs_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_
   int e = 0;
   if (req == 0x40024a6cu /*APFSIOC_GET_VOLUME_ROLE*/) {
     if (fd < 0) {
-      char name[kDarwinPathMax];
-      if ((e = copy_in_path(path_addr, name))) { *out = Sys::fail(e); return true; }
-      const bool no_links = (options & kFsoptNoFollowAny) != 0;
-      const bool follow = !(options & (kFsoptNoFollow | kFsoptNoFollowAny));
-      if ((e = path::resolve(name, follow, hp, gpath, nullptr, no_links))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
+      if ((e = control_path(path_addr, options, gpath))) { *out = Sys::fail(e); return true; }
     } else {
       if ((e = fd_guest_path(fd, gpath))) { *out = Sys::fail(e); return true; }
     }
