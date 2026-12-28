@@ -910,7 +910,8 @@ class Host {
           break;
         }
         case gpulink::kSurfaceLock:
-          rp.result = surface_lock(fd, static_cast<uint32_t>(rq.in[0]), rq.in[1] != 0);
+          rp.result = rq.in[1] == 2 ? surface_drawn(fd, static_cast<uint32_t>(rq.in[0]))
+                                    : surface_lock(fd, static_cast<uint32_t>(rq.in[0]), rq.in[1] != 0);
           break;
         case gpulink::kSurfacePoll: {
           // A buffer's deallocator may still owe us its block after the last
@@ -4303,6 +4304,50 @@ class Host {
     }
   }
 
+  // Waits until each of a surface's `writes` is complete, retired, or its queue gone; 5 s at most.
+  int32_t writes_done(int fd, uint32_t surface, const SurfaceWrites::List& writes) {
+    if (writes.empty()) return kIOReturnSuccess;
+    int32_t result = kIOReturnSuccess;
+    SurfaceWrites::Targets targets;
+    for (const auto& w : writes) targets.add(w);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    constexpr auto kQueuePeerCheck = std::chrono::milliseconds(100);
+    auto next_qcheck = std::chrono::steady_clock::now() + kQueuePeerCheck;
+    std::unique_lock<std::mutex> queues(lock_);
+    while (result == kIOReturnSuccess) {
+      auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); },
+                                     [&](uint64_t queue, uint64_t seq) { return finished_alone(queue, seq); });
+      if (!pending) break;
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        if (++surface_waits_out_ <= 8)
+          say("surface %u: a CPU lock goes on with a command buffer that writes it not complete after 5 s",
+              surface);
+        break;
+      }
+      queue_waiters_.wait_until(queues, pending->first, pending->second, std::min(deadline, next_qcheck));
+      if (std::chrono::steady_clock::now() >= next_qcheck) {
+        queues.unlock();
+        const bool is_gone = peer_gone(fd);
+        queues.lock();
+        next_qcheck = std::chrono::steady_clock::now() + kQueuePeerCheck;
+        if (is_gone) result = kIOReturnAborted;
+      }
+    }
+    return result;
+  }
+
+  // The command buffers that write a surface so far have run: what a display waits for before
+  // it shows one that comes with no event. Its pages stay as they are.
+  int32_t surface_drawn(int fd, uint32_t surface) {
+    SurfaceWrites::List writes;
+    {
+      std::lock_guard<std::mutex> hold(surface_lock_);
+      if (auto it = surfaces_.find(surface); it != surfaces_.end()) writes = it->second.writes;
+    }
+    return writes_done(fd, surface, writes);
+  }
+
   // A CPU's lock of a surface (IOSurface's lock, as its device cache's control function hears
   // of it): the command buffers that write the surface are waited for, the device's copy is
   // written to the pages where one of them wrote it since, and a lock to write moves the
@@ -4340,35 +4385,7 @@ class Host {
     const uint64_t serial = b.serial, offset = b.offset;
     b.written = false;
     hold.unlock();
-    int32_t result = kIOReturnSuccess;
-    if (!writes.empty()) {
-      SurfaceWrites::Targets targets;
-      for (const auto& w : writes) targets.add(w);
-      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-      constexpr auto kQueuePeerCheck = std::chrono::milliseconds(100);
-      auto next_qcheck = std::chrono::steady_clock::now() + kQueuePeerCheck;
-      std::unique_lock<std::mutex> queues(lock_);
-      while (result == kIOReturnSuccess) {
-        auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); },
-                                       [&](uint64_t queue, uint64_t seq) { return finished_alone(queue, seq); });
-        if (!pending) break;
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-          if (++surface_waits_out_ <= 8)
-            say("surface %u: a CPU lock goes on with a command buffer that writes it not complete after 5 s",
-                surface);
-          break;
-        }
-        queue_waiters_.wait_until(queues, pending->first, pending->second, std::min(deadline, next_qcheck));
-        if (std::chrono::steady_clock::now() >= next_qcheck) {
-          queues.unlock();
-          const bool is_gone = peer_gone(fd);
-          queues.lock();
-          next_qcheck = std::chrono::steady_clock::now() + kQueuePeerCheck;
-          if (is_gone) result = kIOReturnAborted;
-        }
-      }
-    }
+    int32_t result = writes_done(fd, surface, writes);
     if (written && result == kIOReturnSuccess) {
       RgfxSurfaceDownload download = {};
       download.header.type = RGFX_CMD_SURFACE_DOWNLOAD;

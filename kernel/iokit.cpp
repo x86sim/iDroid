@@ -2702,6 +2702,7 @@ struct FrontBuffer {
   hostlink::Picture picture{};
   bool retired = false;
   bool missed_scan = false;
+  bool current = false;  // its pages hold the picture: made so before it was shown
 };
 FrontBuffer g_front;
 // The surface a thread of the link reads: held for the read, so its pages stay.
@@ -2713,9 +2714,11 @@ thread_local uint32_t t_front_read = 0;
 // is read is then a later picture of that surface: one that was or will be on the screen.)
 bool front_lock(hostlink::Picture* out) {
   uint32_t id;
+  bool current;
   {
     std::lock_guard<std::mutex> hold(g_front.lock);
     id = g_front.id;
+    current = g_front.current;
     iosurface::Props lay;
     void* base = nullptr;
     if (!id) {
@@ -2726,8 +2729,9 @@ bool front_lock(hostlink::Picture* out) {
     *out = g_front.picture;
   }
   t_front_read = id;
-  // (Where the GPU works on the surface in place, its pixels are made current first.)
-  iosurface::cpu_reads(id);
+  // (Where the GPU works on the surface in place, its pixels are made current first. Not again
+  // those show_swaps made so: the compositor may be drawing its next picture there by now.)
+  if (!current) iosurface::cpu_reads(id);
   return true;
 }
 void front_unlock() {
@@ -3128,7 +3132,8 @@ void wait_failed(uint32_t id, const SwapEvent& e) {
 // the swap. `not_before_ns`: the time the screen is not to show the picture
 // before (0: none; kernel/frame_pace.h).
 bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false,
-             uint64_t not_before_ns = 0, bool* hidden = nullptr, bool pace_hidden = false) {
+             uint64_t not_before_ns = 0, bool* hidden = nullptr, bool pace_hidden = false,
+             bool current = false) {
   using Result = gpulink::SwapResult;
   if (hidden) *hidden = false;
   const bool changed = surface_id != g_front.id;
@@ -3177,13 +3182,17 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   }
   if (!valid) return false;
   bool notify_missed = false;
-  if (changed) {
+  if (!changed) {
+    std::lock_guard<std::mutex> hold(g_front.lock);
+    g_front.current = current;
+  } else {
     uint32_t old;
     {
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
       g_front.id = surface_id;
       g_front.picture = picture;
+      g_front.current = current;
       g_front.retired = false;
       notify_missed = std::exchange(g_front.missed_scan, false);
     }
@@ -3362,6 +3371,9 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
   since = now, shown = queued = waited = longest = 0;
 }
 
+// The longest an eventless swap's SwapEnd waits for the swap before it.
+constexpr uint32_t kPacedWaitMs = 100;
+
 bool is_eventless_swap(const Swap& swap) {
   return !swap.blank && swap.waits.empty() && swap.signals.empty();
 }
@@ -3478,9 +3490,17 @@ void* show_swaps(void*) {
       if (uint32_t composed_surface = g_composer.shown(swap)) present(swap.id, composed_surface);
       copied = true;
     } else {
+      // A swap with no event (macOS's WindowServer) comes as soon as its picture is given to the
+      // GPU: a display's driver waits for the drawing, and so does this. For a client that takes
+      // each picture its pages are made current as well.
+      bool current = false;
+      if (is_eventless_swap(swap) && swap.surface && !g_front_on_host.load() && gpu::present()) {
+        current = hostlink::watched();
+        current ? iosurface::cpu_reads(swap.surface) : iosurface::drawn(swap.surface);
+      }
       // A previous surface still on the glass must be released first.
       copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns, &hidden,
-                       g_display_hidden.load(std::memory_order_acquire));
+                       g_display_hidden.load(std::memory_order_acquire), current);
     }
     last_present_ms = frames_now_ms();
     const bool display_hidden = hidden && !g_front_on_host.load();
@@ -3626,11 +3646,19 @@ void swap_end(Swap swap) {
   }
   const uint64_t seq = ++g_swap_enqueued;
   swap.seq = seq;
+  // The compositor draws in one of two surfaces while the other is shown: it goes on once the
+  // swap before this one is on the glass, as on a display, and no frames pile up on the GPU.
+  const bool paced = is_eventless_swap(swap) && !g_front_on_host.load() && gpu::present();
   const bool wait_hidden = !swap.blank && g_display_hidden.load(std::memory_order_acquire);
   g_swaps.push_back(std::move(swap));
   hold.unlock();
   g_swaps_changed.notify_all();
   release_swaps(dropped);
+  if (paced) {
+    hold.lock();
+    g_swaps_changed.wait_for(hold, std::chrono::milliseconds(kPacedWaitMs), [&] { return g_swap_done + 1 >= seq; });
+    hold.unlock();
+  }
   if (wait_hidden) {
     // While the Android app explicitly has no visible surface, pace SwapEnd to
     // show_swaps's hidden cadence so an active animation does not keep rendering

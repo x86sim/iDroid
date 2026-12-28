@@ -69,6 +69,7 @@ uint32_t released_surfaces(std::span<const uint32_t> ids) {
   return mask;
 }
 std::atomic<bool> g_lock_waits, g_lock_waiting;  // for a GPU that is not done with the surface
+void surface_drawn(uint32_t) {}
 void surface_lock(uint32_t, bool) {
   if (!g_lock_waits) return;
   g_lock_waiting = true;
