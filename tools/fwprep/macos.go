@@ -59,9 +59,11 @@ func macTrackpadService(id *ids) *regNode {
 		{"HIDPointerButtonCount", vU32(5)},
 		{"HIDPointerAccelerationType", vStr("HIDTrackpadAcceleration")},
 		{"HIDScrollAccelerationType", vStr("HIDTrackpadScrollAcceleration")},
-		// IOHIDEventService's default resolutions in 16.16 fixed point.
+		// 16.16 fixed point. WindowServer takes a device over 18 for one that scrolls by points, as a
+		// trackpad does (NSEvent.hasPreciseScrollingDeltas); at a wheel's 9, IOHIDEventService's default,
+		// AppKit scrolls on the app's main thread, a line or more at a time (kernel/iokit.cpp scroll_points).
 		{"HIDPointerResolution", vU32(400 << 16)},
-		{"HIDScrollResolution", vU32(9 << 16)},
+		{"HIDScrollResolution", vU32(400 << 16)},
 	})
 }
 
