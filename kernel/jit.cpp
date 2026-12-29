@@ -28,6 +28,7 @@
 
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
+#include <dynarmic/interface/A64/nan_trap.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <dynarmic/interface/optimization_flags.h>
 
@@ -299,6 +300,8 @@ struct Levers {
   size_t interp = 2;
   // Speed 17: import stubs linked directly to their GOT slot's current target, guarded
   bool stublink = true;
+  // An operation that makes a NaN raises SIGFPE, and no code looks for them (as libarm64jit)
+  bool nan_traps = true;
   // Perf 14: guest registers kept in host registers across blocks (31: SP)
   Dynarmic::A64::PinnedRegisters pins;
 };
@@ -309,6 +312,7 @@ const Levers& levers() {
     v.unchecked = num("IDROID_JIT_UNCHECKED", 1) != 0;
     v.interp = static_cast<size_t>(num("IDROID_JIT_INTERP", 2));
     v.stublink = num("IDROID_JIT_STUBLINK", 1) != 0;
+    v.nan_traps = num("IDROID_JIT_NAN_TRAPS", 1) != 0 && __builtin_cpu_supports("avx");
     const char* pin = getenv("IDROID_JIT_PIN");
     if (!pin) pin = "31,0,8,19,1,30,20,29,9,10";  // as libarm64jit
     for (const char* q = pin; *q;) {
@@ -376,6 +380,7 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
     c.interpret_threshold = levers().interp;
     c.link_import_stubs = levers().stublink;
     c.pinned_regs = levers().pins;
+    c.nan_traps = levers().nan_traps;
     // A fault in translated code goes to the kernel's fault handling first; one it does not
     // resolve is the guest's. Either way the access itself is retried or ends the process,
     // so the block keeps its fast path.
@@ -1197,7 +1202,7 @@ void set_cache_dir(const char* dir) {
   // the levers that shape translated code
   {
     const Levers& l = levers();
-    u64 h = (l.unchecked ? 1 : 0) | (l.stublink ? 2 : 0) | (static_cast<u64>(l.interp) << 8);
+    u64 h = (l.unchecked ? 1 : 0) | (l.stublink ? 2 : 0) | (l.nan_traps ? 4 : 0) | (static_cast<u64>(l.interp) << 8);
     l.pins.ForEach([&](int guest, int) { h = h * 131 + guest; });
     k ^= h * 0xd6e8feb86659fd93ull;
   }
@@ -1313,6 +1318,7 @@ extern "C" void idroid_signal_entry(int sig, siginfo_t* si, void* ctx) {
   auto* hc = static_cast<ucontext_t*>(ctx);
   const uint64_t rip = static_cast<uint64_t>(hc->uc_mcontext.gregs[REG_RIP]);
   const int saved_errno = errno;
+  if (Dynarmic::A64::HandleNaNTrap(sig, si, ctx)) return;
   Cpu* c = t_cpu;
   if ((sig == SIGSEGV || sig == SIGBUS) && si->si_code > 0) {
     const uint64_t a = reinterpret_cast<uint64_t>(si->si_addr);
