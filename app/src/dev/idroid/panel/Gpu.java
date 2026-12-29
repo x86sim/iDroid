@@ -161,7 +161,8 @@ final class Gpu {
         }
 
         DriverPolicy(Device device, DriverMode driver, TurnipMode turnip, File home) {
-            this(device, driver, turnip, device != Device.MAC && new File(home, "gpu-apps-only").exists());
+            this(device, driver, turnip, device != Device.MAC && device != Device.VISION
+                    && new File(home, "gpu-apps-only").exists());
         }
     }
 
@@ -169,7 +170,7 @@ final class Gpu {
     private static final String CPU_PREF = "cpu_rendering";
 
     static boolean cpuChosen(Context c) {
-        return WatchSettings.flag(c, CPU_PREF, false);
+        return Device.current(c) != Device.VISION && WatchSettings.flag(c, CPU_PREF, false);
     }
 
     static void chooseCpu(Context c, boolean on) {
@@ -185,7 +186,7 @@ final class Gpu {
      * GPU out on purpose.
      */
     static boolean cpuAllowed(Context c, File home) {
-        return cpuChosen(c) || new File(home, "no-gpu").exists();
+        return Device.current(c) != Device.VISION && (cpuChosen(c) || new File(home, "no-gpu").exists());
     }
 
     static final class Launch {
@@ -221,8 +222,8 @@ final class Gpu {
             Device device = policy.device;
             File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
             String bundleAsset = device == Device.WATCH ? WATCH_BUNDLE : device == Device.MAC ? MAC_BUNDLE : BUNDLE;
-            if (device.tvos()) {
-                if (!installTvBundle(c, new File(dir, "watch.bundle"), bundleDst)) return Launch.NONE;
+            if (device.tvos() || device == Device.VISION) {
+                if (!installConvertedBundle(c, device, dir, bundleDst)) return Launch.NONE;
             } else if (!installBundle(c, bundleAsset, bundleDst)) {
                 boolean hasMacBundle = device == Device.MAC
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
@@ -245,6 +246,9 @@ final class Gpu {
                 // host's options (-v, --trace: a line for each command buffer), after
                 // the driver's, so that they can change them. Production boots omit -v.
                 List<String> cmd = a.command(libs, host, policy.turnip);
+                if (device == Device.VISION) Collections.addAll(cmd,
+                        "--env", "IDROID_SHARED_TEXTURES=1",
+                        "--env", "IDROID_VISION_MONO=1");
                 cmd.addAll(hostFlags(home));
                 PhoneDisplay drawn = a.probe.cpuRendering() ? lighter : display;
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
@@ -464,8 +468,12 @@ final class Gpu {
 
     /** Without the attempts that leave iOS drawn on the CPU (a host for the wallpapers alone), unless allowed. */
     static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly, boolean cpu) {
-        List<Attempt> order = attempts(device, drivers, shim, appsOnly);
-        if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
+        List<Attempt> order = attempts(device, drivers, shim, appsOnly && device != Device.VISION);
+        // APPS still disables Metal for backboardd. Both backboardd and
+        // wakeboardd need it for the simulated headset's display.
+        if (device == Device.VISION)
+            order.removeIf(a -> a.probe != Probe.YES && a.probe != Probe.EXPERIMENTAL);
+        else if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
         return order;
     }
 
@@ -500,7 +508,7 @@ final class Gpu {
                 && drivers.indexOf(Driver.PANVK) < drivers.indexOf(Driver.SYSTEM);
         if (device != Device.WATCH) {
             for (Driver driver : drivers) {
-                if (driver == Driver.SYSTEM && (device == Device.PHONE || device == Device.PAD))
+                if (driver == Driver.SYSTEM && (device == Device.PHONE || device == Device.PAD || device == Device.VISION))
                     order.add(new Attempt(Driver.SYSTEM, true, false, appsOnly ? Probe.APPS : Probe.YES));
                 else if (driver == Driver.PANVK && panvkBeforeSystem)
                     order.add(new Attempt(driver, true, false, appsOnly ? Probe.APPS : Probe.EXPERIMENTAL));
@@ -820,6 +828,23 @@ final class Gpu {
                 "--system-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
     }
 
+    /**
+     * Physical RAM threshold (6.5 GiB) at or below which Auto refresh caps to 60 Hz, matching
+     * metal2vulkan-runtime's low-RAM pool sizing (covers 4 GB and 6 GB phones, whose usable RAM
+     * is typically 3.5-5.8 GiB, while 8 GB+ phones keep native high refresh rates).
+     */
+    static final long LOW_RAM_REFRESH_CAP_BYTES = 13L << 29;
+
+    /**
+     * Whether Auto refresh caps to 60 Hz for this boot attempt: small-floor GPUs (e.g. 2-core
+     * Mali-G57) or low-RAM devices (<= 6.5 GiB usable RAM, where 120 Hz saturates swap and can
+     * stall Android's system_server).
+     */
+    static boolean capsAutoRefreshTo60(Attempt a, long totalMemoryBytes) {
+        if (a != null && a.small) return true;
+        return totalMemoryBytes > 0 && totalMemoryBytes <= LOW_RAM_REFRESH_CAP_BYTES;
+    }
+
     private static List<String> options(Context c, File home, String socket, Device device, Attempt a, boolean enableCamera) {
         List<String> o = serviceOptions(home, socket, false, enableCamera);
         addRenderingEnvironment(o, device, a);
@@ -835,9 +860,12 @@ final class Gpu {
         // saver is on the guest may pace above the 60 Hz panel until saver turns off.
         // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
-        // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
-        float allowed = allowedRate(c, device, a.small);
-        int limit = RefreshMode.current(c).hz;
+        // Keep 60 Hz on small-floor GPUs and <= 6 GB RAM phones so high-refresh panels do not
+        // saturate GPU bandwidth or swap.
+        // The single visionOS framebuffer runs at the compositor's fixed 60 Hz.
+        boolean cap60 = capsAutoRefreshTo60(a, Setup.totalMemory(c));
+        float allowed = device == Device.VISION ? 60 : allowedRate(c, device, cap60);
+        int limit = device == Device.VISION ? 60 : RefreshMode.current(c).hz;
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
@@ -1008,19 +1036,24 @@ final class Gpu {
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
     }
 
-    /** tvOS's bundle, which fwprep makes of the watch's (unpacked into `watch`); false where it cannot. */
-    private static boolean installTvBundle(Context c, File watch, File to) throws IOException, InterruptedException {
-        if (!installBundle(c, WATCH_BUNDLE, watch)) return false;
-        File output = new File(watch.getParentFile(), "tv-graphics.log");
+    /** Convert a pristine copy of our Metal client outside the guest's Extensions directory. */
+    private static boolean installConvertedBundle(Context c, Device device, File dir, File to)
+            throws IOException, InterruptedException {
+        boolean vision = device == Device.VISION;
+        String command = vision ? "vision-graphics" : "tv-graphics";
+        File source = new File(dir, vision ? "ios.bundle" : "watch.bundle");
+        if (!installBundle(c, vision ? BUNDLE : WATCH_BUNDLE, source)) return false;
+        if (vision && !installBundle(c, "assets/gpu-vision/", new File(source, "vision"))) return false;
+        File output = new File(dir, command + ".log");
         Process p = new ProcessBuilder(Pin.wrap(
-                c.getApplicationInfo().nativeLibraryDir + "/libfwprep.so", "tv-graphics",
-                watch.getPath(), to.getPath()))
+                c.getApplicationInfo().nativeLibraryDir + "/libfwprep.so", command,
+                source.getPath(), to.getPath()))
                 .redirectErrorStream(true)
                 .redirectOutput(output)
                 .start();
         if (BootWait.exited(p, 30) && p.exitValue() == 0) return true;
         p.destroy();
-        Log.w(TAG, "cannot make tvOS's Metal bundle (see " + output + ")");
+        Log.w(TAG, "cannot make the " + device.system + " Metal bundle (see " + output + ")");
         return false;
     }
 

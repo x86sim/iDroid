@@ -598,6 +598,9 @@ func hasAppCryptex(root string) bool {
 }
 
 func launchdPruneStamp(root string) string {
+	if isVision(root) {
+		return strings.TrimSpace(launchdPruneVersion) + "-vision2\n"
+	}
 	if isTV(root) {
 		return strings.TrimSpace(launchdPruneVersion) + "-tv1\n"
 	}
@@ -652,6 +655,7 @@ func pruneLaunchdCache(root string) error {
 		return fmt.Errorf("read .launchd.pruned: %w", stampErr)
 	}
 	watch := isWatch(root)
+	vision := isVision(root)
 	appCryptex := watch || hasAppCryptex(root)
 	wantStamp := launchdPruneStamp(root)
 	current := stampErr == nil && string(stamp) == wantStamp
@@ -702,13 +706,13 @@ func pruneLaunchdCache(root string) error {
 	}
 
 	tv := isTV(root)
-	pruneLaunchdDocWith(doc, watch, appCryptex, tv)
+	pruneSystemJobs(doc, watch, appCryptex, tv, vision)
 	if jobs, ok := doc["LaunchDaemons"].(map[string]any); origErr == nil && !watch && (!ok || !hasNativeJobs(jobs)) {
 		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
 	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
 	// without them, whatever happens after this.
-	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
+	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch && !vision {
 		ownJobs(root, lds)
 	}
 
@@ -719,7 +723,7 @@ func pruneLaunchdCache(root string) error {
 	if err := writeLaunchdCache(cachePath, out); err != nil {
 		return err
 	}
-	if !watch {
+	if !watch && !vision {
 		if st, err := os.Stat(cachePath); err == nil {
 			_ = writeFileAtomic(filepath.Join(xpcDir, ".launchd.own"), []byte(ownJobsStamp(root, st)))
 		}
@@ -778,7 +782,7 @@ func isWatch(root string) bool { return productName(root) == "Watch OS" }
 
 // isTV identifies tvOS from its SystemVersion.plist.
 // (x86sim: and visionOS, whose jobs are kept and whose daemons are left out by the same rules)
-func isTV(root string) bool { return productName(root) == "Apple TVOS" || isVision(root) }
+func isTV(root string) bool { return productName(root) == "Apple TVOS" }
 
 // isVision identifies visionOS, whose ProductName has been both of these.
 func isVision(root string) bool { n := productName(root); return n == "xrOS" || n == "visionOS" }
@@ -806,9 +810,13 @@ func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocWith(doc, false, true,
 func pruneLaunchdDocFor(doc map[string]any, watch bool) { pruneLaunchdDocWith(doc, watch, true, false) }
 
 func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
+	pruneSystemJobs(doc, watch, appCryptex, tv, false)
+}
+
+func pruneSystemJobs(doc map[string]any, watch, appCryptex, tv, vision bool) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
-		for _, l := range disabledLabels(watch) {
+		for _, l := range systemDisabledLabels(watch, vision) {
 			disabled[l] = true
 		}
 		for key, rawJob := range lds {
@@ -817,6 +825,15 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 				continue
 			}
 			label, _ := job["Label"].(string)
+			if vision {
+				if visionUIJob(label) {
+					continue
+				}
+				if disabled[label] && !launchdCoreKeepLabels[label] {
+					delete(lds, key)
+					continue
+				}
+			}
 			if launchdCoreKeepLabels[label] || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) || (tv && (label == "com.apple.PineBoard" || label == "com.apple.BreadBoard")) {
 				continue
 			}
@@ -935,8 +952,8 @@ func ownJobsStamp(root string, st os.FileInfo) string {
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before each boot).
 // pruneLaunchdCache puts them in too when it makes the cache again from the firmware's.
 func ensureOwnJobs(root string) error {
-	if isWatch(root) {
-		return nil // watchOS has no iDroid daemons
+	if isWatch(root) || isVision(root) {
+		return nil // No guest daemons built for these platforms.
 	}
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
@@ -1113,6 +1130,7 @@ func screenTimeUsageEnabled(root string) bool {
 func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	vision := fl.Bool("vision", false, "require the supported visionOS build and shared cache")
 	companion := fl.Bool("watch-companion", false, "restore WatchConnectivity on demand on iPhone")
 	carPlay := fl.Bool("carplay", false, "restore the iPhone's CarPlay services on demand")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
@@ -1127,6 +1145,19 @@ func jobCmd(args []string) (result error) {
 	}
 	if *lockscreen != "" && *lockscreen != "yes" && *lockscreen != "no" {
 		usage()
+	}
+	if *vision || isVision(*root) {
+		if err := checkVisionRoot(*root); err != nil {
+			return err
+		}
+		clearSetAside(*root)
+		if err := refreshCachePatches(*root); err != nil {
+			return err
+		}
+		if err := prepareVisionServices(*root); err != nil {
+			return err
+		}
+		return refreshSoftPacga(*root, pacgaProbe)
 	}
 	// The TV has no phone helpers, IPA migration or phone-specific cache updates,
 	// but registers idroid-installd when GuestFiles has staged it.
@@ -1165,6 +1196,9 @@ func jobCmd(args []string) (result error) {
 		// boot as iOS's does, and nothing deletes them here either. First, so that no failure
 		// of the jobs below keeps it from being done.
 		clearSetAside(*root)
+		if err := ensureMacApplicationsLinks(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot link macOS Applications: %v\n", err)
+		}
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
 		}
@@ -1189,6 +1223,9 @@ func jobCmd(args []string) (result error) {
 		if err := enableMacApps(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot enable macOS Apps: %v\n", err)
 		}
+		if err := refreshMacDockDefaults(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh macOS Dock defaults: %v\n", err)
+		}
 		// Like Wi-Fi on iOS: a damaged preferences file must not stop the boot.
 		if err := syncMacEthernet(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot set macOS's Ethernet address: %v\n", err)
@@ -1200,6 +1237,15 @@ func jobCmd(args []string) (result error) {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot set the WindowServer surface default: %v\n", err)
 		}
 		if err := preferMacLoginJPEG(*root); err != nil {
+			return err
+		}
+		if err := refreshMacDarwinShadowHash(*root); err != nil {
+			return err
+		}
+		if err := refreshMacAdminGroup(*root); err != nil {
+			return err
+		}
+		if err := refreshMacDeveloperGroup(*root); err != nil {
 			return err
 		}
 		if err := refreshMacLoginHint(*root); err != nil {

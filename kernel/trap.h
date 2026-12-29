@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 #include "arch.h"
 
 #include "fsevents.h"
@@ -93,12 +94,29 @@ void necp_reset(NecpReset how);
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap);
 // Every string of a string or list-of-strings entitlement, each ending in NUL in out: how many.
 int entitlement_strings(const char* guest_path, const char* key, char* out, size_t cap);
+// Code-signature metadata and raw XML entitlements (without the 8-byte 0xfade7171 blob
+// header) for Quarantine call 182 (responsibility_get_attribution_for_audittoken).
+struct ResponsibilityCodeInfo {
+  char ident[256];
+  char team[64];
+  uint32_t platform;
+  uint32_t sdk;
+  uint32_t csflags;
+  bool is_platform;
+  std::vector<uint8_t> entitlements_xml;
+};
+bool responsibility_code_info(int32_t pid, ResponsibilityCodeInfo* out);
 void codesign_before_fork();
 void codesign_after_fork(bool child);
 
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
 Sys set_fd_nosigpipe(int fd, bool on);
+// Hook registered by bsd.cpp so bsd_fs.cpp resolves fixed APFS volume UUIDs from IOKit
+// without pulling iokit.cpp into standalone host tests.
+using VolumeUuidFn = bool (*)(const char* bsd, uint8_t out[16]);
+void set_volume_uuid_resolver(VolumeUuidFn fn);
+void reset_volume_uuid_cache_after_fork();
 int spawn_open(const char* name, int flags, unsigned mode);
 Sys checked_truncate(const char* name, int64_t length);
 bool is_open_receiver(int fd);

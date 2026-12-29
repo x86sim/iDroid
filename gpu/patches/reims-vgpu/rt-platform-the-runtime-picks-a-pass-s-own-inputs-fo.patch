@@ -7,52 +7,25 @@ Subject: [PATCH] rt platform: the runtime picks a pass's own-inputs form
 metal2vulkan's RenderPassDescriptor has no `prefer_own_inputs`: on the drivers
 that need a second subpass for reads of a colour in place
 (DriverBug::InputAttachmentReads) the runtime switches the pass at its first
-such read. The Vulkan platform takes the trait's default, which drops the hint;
-the pre-scan that finds it stays for the scissor bounds it finds beside it.
+such read. The Vulkan platform drops the hint; the pre-scan that finds it stays
+for the scissor bounds it finds beside it.
 
 Upstream-Status: Inappropriate [undoes a hint metal2vulkan no longer takes]
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
 ---
- crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs | 8 --------
- 1 file changed, 8 deletions(-)
+ crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs | 1 -
+ 1 file changed, 1 deletion(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
-index 516372cd916da3be6d6b1ac4c6e66416a2a86c13..d8de3dde814c6957f435f19b917cea7ef63a6121 100644
+index cdf5882394443f7699294832a69452a7153ea844..86c41a3d35f619b0d8a3d0a3bbbb50a9d3001d7d 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
-@@ -369,8 +369,6 @@ struct Pass {
-     visibility_result_type: u64,
-     /// Optional Vulkan `renderArea` hint `[x, y, width, height]` derived from draw scissor bounds.
-     render_area_hint: Option<[u32; 4]>,
--    /// Optional Vulkan hint that a draw in this pass reads a colour attachment in place.
--    prefer_own_inputs: bool,
-     /// Optional Vulkan hint naming which colour attachment indices (`0..8`) any draw touches.
-     used_color_attachments: Option<u8>,
- }
-@@ -401,7 +399,6 @@ impl Default for Pass {
-             visibility_result_buffer: None,
-             visibility_result_type: VISIBILITY_RESET,
-             render_area_hint: None,
--            prefer_own_inputs: false,
-             used_color_attachments: None,
-         }
-     }
-@@ -498,7 +495,6 @@ impl PassFields {
+@@ -297,7 +297,6 @@ impl RenderPassDesc<'_, RtPlatform> {
              raw => return Err(format!("the visibility result type {raw}")),
          };
-         out.render_area_hint = pass.render_area_hint;
--        out.prefer_own_inputs = pass.prefer_own_inputs;
-         out.used_color_attachments = pass.used_color_attachments;
+         out.render_area_hint = self.render_area_hint;
+-        out.prefer_own_inputs = self.prefer_own_inputs;
+         out.used_color_attachments = self.used_color_attachments;
          Ok(out)
-     }
-@@ -761,10 +757,6 @@ impl RenderPassDescriptor<RtPlatform> for RtObj<PassFields> {
-         self.lock().render_area_hint = Some(hint);
-     }
- 
--    fn set_prefer_own_inputs(&self, prefer: bool) {
--        self.lock().prefer_own_inputs = prefer;
--    }
--
-     fn set_used_color_attachments(&self, mask: u8) {
-         self.lock().used_color_attachments = Some(mask);
      }

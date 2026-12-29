@@ -3098,9 +3098,39 @@ bool synthetic_device(const char* host_path) {
 
 bool is_anonymous_pipe(int fd) { return anonymous_pipe(fd); }
 
+namespace {
+
+bool parse_uuid_36(const std::string& s, uint8_t out[16]) {
+  if (s.size() != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') return false;
+  auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  size_t si = 0;
+  for (size_t i = 0; i < 16; ++i) {
+    if (s[si] == '-') ++si;
+    int hi = hex(s[si++]), lo = hex(s[si++]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+bool resolve_apfs_volume_uuid(const char* bsd, uint8_t out[16]) {
+  if (!bsd || !bsd[0]) return false;
+  std::string uuid_str;
+  if (!iokit::apfs_volume(bsd, nullptr, &uuid_str)) return false;
+  return parse_uuid_36(uuid_str, out);
+}
+
+}  // namespace
+
 void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
+  set_volume_uuid_resolver(resolve_apfs_volume_uuid);
 }
 
 Sys set_fd_nosigpipe(int fd, bool on) {
@@ -3120,6 +3150,7 @@ void reset_sync_after_fork(bool exec) {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
+  reset_volume_uuid_cache_after_fork();
   for (auto& s : g_ulock_stripes) {
     new (&s.lock) Lock();
     s.total.store(0, std::memory_order_relaxed);
@@ -5121,6 +5152,25 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             }
           }
         }
+        if (args[2]) {
+          // sandbox_query_approval_policy_for_path passes SYSCALL_CHECK_POLICY (call 2) with
+          // bit 28 set in args[5], an output buffer in args[8], and an in/out length pointer in
+          // args[9]. Report no approval category (*len = 0) so libsystem_sandbox yields NULL
+          // instead of strdup("") (which makes QuickLookSupport deny Finder thumbnails/previews).
+          uint64_t ext[5] = {};  // args[5..9]: {flags, ..., approval_buf, &approval_len}
+          if (copy_in(ext, a[2] + 5 * sizeof(uint64_t), sizeof ext) &&
+              (ext[0] & sandbox::kSandboxCheckApprovalPolicyFlag) != 0 && ext[3] && ext[4]) {
+            uint64_t cap = 0;
+            if (copy_in(&cap, ext[4], sizeof cap) &&
+                sandbox::is_approval_policy_query(ext[0], ext[3], ext[4], cap) &&
+                vm::range_in_guest(ext[3], cap)) {
+              uint8_t nul = 0;
+              uint64_t zero = 0;
+              if (!copy_out(ext[3], &nul, sizeof nul) || !copy_out(ext[4], &zero, sizeof zero))
+                return Sys::fail(d::EFAULT_);
+            }
+          }
+        }
         if (!copy_out(args[0], &result, sizeof result)) return Sys::fail(d::EFAULT_);
         return Sys::ok();
       }
@@ -5193,9 +5243,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
         if (call == 180) {
           // responsibility_get_pid_responsible_for_pid (libquarantine): {pid, u64* responsible
-          // pid, u64* its unique id, 0, 0}. A child answers to its parent's (proc::responsible_of);
-          // xpcproxy's setter (181) keeps nothing here, so what launchd starts answers for itself,
-          // as an app LaunchServices started does. The unique id is the pid, as proc_info's.
+          // pid, u64* its unique id, 0, 0}. A child answers to its parent's (proc::responsible_of),
+          // and any process to the one call 181, 183 or 184 named. The unique id is the pid, as
+          // proc_info's.
           // Chromium PCHECKs the answer (base/process/process_info_mac.mm): with ENOATTR,
           // Electron apps end at launch.
           uint64_t args[3] = {};
@@ -5207,6 +5257,24 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (args[2] && !copy_out(args[2], &responsible, 8)) return Sys::fail(d::EFAULT_);
           return Sys::ok();
         }
+        if (call == 181) {
+          // responsibility_set_pid_responsible_for_pid / responsibility_init (libquarantine):
+          // {int64_t target_pid, int64_t responsible_pid}. Record when valid, keep returning ok
+          // so callers like xpcproxy are never blocked.
+          uint64_t args[2] = {};
+          if (a[2] && copy_in(args, a[2], sizeof args)) {
+            int64_t raw_target = static_cast<int64_t>(args[0]);
+            int64_t raw_resp = static_cast<int64_t>(args[1]);
+            int32_t tpid = raw_target == 0 ? proc::self_pid() :
+                           (raw_target > 0 && raw_target <= INT32_MAX
+                                ? static_cast<int32_t>(raw_target)
+                                : 0);
+            int32_t rpid = raw_resp <= 0 ? 0 :
+                           (raw_resp <= INT32_MAX ? static_cast<int32_t>(raw_resp) : -1);
+            if (tpid && rpid >= 0) proc::set_responsible(tpid, rpid);
+          }
+          return Sys::ok();
+        }
         if (call == 182) {
           // Process responsibility query (libquarantine responsibility_get_*).
           // macOS tccd calls this on every request to resolve the responsible audit token
@@ -5214,11 +5282,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           // kTCCServiceScreenCapture check for minimized window thumbnails). Without it,
           // ENOATTR fails every attribution lookup. An app's permission covers the tools it
           // runs (/usr/sbin/screencapture) because they answer to the app.
-          // Arg layout (10 x uint64_t):
-          //   [0] pid, [1] pidversion, [2] audit_token_t* (optional),
-          //   [3] size_t* path_len_inout (optional), [4] char* path_buf (optional),
-          //   [5] uint64_t* flags/id (optional),
-          //   [6..7] and [8..9] optional secondary (size_t* len, char* buf) outputs.
+          // Supports both:
+          //   - Legacy 10-slot query (responsibility_get_responsible_audit_token_for_audit_token,
+          //     and prebuilt tests/guest/bootfixes.c): [0] pid, [1] pidversion,
+          //     [2] audit_token_t*, [3..4] path len/buf, [5] unique_id, [6..9] secondary bufs.
+          //   - Full 25-slot attribution query (responsibility_get_attribution_for_audittoken):
+          //     [2] is null and [10..24] are all non-null pointers:
+          //       [10] 16-byte buffer (DO NOT write 32-byte audit_token_t here),
+          //       [11] uint64_t* flags (bit 0 = platform binary),
+          //       [12..13] size_t* ents_len / void* ents_buf (raw XML plist, ERANGE retries),
+          //       [14..15] hosted_path len/buf, [16] 32-byte responsible audit_token_t*,
+          //       [17] uint32_t* platform, [18] uint32_t* sdk, [19] uint64_t* csflags,
+          //       [20] uint32_t* fsid, [21] uint64_t* fileid, [22..23] hosted_team len/buf,
+          //       [24] uint8_t* has_fileid.
           uint64_t args[10] = {};
           if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
           if (args[0] == 0 || args[0] > INT32_MAX) return Sys::fail(d::ESRCH_);
@@ -5226,11 +5302,28 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           int32_t auid;
           if (!trap::responsible_identity(static_cast<int32_t>(args[0]), &owner, &auid))
             return Sys::fail(d::ESRCH_);
+          const proc::Cred& cr = owner.cred;
+          int32_t tok[8] = {auid, static_cast<int32_t>(cr.euid),
+                            static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
+                            static_cast<int32_t>(cr.rgid), owner.pid, owner.asid, 1};
+
+          uint64_t ext[15] = {};  // args[10..24]
+          uint64_t ent_cap = 0, hp_cap = 0, ht_cap = 0;
+          bool full_attr = false;
+          if (args[2] == 0 && copy_in(ext, a[2] + sizeof args, sizeof ext)) {
+            bool all_nonnull = true;
+            for (uint64_t p : ext) {
+              if (!p) { all_nonnull = false; break; }
+            }
+            if (all_nonnull &&
+                copy_in(&ent_cap, ext[2], sizeof ent_cap) &&
+                copy_in(&hp_cap, ext[4], sizeof hp_cap) &&
+                copy_in(&ht_cap, ext[12], sizeof ht_cap)) {
+              full_attr = true;
+            }
+          }
+
           if (args[2]) {
-            const proc::Cred& cr = owner.cred;
-            int32_t tok[8] = {auid, static_cast<int32_t>(cr.euid),
-                              static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
-                              static_cast<int32_t>(cr.rgid), owner.pid, owner.asid, 1};
             if (!copy_out(args[2], tok, sizeof tok)) return Sys::fail(d::EFAULT_);
           }
           if (args[3] && args[4]) {
@@ -5241,18 +5334,98 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             if (!copy_out(args[4], owner.path, len)) return Sys::fail(d::EFAULT_);
             if (!copy_out(args[3], &len, sizeof len)) return Sys::fail(d::EFAULT_);
           }
-          // Secondary attribute buffers are not populated; report 0 length so callers do
-          // not interpret the input capacity as written bytes.
-          uint64_t zero = 0;
-          if (args[6] && args[7] && !copy_out(args[6], &zero, sizeof zero))
-            return Sys::fail(d::EFAULT_);
-          if (args[8] && args[9] && !copy_out(args[8], &zero, sizeof zero))
+          if (!full_attr) {
+            uint64_t zero = 0;
+            if (args[6] && args[7] && !copy_out(args[6], &zero, sizeof zero))
+              return Sys::fail(d::EFAULT_);
+            if (args[8] && args[9] && !copy_out(args[8], &zero, sizeof zero))
+              return Sys::fail(d::EFAULT_);
+            return Sys::ok();
+          }
+
+          trap::ResponsibilityCodeInfo info{};
+          (void)trap::responsibility_code_info(owner.pid, &info);
+          auto write_str = [](uint64_t len_ptr, uint64_t buf_ptr, const char* s) -> int {
+            uint64_t cap = 0;
+            if (!copy_in(&cap, len_ptr, sizeof cap)) return d::EFAULT_;
+            if (!s || !s[0]) {
+              uint64_t zero = 0;
+              return copy_out(len_ptr, &zero, sizeof zero) ? 0 : d::EFAULT_;
+            }
+            uint64_t len = strlen(s) + 1;
+            if (cap < len) {
+              if (!copy_out(len_ptr, &len, sizeof len)) return d::EFAULT_;
+              return d::ERANGE_;
+            }
+            if (!copy_out(buf_ptr, s, len)) return d::EFAULT_;
+            return copy_out(len_ptr, &len, sizeof len) ? 0 : d::EFAULT_;
+          };
+
+          if (args[5]) {
+            uint64_t uid = static_cast<uint64_t>(owner.pid);
+            if (!copy_out(args[5], &uid, sizeof uid)) return Sys::fail(d::EFAULT_);
+          }
+          if (args[6] && args[7]) {
+            if (int e = write_str(args[6], args[7], info.ident)) return Sys::fail(e);
+          }
+          if (args[8] && args[9]) {
+            if (int e = write_str(args[8], args[9], info.team)) return Sys::fail(e);
+          }
+          uint64_t fl = info.is_platform ? 1ull : 0ull;
+          if (!copy_out(ext[1], &fl, sizeof fl)) return Sys::fail(d::EFAULT_);
+
+          if (info.entitlements_xml.empty()) {
+            uint64_t zero = 0;
+            if (!copy_out(ext[2], &zero, sizeof zero)) return Sys::fail(d::EFAULT_);
+          } else {
+            uint64_t need = info.entitlements_xml.size();
+            if (ent_cap < need) {
+              if (!copy_out(ext[2], &need, sizeof need)) return Sys::fail(d::EFAULT_);
+              return Sys::fail(d::ERANGE_);
+            }
+            if (!copy_out(ext[3], info.entitlements_xml.data(), need) ||
+                !copy_out(ext[2], &need, sizeof need))
+              return Sys::fail(d::EFAULT_);
+          }
+
+          uint64_t z64 = 0;
+          uint32_t z32 = 0;
+          uint8_t z8 = 0;
+          uint64_t cf = info.csflags;
+          if (!copy_out(ext[4], &z64, sizeof z64) ||
+              !copy_out(ext[6], tok, sizeof tok) ||
+              !copy_out(ext[7], &info.platform, sizeof info.platform) ||
+              !copy_out(ext[8], &info.sdk, sizeof info.sdk) ||
+              !copy_out(ext[9], &cf, sizeof cf) ||
+              !copy_out(ext[10], &z32, sizeof z32) ||
+              !copy_out(ext[11], &z64, sizeof z64) ||
+              !copy_out(ext[12], &z64, sizeof z64) ||
+              !copy_out(ext[14], &z8, sizeof z8))
             return Sys::fail(d::EFAULT_);
           return Sys::ok();
         }
-        // macOS xpcproxy sets up process responsibility here. Like call 87 this
-        // is a setter, not a query for an existing quarantine attribute.
-        if (call == 181) return Sys::ok();
+        if (call == 183 || call == 184) {
+          // responsibility_set_audittoken_responsible_for_self (183) / _for_caller (184):
+          // {uint64_t pid, uint64_t pidversion}. Xcode SwiftUI Previews calls 184 for
+          // PreviewShellMac and fails with code -1 on ENOATTR.
+          uint64_t args[2] = {};
+          if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          if (args[0] == 0) {
+            proc::set_responsible(proc::self_pid(), 0);
+            return Sys::ok();
+          }
+          if (args[0] > INT32_MAX ||
+              !proc::set_responsible(proc::self_pid(), static_cast<int32_t>(args[0])))
+            return Sys::fail(d::ESRCH_);
+          return Sys::ok();
+        }
+        if (call == 185) return Sys::ok();  // responsibility_set_caller_responsible_for_self
+        if (call == 186 || call == 187) {
+          // responsibility_set_hosted_path (186) / _hosted_team_id (187): {const char*}.
+          uint64_t ptr = 0;
+          if (!copy_in(&ptr, a[2], sizeof ptr)) return Sys::fail(d::EFAULT_);
+          return Sys::ok();
+        }
         return Sys::fail(d::ENOATTR_);     // no quarantine attribute on proc/file
       }
       ILOG(kMissing, "__mac_syscall %s %u", policy, call);

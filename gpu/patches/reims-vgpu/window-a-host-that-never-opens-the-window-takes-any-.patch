@@ -16,10 +16,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 5 insertions(+)
 
 diff --git a/crates/reims-vgpu-window/build.rs b/crates/reims-vgpu-window/build.rs
-index f32c884a0c5a51bd91be687f7d92fe157be7aacb..10aa18c318ef6dbd0c078d452391fd213bf90799 100644
+index 95b464c149b79fa19adf58529b107b9d47cb1851..d0b968b70c33014dc60b356363ec3d26981871d7 100644
 --- a/crates/reims-vgpu-window/build.rs
 +++ b/crates/reims-vgpu-window/build.rs
-@@ -51,6 +51,11 @@ fn sdl_has_what_the_window_needs() -> Result<(), String> {
+@@ -34,6 +34,11 @@ fn sdl_has_what_the_window_needs() -> Result<(), String> {
      if std::env::var_os("CARGO_FEATURE_SDL_NO_LINK").is_some() {
          return Ok(());
      }
