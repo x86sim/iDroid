@@ -310,7 +310,7 @@ const Levers& levers() {
     v.interp = static_cast<size_t>(num("IDROID_JIT_INTERP", 2));
     v.stublink = num("IDROID_JIT_STUBLINK", 1) != 0;
     const char* pin = getenv("IDROID_JIT_PIN");
-    if (!pin) pin = "31,0,8,19,1,30,20,9,10";  // as libarm64jit
+    if (!pin) pin = "31,0,8,19,1,30,20,29,9,10";  // as libarm64jit
     for (const char* q = pin; *q;) {
       v.pins.Add(atoi(q));
       while (*q && *q != ',') q++;
