@@ -13,13 +13,15 @@ inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZ
 // WebKit needs a contiguous 32 GiB mmap for Gigacage on iOS, and a 128 GiB mmap
 // (trimmed to a 64 GiB-aligned 64 GiB region) on macOS. The fixed 34–50 GiB
 // reservation splits the address space below the commpages.
-inline constexpr uint64_t kGuestHiDefault = 0x1800000000ull;  // 96 GiB (iOS/watchOS/iPadOS)
+inline constexpr uint64_t kGuestHiDefault = 0x1800000000ull;      // 96 GiB (iOS/watchOS/iPadOS)
+inline constexpr uint64_t kGuestHiMacLegacy = 0x3000000000ull;    // 192 GiB legacy macOS fallback
+inline constexpr uint64_t kGuestHiMacFallback = 0x4000000000ull;  // 256 GiB fallback
 #ifdef __x86_64__
 // 512 GiB: with it the pointer range of macOS libmalloc, 24 GiB fixed at 0x7180000000, which no
 // 39-bit host has room for (macCodePatches makes the allocator do without there)
 inline constexpr uint64_t kGuestHiMac = 0x8000000000ull;
 #else
-inline constexpr uint64_t kGuestHiMac = 0x3000000000ull;      // 192 GiB (macOS: 128 GiB above commpages)
+inline constexpr uint64_t kGuestHiMac = 0x5000000000ull;          // 320 GiB (macOS: 256 GiB above commpages; PartitionAlloc + V8 128 GiB + Oilpan 32 GiB)
 #endif
 inline constexpr uint64_t kGuestHiMax = kGuestHiMac;
 inline uint64_t g_guest_hi = kGuestHiDefault;

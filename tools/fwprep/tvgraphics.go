@@ -23,7 +23,7 @@ const (
 	platformIOS     = 2
 	platformTVOS    = 3
 	platformWatchOS = 4
-	platformVision  = 11
+	platformXROS    = 11 // LC_BUILD_VERSION, device (the simulator is 12)
 
 	lcCodeSignature = 0x1d
 	lcBuildVersion  = 0x32
@@ -40,12 +40,13 @@ func tvGraphicsCmd(args []string) error {
 	return tvGraphics(args[0], args[1])
 }
 
-// visionGraphicsCmd makes visionOS's Metal client of the watch's, as tvGraphicsCmd makes tvOS's.
+// visionGraphicsCmd makes visionOS's Metal client from either an iOS bundle (with vision/tiles.dylib)
+// or a watchOS bundle (used by x86sim's build/retail.sh).
 func visionGraphicsCmd(args []string) error {
 	if len(args) != 2 {
 		usage()
 	}
-	return watchGraphicsFor(args[0], args[1], platformVision, "XROS")
+	return visionGraphics(args[0], args[1])
 }
 
 func tvBinaryCmd(args []string) error {
@@ -73,18 +74,37 @@ func tvBinary(from, to string) error {
 
 // tvGraphics makes the bundle `to` of the watch's bundle `from`. Files that are as they
 // should be are left alone, so that the system's caches of them last.
-func tvGraphics(from, to string) error { return watchGraphicsFor(from, to, platformTVOS, "AppleTVOS") }
+func tvGraphics(from, to string) error {
+	return graphicsBundle(from, to, "WatchOS", "AppleTVOS", platformWatchOS, platformTVOS)
+}
 
-func watchGraphicsFor(from, to string, platform uint32, name string) error {
+func visionGraphics(from, to string) error {
+	if info, err := os.ReadFile(filepath.Join(from, "Info.plist")); err == nil &&
+		bytes.Count(info, []byte("<string>WatchOS</string>")) == 1 {
+		return graphicsBundle(from, to, "WatchOS", "XROS", platformWatchOS, platformXROS)
+	}
+	st, err := os.Lstat(filepath.Join(from, "vision", "tiles.dylib"))
+	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+		return fmt.Errorf("missing visionOS Metal tile extension")
+	}
+	return graphicsBundle(from, to, "iPhoneOS", "XROS", platformIOS, platformXROS)
+}
+
+// Only retarget our own Metal client. Keep the bundle platform, Mach-O
+// platform and ad hoc signature together, including the Info.plist slot.
+func graphicsBundle(from, to, source, target string, oldPlatform, newPlatform uint32) error {
 	info, err := os.ReadFile(filepath.Join(from, "Info.plist"))
 	if err != nil {
 		return err
 	}
-	watch, tv := []byte("<string>WatchOS</string>"), []byte("<string>"+name+"</string>")
-	if bytes.Count(info, watch) != 1 {
-		return fmt.Errorf("%s is not a watch's bundle", from)
+	old := []byte("<string>" + source + "</string>")
+	if bytes.Count(info, old) != 1 {
+		if oldPlatform == platformWatchOS {
+			return fmt.Errorf("%s is not a watch's bundle", from)
+		}
+		return fmt.Errorf("%s is not a %s bundle", from, source)
 	}
-	info = bytes.Replace(info, watch, tv, 1)
+	info = bytes.Replace(info, old, []byte("<string>"+target+"</string>"), 1)
 
 	want := map[string]bool{}
 	err = filepath.WalkDir(from, func(path string, d fs.DirEntry, err error) error {
@@ -111,9 +131,14 @@ func watchGraphicsFor(from, to string, platform uint32, name string) error {
 		switch rel {
 		case "Info.plist":
 			b = info
+		case "vision/tiles.dylib":
+			if err := finishVisionTiles(b); err != nil {
+				return fmt.Errorf("%s: %w", path, err)
+			}
+			mode = 0o755
 		case "reims-graphics":
 			mode = 0o755
-			if err := retarget(b, platformWatchOS, platform, info); err != nil {
+			if err := retarget(b, oldPlatform, newPlatform, info); err != nil {
 				return fmt.Errorf("%s: %w", path, err)
 			}
 		}
@@ -213,6 +238,35 @@ func retarget(b []byte, from, to uint32, info []byte) error {
 	}
 	if changed < 0 || sig == nil {
 		return fmt.Errorf("no build version or signature")
+	}
+	if to == platformXROS && from == platformIOS {
+		// This is our own iOS Metal bundle. Append the dependency so all
+		// existing library ordinals stay put. Xcode pads its first segment.
+		const name = "@loader_path/vision/tiles.dylib"
+		const size = (24 + len(name) + 1 + 7) &^ 7
+		if f.Type != macho.TypeBundle || at != 32+int(f.Cmdsz) || len(b)-at < size {
+			return fmt.Errorf("invalid visionOS Metal client header")
+		}
+		for _, sec := range f.Sections {
+			if sec.Offset != 0 && int(sec.Offset) < at+size {
+				return fmt.Errorf("no space before %s for the visionOS tile client", sec.Name)
+			}
+		}
+		cmd := b[at : at+size]
+		if !bytes.Equal(cmd, make([]byte, size)) {
+			return fmt.Errorf("expected zero padding in Metal client")
+		}
+		le.PutUint32(cmd, 0xc) // LC_LOAD_DYLIB
+		le.PutUint32(cmd[4:], uint32(size))
+		le.PutUint32(cmd[8:], 24)
+		copy(cmd[24:], name)
+		le.PutUint32(b[16:], f.Ncmd+1)
+		le.PutUint32(b[20:], f.Cmdsz+uint32(size))
+		for _, off := range []int{0, at, at + size - 1} {
+			if err := resign(b, sig, off, nil); err != nil {
+				return err
+			}
+		}
 	}
 	le.PutUint32(b[changed:], to)
 	return resign(b, sig, changed, info)

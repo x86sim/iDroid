@@ -70,6 +70,9 @@ final class Kernel {
 
     /** The last boot needed a working GPU host. Setup checks the device separately. */
     private static volatile boolean gpuRequired;
+    private static volatile boolean visionPrepFailed;
+
+    static boolean visionPreparationFailed() { return visionPrepFailed; }
 
     static boolean gpuRequired() {
         return gpuRequired;
@@ -115,6 +118,11 @@ final class Kernel {
         return true;
     }
 
+    /** Whether the system runs already, so that {@link #boot} would start nothing. */
+    static synchronized boolean running(Context c) {
+        return process != null && process.isAlive() || hasFirmware(c) && runsWithoutHandle(c);
+    }
+
     static synchronized State safeBoot(Context c) throws IOException {
         if (shuttingDown) return State.FAILED;
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
@@ -143,6 +151,7 @@ final class Kernel {
             return State.RUNNING;
         }
         gpuRequired = false;
+        visionPrepFailed = false;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         AndroidFolder.start(c, Device.current(c));
@@ -213,14 +222,19 @@ final class Kernel {
         if (device.wifiBridge()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
+        }
+        if (device.wifiBridge() || device == Device.VISION) {
             Keyboard.bootArguments(cmd);
-            MouseState.bootArguments(cmd, Mouse.devices());
-            Gamepad.bootArguments(cmd);
+            if (device != Device.VISION) {
+                MouseState.bootArguments(cmd, Mouse.devices());
+                Gamepad.bootArguments(cmd);
+            }
         }
         // Read once so a change during startup takes effect on the next boot.
         File root = new File(home, "root");
         android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
-        boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
+        boolean camera = device != Device.VISION
+                && (device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true));
         // Keep --packages enabled on non-safe iOS/tvOS boots so first-time online bootstrap
         // installation (postinst /bin/sh scripts and in-session terminal spawns) works without
         // a reboot; all --packages paths are no-ops when no bootstrap root exists, and --tweaks
@@ -260,12 +274,19 @@ final class Kernel {
             // passcode the user may not be able to type.
             boolean lockScreen = device == Device.PHONE && !safe
                     && panelPrefs.getBoolean(LockScreen.LOCK_PREF, false);
-            GuestFiles.install(c, root, camera, packages, islandFill, lockScreen);
+            if (device != Device.VISION)
+                GuestFiles.install(c, root, camera, packages, islandFill, lockScreen);
             syncAppliedSerial(home, bootSerial);
             if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
         };
         Gpu.Launch graphics;
-        if (safe) {
+        if (device == Device.VISION && !GuestFiles.prepareVision(c, root)) {
+            visionPrepFailed = true;
+            synchronized (boot) { boot.failed = true; }
+            Log.e(TAG, "visionOS preparation failed (see " + home + "/fwprep-{job,registry}.log)");
+            return State.FAILED;
+        }
+        if (safe && device != Device.VISION) {
             guestPrep.run();
             graphics = Gpu.Launch.NONE;
         } else {
@@ -291,12 +312,14 @@ final class Kernel {
         if (device == Device.MAC) {
             cmd.add("--panel");
             cmd.add(macPanelSpec);
+        }
+        if (device == Device.MAC || device == Device.VISION) {
             cmd.add("--touch-rotate");
             cmd.add("0");
         }
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
-        if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
-                && !BootStats.requestsGpu(withProgram(extra))) {
+        if (cpuDisplay && program.isEmpty() && (device == Device.VISION
+                || (!safe && !Gpu.cpuAllowed(c, home) && !BootStats.requestsGpu(withProgram(extra))))) {
             // No boot drawn on the CPU that was not chosen (Gpu.cpuAllowed): the app says why
             // iOS did not start, and opens the guide's GPU step, where it can be. Not an
             // exit to report: nothing was started.
@@ -796,12 +819,16 @@ final class Kernel {
         return expected.equals(socket);
     }
 
-    /** Finish a requested restart even if its activity goes away while the guest stops. */
+    /**
+     * Finish a requested restart even if its activity goes away while the guest stops. Where the
+     * activity asks first, the boot is its own, once the caller has made it again.
+     */
     static synchronized void restartPhone(Context c) {
         Device d = Device.current(c);
         if (!d.iphone() || !hasFirmware(c)) return;
         switchTo(c, d);
-        boot(c);
+        EndListener listener = onEnd;
+        if (listener == null || !listener.asksFirst()) boot(c);
     }
 
     /** Accept a delayed package reboot only while its original guest boot still owns it. */
@@ -903,6 +930,9 @@ final class Kernel {
     interface EndListener {
         /** iOS ended itself: the system is off and, for a restart, not yet booted. */
         void onEnd(boolean restart);
+
+        /** Whether the activity, made again for a restart, has a question to ask before it boots. */
+        boolean asksFirst();
 
         /**
          * It ended and nobody had asked for that. `ran`: it had come up, so it did not fail to
@@ -1343,6 +1373,7 @@ final class Kernel {
         if (persisted != null) return persisted;
         Device d = Device.current(c);
         if (d == Device.HOMEVIEW) return "H0MEV1EWJ490";
+        if (d == Device.VISION) return "F2LXJ0NNN301";
         if (d == Device.TV) return "F2LXJ0NNJ255";
         if (d == Device.PAD) return DEFAULT_PAD_SERIAL;
         if (d == Device.MAC) return DEFAULT_MAC_SERIAL;

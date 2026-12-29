@@ -178,6 +178,10 @@ const Entry kEntries[] = {
     // Without a controller bluetoothd would exit on chip boot failure and
     // launchd would restart it forever. In a VM it stays up, idle (#1128).
     {"kern.hv_vmm_present", {0}, [] {
+      // N301AP uses the simulated headset in the shell. The display server
+      // and launchd must retain the framebuffer-backed compositor path.
+      if (identity::vision())
+        return i32(strcmp(g_exe_path, "/sbin/launchd") && strcmp(g_exe_path, "/usr/libexec/backboardd"));
       return i32(identity::ios() && bluetooth::daemon(g_exe_path) && !bluetooth::socket_path);
     }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
@@ -288,6 +292,8 @@ const Entry kEntries[] = {
     {"vm.shared_region_pager_reclaimed", {0}, [] { return i32(0); }},
     {"vm.malloc_ranges", {0}, [] { return str("0x400000000:0x500000000 0x780000000:0xfc0000000"); }},
     {"machdep.cpu.brand_string", {0}, [] { return str(loader::is_macos() ? "Apple M1" : "Apple Silicon"); }},
+    {"machdep.cpu.features", {0}, [] { return str(""); }},
+    {"machdep.cpu.leaf7_features", {0}, [] { return str(""); }},
     {"machdep.wake_abstime", {0}, [] { return i64(0); }},
     {"machdep.wake_conttime", {0}, [] { return i64(0); }},
     {"security.mac.amfi.developer_mode_status", {0}, [] { return i32(1); }},

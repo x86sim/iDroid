@@ -59,6 +59,7 @@ void release_process(int32_t) {}
 }
 namespace identity {
 bool mac() { return false; }
+bool vision() { return false; }
 }
 
 namespace vm {
@@ -1832,6 +1833,26 @@ void q1_stray_waitid_errors() {
   finish_rejected(y, "collected on a later pass");
   puts("ok stray collect errors: EINTR retried, other errors keep the record");
 }
+// libquarantine's setters (calls 181, 183 and 184); what a child starts with is
+// responsible_process()'s.
+void responsible_setter() {
+  Child c = child(false, false);
+  check(p::set_responsible(c.pid, 1) && p::responsible_of(c.pid) == 1, "another process answers for the child");
+  check(!p::set_responsible(c.pid, 999999) && p::responsible_of(c.pid) == 1, "one that does not exist changes nothing");
+  check(!p::set_responsible(999999, 1), "nor is there one to answer for");
+  check(p::set_responsible(c.pid, c.pid) && p::responsible_of(c.pid) == c.pid, "its own pid: itself again");
+  check(p::set_responsible(1, c.pid) && p::responsible_of(1) == c.pid, "the child answers for its parent");
+  check(p::terminate_process(c.pid) == 0, "terminate_process ends child");
+  int st = 0;
+  Sys wr = wait_guest(c.pid, 0, &st);
+  check(!wr.err && static_cast<int32_t>(wr.v0) == c.pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL,
+        "child ended on SIGKILL and reaped");
+  check(p::responsible_of(1) == 1, "once it is gone, the parent answers for itself");
+  check(p::set_responsible(1, 0), "clear the parent's");
+  close(c.go);
+  refs(baseline_refs);
+  puts("ok responsible process setter");
+}
 }  // namespace
 
 // A thread that waits for the end of its process keeps its signals blocked: a SIGTERM that comes
@@ -1887,7 +1908,10 @@ int main(int argc, char** argv) {
     silent_termination();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();
   }
-  if (!strcmp(group, "all") || !strcmp(group, "dyld")) dyld_record();
+  if (!strcmp(group, "all") || !strcmp(group, "dyld")) {
+    dyld_record();
+    responsible_setter();
+  }
   // Manual polls must not race an observer thread: run them before any test starts one
   // (the observer, once started, runs for the rest of the process).
   if (!strcmp(group, "all") || !strcmp(group, "q1")) {

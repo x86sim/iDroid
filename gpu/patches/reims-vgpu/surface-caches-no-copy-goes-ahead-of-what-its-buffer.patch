@@ -16,22 +16,22 @@ and so did each buffer that needs one.
 
 Such a buffer now stays among the users of its caches until the platform takes
 it, which it does once everything the buffer waits for is submitted. The copies
-behind it are made then. It takes no early copy meanwhile. Pages named again
-still wait for no such buffer, as what it waits for may need a message behind
-that one.
+behind it are made then. Pages named again still wait for no such buffer, as
+what it waits for may need a message behind that one.
 
 Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Co-Authored-By: Gemini 4 Neon <noreply@google.com>
 ---
  .../reims-vgpu/src/graphics/decode/cmdbuf.rs  |   7 +-
- .../src/graphics/decode/surface_cache.rs      | 298 +++++++++++++++++-
- 2 files changed, 289 insertions(+), 16 deletions(-)
+ .../src/graphics/decode/surface_cache.rs      | 282 +++++++++++++++++-
+ 2 files changed, 276 insertions(+), 13 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-index a80df473382c8e47b111cde385c120d89e10a3a4..ac10a7e29b476f17a00897a3fb88e38f959d3520 100644
+index 06148e0758101d6dd4c15f05c8d196c127e1eae0..4a33f15513f5bb55e1667c33aa1fb0acaf1dc763 100644
 --- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-@@ -2813,7 +2813,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -3043,7 +3043,9 @@ impl<P: Platform> GraphicsDecoder<P> {
          // Its records go at its commit where the platform may hold it, or a buffer before it on
          // its queue, for a buffer of another queue on the GPU ([`Line`]); else at its scheduling,
          // where they did not go at its take.
@@ -42,21 +42,21 @@ index a80df473382c8e47b111cde385c120d89e10a3a4..ac10a7e29b476f17a00897a3fb88e38f
          let order_hold = waits_for_order.then(|| line.ordered_hold());
          let noted = scheduled.clone().map(|s| (submitted.clone(), s));
          let unposted = scheduled.clone().filter(|s| !s.is_posted());
-@@ -2886,6 +2888,9 @@ impl<P: Platform> GraphicsDecoder<P> {
-             // through textures over laid-out caches or their wide homes, the shapes it saw
-             // written, and the blocks whose caches' buffers it named objects over told first.
+@@ -3125,6 +3127,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+             // ([`super::surface_cache::Caches::finish`]); the shapes its walk saw written, and the
+             // blocks whose caches' buffers it named objects over told first.
              Some(mut uses) => {
 +                if waits_for_others {
 +                    uses.waits_for_others();
 +                }
-                 uses.saw_written(self.laid_written.borrow_mut().drain(..));
                  uses.saw_shapes_written(self.shapes_written.borrow_mut().drain(..));
+                 uses.saw_shapes_in_buffer(self.shapes_in_buffer.borrow_mut().drain(..));
                  uses.saw_named(self.shapes_named.borrow_mut().drain(..));
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb5d51b924 100644
+index e690510a09117fc3cc3cf3b574dd8e18bb755e6f..b63018b962f42a33f423738279c3ad8bc69e6d2c 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-@@ -3974,7 +3974,9 @@ pub(crate) struct SurfaceCaches<P: Platform> {
+@@ -3647,7 +3647,9 @@ pub(crate) struct SurfaceCaches<P: Platform> {
      /// yet made, each still counted among its blocks' users, and among those that may write
      /// them, until the last of those copies is ([`Self::leave`]): a copy behind one, made first
      /// on the transfer queue, would wait there for its end, and so for a copy committed behind
@@ -67,7 +67,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
      parked: Vec<Parked>,
      /// The deferred copy being made ([`Self::make_deferred`]): its event and number, for the
      /// command buffer its copy commits, if any, to signal ([`Self::fill`], [`Self::write_back`]).
-@@ -4310,13 +4312,20 @@ pub(crate) struct Count {
+@@ -3939,13 +3941,20 @@ pub(crate) struct Count {
      writes: bool,
  }
  
@@ -90,7 +90,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
  }
  
  /// A copy out of a block's cache, made on the caches ([`Caches::after_writers`]).
-@@ -8062,11 +8071,12 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -7353,11 +7362,12 @@ impl<P: Platform> SurfaceCaches<P> {
      }
  
      /// The command buffer whose counts are `counts`, committed, is finished: it leaves them where
@@ -108,7 +108,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
              self.unhold(counts);
              return;
          }
-@@ -8078,6 +8088,7 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -7369,6 +7379,7 @@ impl<P: Platform> SurfaceCaches<P> {
          self.parked.push(Parked {
              counts: counts.to_vec(),
              follows: follows.to_vec(),
@@ -116,7 +116,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
          });
      }
  
-@@ -8088,15 +8099,32 @@ impl<P: Platform> SurfaceCaches<P> {
+@@ -7379,15 +7390,32 @@ impl<P: Platform> SurfaceCaches<P> {
  
      /// The command buffer whose counts are `counts` leaves them, and the copies of their caches
      /// that waited for it alone are made ([`Self::run_deferred`]); then so does each parked
@@ -151,7 +151,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
      /// `counts` leave their blocks' users ([`Self::forget`]), and the copies of their caches that
      /// waited for them alone are made ([`Self::run_deferred`]).
      fn let_go_of(&mut self, counts: &[Count]) {
-@@ -10034,6 +10062,9 @@ impl Unlocked {
+@@ -9119,6 +9147,9 @@ impl Unlocked {
  ///   ([`SurfaceCaches::parked`]). The copies are committed on one queue, the transfer queue, in
  ///   the order they are made, and one made behind such a buffer would wait there for its end,
  ///   which waits for the copy it follows, committed behind it on that queue: neither would run.
@@ -161,19 +161,18 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
  ///
  /// So a copy comes before or after each such buffer's whole use, as under one lock, and the
  /// queues' end events order it on the GPU after the buffers committed before it
-@@ -10948,6 +10979,8 @@ pub(crate) struct Uses<P: Platform> {
+@@ -9959,12 +9990,53 @@ pub(crate) struct Uses<P: Platform> {
+     /// Its work is video alone ([`Reach::video`]): its uses' writes are its decodes', into the
+     /// caches' buffers ([`SurfaceCaches::unseen_writes`]).
      video: bool,
-     /// What it waits for on the GPU of other queues' buffers ([`Self::waits_on`]).
-     holds: Vec<(u64, Arc<Marks>, u64)>,
 +    /// It waits on the GPU for what others submit ([`Self::waits_for_others`]).
 +    waits: bool,
      /// The blocks whose pages its encodes read, their caches' fills not made at its begin
      /// ([`Self::pages_read`]).
      pages: Vec<u64>,
-@@ -10970,6 +11003,45 @@ impl<P: Platform> Uses<P> {
-         self.holds.extend(holds);
-     }
+ }
  
+ impl<P: Platform> Uses<P> {
 +    /// The command buffer waits on the GPU, or is behind one of its queue that does, for an event
 +    /// or another queue's buffer: finished, it stays among its blocks' users until the platform
 +    /// takes it, so no copy is put ahead of one that what it waits for needs
@@ -184,9 +183,9 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
 +
 +    /// Adds the handlers that tell the caches once the platform took `cb`, or it ended untaken,
 +    /// where it waits for others; what they mark.
-+    fn told_as_taken(&self, cb: &P::CommandBuffer) -> RaiseResult<Option<Arc<AtomicBool>>> {
++    fn told_as_taken(&self, cb: &P::CommandBuffer) -> Option<Arc<AtomicBool>> {
 +        if !self.waits {
-+            return Ok(None);
++            return None;
 +        }
 +        let taken = Arc::new(AtomicBool::new(false));
 +        let worker = Arc::clone(&self.caches.lock().lands_out);
@@ -208,15 +207,15 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
 +        };
 +        let caches = Arc::downgrade(&self.caches);
 +        let ended = tell(Arc::clone(&taken), Arc::clone(&worker), caches.clone());
-+        cb.add_submission_handler(ON, Box::new(tell(Arc::clone(&taken), worker, caches)))?;
-+        cb.add_completion_seen_handler(ON, Box::new(move |_: CompletedInfo| ended()))?;
-+        Ok(Some(taken))
++        cb.add_submission_handler(Box::new(tell(Arc::clone(&taken), worker, caches)));
++        cb.add_completion_seen_handler(Box::new(move |_: CompletedInfo| ended()));
++        Some(taken)
 +    }
 +
-     /// The command buffer's walk saw `blocks` written through textures over their caches or
-     /// their wide homes, and copied each write into the other side ([`Caches::reconcile`]).
-     pub(crate) fn saw_written(&mut self, blocks: impl IntoIterator<Item = u64>) {
-@@ -11037,6 +11109,10 @@ fn by_block<'u>(
+     /// The blocks whose caches' fills its begin left owed, as the CPU wrote their surfaces last,
+     /// for its encodes to read their pages instead ([`SurfaceCaches::encode_reads_pages`]; the
+     /// module doc, "Encodes from the pages").
+@@ -10039,6 +10111,10 @@ fn by_block<'u>(
      out
  }
  
@@ -227,7 +226,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
  /// The transfer queue's command buffers, committed with the caches' lock let go of: each one a
  /// copy encodes whole under the lock is owed its commit ([`SurfaceCaches::owed_commits`]), handed
  /// here in the order encoded as the lock is let go of ([`Locked`]), and committed then, in that
-@@ -12594,12 +12670,27 @@ impl<P: Platform> Caches<P> {
+@@ -11636,13 +11712,28 @@ impl<P: Platform> Caches<P> {
          self.lock().set_deferred_carries();
      }
  
@@ -249,56 +248,40 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
 +    /// ring 0 after it lie over what it leaves. For no buffer the platform has not taken: what that
 +    /// one waits for may need a message behind this one.
      fn wait_copies(&self, state: &mut Locked<'_, P>, block: u64) {
+         let mut open = OpenWait::new("surface-copies");
          while state.pending(block, true) > 0 || state.deferring(block) {
 +            if state.let_go_untaken(block) {
 +                continue;
 +            }
-             state.wait(&self.moved);
-         }
-     }
-@@ -12928,6 +13019,7 @@ impl<P: Platform> Caches<P> {
+             state.wait_open(&self.moved, &mut open, || {
+                 format!("block {block:#x}'s pages wait for the command buffers that write it")
+             });
+@@ -11977,6 +12068,7 @@ impl<P: Platform> Caches<P> {
+             named: Vec::new(),
              over: Vec::new(),
              video,
-             holds: Vec::new(),
 +            waits: false,
              pages: Vec::new(),
          };
          let mut waits = reached;
-@@ -13106,7 +13198,11 @@ impl<P: Platform> Caches<P> {
+@@ -12117,6 +12209,7 @@ impl<P: Platform> Caches<P> {
          for (drawn, memory) in undrawn {
              drawn.unwritten(&*memory);
          }
--        let done = signalled.and_then(|value| commit().map(|()| value));
-+        let mut taken = None;
-+        let done = signalled.and_then(|value| {
-+            taken = uses.told_as_taken(cb)?;
-+            commit().map(|()| value)
-+        });
-         if done.is_ok() {
-             self.make_memory(buffers, MemoryFor::EarlyCopy);
-         }
-@@ -13129,8 +13225,9 @@ impl<P: Platform> Caches<P> {
-         // The read-back queue runs its copies in order, so one behind a buffer that waits for a
-         // deferred copy not yet made would hold every copy after it there, one of which that
-         // deferred copy may wait for: such a buffer's write is copied out by the download that
--        // follows instead. One on its own queue, behind it, holds nothing of another's.
--        let early = on.is_some() || state.all_made(&uses.follows);
-+        // follows instead, and so is that of one the platform has not taken. One on its own
-+        // queue, behind it, holds nothing of another's.
-+        let early = on.is_some() || (state.all_made(&uses.follows) && is_taken(taken.as_ref()));
-         if done.is_ok()
-             && early
-             && let Err(raise) = refusing(|| state.early_copies(device, queue, on, &uses.blocks))
-@@ -13142,7 +13239,7 @@ impl<P: Platform> Caches<P> {
-             );
-         }
++        let taken = uses.told_as_taken(cb);
+         let done = commit().map(|()| signalled);
+         let mut state = self.lock();
+         if let Ok(Some(value)) = done {
+@@ -12135,7 +12228,7 @@ impl<P: Platform> Caches<P> {
+         reserve_ahead(&mut state, device, &deferred);
+         state.after_recovery(device);
          if done.is_ok() {
 -            state.leave(&uses.blocks, &uses.follows);
 +            state.leave(&uses.blocks, &uses.follows, taken);
          } else {
              // Never run, so nothing waits behind it, but a copy asked meanwhile, which waits for
              // its end value: its stand-in signals past it ([`Self::signal_end`]).
-@@ -19337,6 +19434,177 @@ pub(super) mod tests {
+@@ -18299,6 +18392,171 @@ pub(super) mod tests {
          assert!(downloaded.load(Ordering::SeqCst));
      }
  
@@ -344,69 +327,65 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
 +        }
 +    }
 +
-+    /// A buffer that used a cache waits on the GPU for a shared event, which a buffer begun later
-+    /// signals, once the fill of another cache it reads is done. A copy of the first cache asked
-+    /// between them, out of it (a download) or into it (a fill), follows the waiting buffer's
-+    /// end. On the transfer queue ahead of the later buffer's fill it held that fill for good,
-+    /// and so the event, both buffers and every copy after them: the device's surfaces stood
-+    /// still
++    /// A download or a later fill behind a buffer that waits on the GPU for an event of the
++    /// guest's is made once the platform has taken that buffer, after the buffer that signals the
++    /// event is submitted: made ahead of the signal's own cache fill on the transfer queue, it
++    /// waited for the waiting buffer's end, which waited for the signal, which waited for that fill
 +    #[test]
-+    fn a_copy_behind_a_buffer_waiting_for_an_event_holds_up_no_other_cache_s_fill() {
++    fn a_copy_behind_a_waiting_buffer_waits_for_the_platform_to_take_it() {
 +        for download_asked in [true, false] {
 +            let mut r = cached();
 +            let start = r.p.call_log().mark();
 +            let other = BLOCK + 0x10000;
 +            let page = r.page;
 +            assert_eq!(r.pages_cached(other, &[(4, 1)], page, true), RGFX_STATUS_OK);
-+            use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 1, false), (other, 0, false)]);
++            use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 1, true)]);
 +            r.p.world().complete_all(CompleteOn::Caller);
-+            let event = r.device.new_shared_event().unwrap();
-+            let queues = [(); 3].map(|()| r.device.new_command_queue().unwrap());
 +            let mark = r.p.call_log().mark();
-+            // The platform takes no work before the waiting buffer's event is signalled.
 +            r.p.world().hold_submissions();
-+            // It writes the block's cache once the event is signalled.
-+            let waiting = queues[0].command_buffer(ON).unwrap().unwrap();
-+            waiting
-+                .encode_wait(Some(EventRef::Shared(&event)), 1)
++            let queues: Vec<_> = (0..3)
++                .map(|_| r.device.new_command_queue().unwrap())
++                .collect();
++            let event = r.device.new_shared_event().unwrap();
++            // The waiting buffer: waits for the event, writes the first cache.
++            let waiting = queues[0].command_buffer().unwrap();
++            waiting.encode_wait(Some(EventRef::Shared(&event)), 1).unwrap();
++            let mut uses = (r.dec.surface_caches)
++                .before(
++                    &r.device,
++                    &waiting,
++                    &[RgfxOpSurfaceUse {
++                        flags: RGFX_SURFACE_USE_WRITES,
++                        ..reading(BLOCK, 1)[0]
++                    }],
++                    &NO_REACH,
++                )
++                .unwrap()
++                .1
 +                .unwrap();
-+            let writes = [RgfxOpSurfaceUse {
-+                flags: RGFX_SURFACE_USE_WRITES,
-+                ..reading(BLOCK, 1)[0]
-+            }];
-+            let (_, uses) = (r.dec.surface_caches)
-+                .before(&r.device, &waiting, &writes, &NO_REACH)
-+                .unwrap();
-+            let mut uses = uses.unwrap();
 +            uses.waits_for_others();
 +            (r.dec.surface_caches)
-+                .finish(&r.device, 1, None, &waiting, uses, || waiting.commit(ON))
++                .finish(&r.device, 1, &waiting, uses, || waiting.commit())
 +                .unwrap();
 +            // The copy behind it.
 +            let copied = download_asked.then(|| download(&r, BLOCK));
 +            if !download_asked {
-+                let reader = queues[2].command_buffer(ON).unwrap().unwrap();
++                let reader = queues[2].command_buffer().unwrap();
 +                let (_, uses) = (r.dec.surface_caches)
 +                    .before(&r.device, &reader, &reading(BLOCK, 2), &NO_REACH)
 +                    .unwrap();
 +                (r.dec.surface_caches)
-+                    .finish(&r.device, 3, None, &reader, uses.unwrap(), || {
-+                        reader.commit(ON)
-+                    })
++                    .finish(&r.device, 3, &reader, uses.unwrap(), || reader.commit())
 +                    .unwrap();
 +            }
 +            // The event's signal, behind the other cache's fill.
-+            let signals = queues[1].command_buffer(ON).unwrap().unwrap();
++            let signals = queues[1].command_buffer().unwrap();
 +            let (_, uses) = (r.dec.surface_caches)
 +                .before(&r.device, &signals, &reading(other, 1), &NO_REACH)
 +                .unwrap();
-+            signals
-+                .encode_signal(Some(EventRef::Shared(&event)), 1)
-+                .unwrap();
++            signals.encode_signal(Some(EventRef::Shared(&event)), 1);
 +            (r.dec.surface_caches)
-+                .finish(&r.device, 2, None, &signals, uses.unwrap(), || {
-+                    signals.commit(ON)
-+                })
++                .finish(&r.device, 2, &signals, uses.unwrap(), || signals.commit())
 +                .unwrap();
 +            let stuck = never_run(&r.p.call_log().since(start));
 +            let id = |cb| Arg::obj(cb).as_obj().unwrap().0;
@@ -444,7 +423,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
 +        r.p.world().hold_submissions();
 +        // Another queue's long walk reads the block's cache.
 +        let long_queue = r.device.new_command_queue().unwrap();
-+        let long = long_queue.command_buffer(ON).unwrap().unwrap();
++        let long = long_queue.command_buffer().unwrap();
 +        let (_, walking) = (r.dec.surface_caches)
 +            .before(&r.device, &long, &reading(BLOCK, 1), &NO_REACH)
 +            .unwrap();
@@ -454,9 +433,7 @@ index a70b5a1ddefad5a08777044e241e4f545e393a81..4193ca43cc6f48bc550a1ab4de4efedb
 +        use_surfaces(&mut r, 1, 0x102, &[(other, 0, true)]);
 +        let downloaded = download(&r, other);
 +        (r.dec.surface_caches)
-+            .finish(&r.device, 9, None, &long, walking.unwrap(), || {
-+                long.commit(ON)
-+            })
++            .finish(&r.device, 9, &long, walking.unwrap(), || long.commit())
 +            .unwrap();
 +        let stuck = never_run(&r.p.call_log().since(start));
 +        assert!(stuck.is_empty(), "never run: {stuck:x?}");

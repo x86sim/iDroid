@@ -23,9 +23,10 @@ const phoneBuild = "24B156"
 
 // The built-in panels, in pixels and pixels an inch, by model (Apple's published sizes).
 var panels = map[string][3]int{
+	// Monocular guest display, not the resolution of either physical panel.
+	visionDevice:        {1920, 1080, 264},
 	"HomeAccessory17,1": {1088, 1088, 220},
 	"AppleTV14,1":       {3840, 2160, 160},
-	"RealityDevice14,1": {2732, 2048, 264},                            // x86sim: the one flat picture Apple's simulator draws, not the headset's two
 	"Watch7,1":          {352, 430, 326}, "Watch7,3": {352, 430, 326}, // Series 9, 41 mm
 	"Watch7,2": {396, 484, 326}, "Watch7,4": {396, 484, 326}, // Series 9, 45 mm
 	"Watch7,5":       {410, 502, 338},   // Ultra 2
