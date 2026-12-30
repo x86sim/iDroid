@@ -81,8 +81,8 @@ struct ExitWatch {
   ExitWatch* next;
   int32_t owner, target, status;
 };
-const char* g_guest_env[16];
-bool g_guest_env_all[16];
+const char* g_guest_env[kMaxGuestEnv];
+bool g_guest_env_all[kMaxGuestEnv];
 int g_nguest_env = 0;
 const char* g_insert_libraries[kMaxInsertLibraries];
 int g_ninsert_libraries = 0;
@@ -672,7 +672,10 @@ void exec_affinity(const char* path) {
   if (active && !sched_setaffinity(0, sizeof original, &original)) active = nullptr;
 }
 
-// The strings added to a program's environment, into `out` (room for 20): the --system-env
+// The most guest_env adds: the options' and up to four of its own.
+constexpr int kGuestEnvRoom = kMaxGuestEnv + 4;
+
+// The strings added to a program's environment, into `out` (kGuestEnvRoom): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
 // The libraries it is to load, --insert-library's and iDroid's own for a few programs, are one
@@ -3880,7 +3883,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   StringList argv;
   if (int e = copy_in_strings(a[3], &argv.data)) return trap::Sys::fail(e);
   const char* spawn_path = canonical;
-  const char* added[20];
+  const char* added[kGuestEnvRoom];
   const int nadded = guest_env(spawn_path, added);
   StringList envp;
   if (int e = copy_in_strings(a[4], &envp.data, added, nadded)) return trap::Sys::fail(e);
@@ -4472,7 +4475,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
   StringList argv;
   if (int e = copy_in_strings(a[1], &argv.data)) return trap::Sys::fail(e);
-  const char* added[20];
+  const char* added[kGuestEnvRoom];
   const int nadded = guest_env(canonical, added);
   StringList envp;
   if (int e = copy_in_strings(a[2], &envp.data, added, nadded)) return trap::Sys::fail(e);
@@ -4484,7 +4487,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
 void exec_replace(const char* gpath_in, const char* const* argv) {
   char hpath[path::kMax], canonical[path::kMax];
   if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
-  const char* env[22];
+  const char* env[1 + kGuestEnvRoom + 1];  // PATH, those, the end
   int n = 0;
   env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
   n += guest_env(canonical, env + n);

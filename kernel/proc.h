@@ -657,8 +657,9 @@ bool assumed_identity();
 // --only names (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log
 // shows); --system-env KEY=VALUE: added to every program's, whatever --only names (what the
 // system needs to run, such as the GPU's settings). g_guest_env_all marks the second kind.
-extern const char* g_guest_env[16];
-extern bool g_guest_env_all[16];
+constexpr int kMaxGuestEnv = 48;
+extern const char* g_guest_env[kMaxGuestEnv];
+extern bool g_guest_env_all[kMaxGuestEnv];
 extern int g_nguest_env;
 // --insert-library PATH: a library every program loads (DYLD_INSERT_LIBRARIES), where it is
 // in the root, beside the ones iDroid inserts into a few programs itself: a host app's own,
