@@ -854,8 +854,7 @@ void cache_save() {
 }  // namespace
 
 namespace {
-// The shared image as the union of what every process runs (IDROID_JIT_UNION=1: on; off by default: on t3wsl
-// its image ran Settings' scroll at 27-29 fps on 5 cores against 43-44 on 3.2 with SpringBoard's alone). The image the trainer saves
+// The shared image as the union of what every process runs (IDROID_JIT_UNION=1: on). The image the trainer saves
 // holds the shared cache's code SpringBoard ran; every other process translated the rest of the shared cache code it
 // runs itself, each its own copy, code and metadata in its anonymous memory (about three quarters of a daemon's own
 // blocks are in the shared cache's range). So:
@@ -934,7 +933,11 @@ size_t build_image(const std::vector<u64>& order, const char* image) {
   cfg.callbacks = new (callbacks) BuildCallbacks;
   auto sc = Dynarmic::A64::Jit::MakeSharedCode(cfg);
   Dynarmic::A64::Jit jit(cfg, sc);
-  for (u64 d : order) jit.Pretranslate(d);
+  // After a block comes the one it goes on to (the last successor), which then starts where the jump to it was
+  const std::unordered_set<u64> wanted(order.begin(), order.end());
+  std::vector<u64> next;
+  for (u64 d : order)
+    while (next.clear(), jit.PretranslateCollect(d, next) && !next.empty() && wanted.count(next.back())) d = next.back();
   char tmp[4300];
   snprintf(tmp, sizeof tmp, "%s.union.%d", image, getpid());
   const size_t bytes = Dynarmic::A64::Jit::SavePersistentCache(*sc, tmp, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi);
