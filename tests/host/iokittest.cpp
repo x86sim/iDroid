@@ -193,6 +193,7 @@ bool pci_ids(uint32_t* vendor_id, uint32_t* device_id) {
   return true;
 }
 bool has_host() { return hosted; }
+bool host_ended() { return !hosted; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
 bool kept_from_here() { return excluded; }
 int32_t open(uint32_t) { return 0; }

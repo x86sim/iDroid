@@ -1955,6 +1955,7 @@ bool has_host() {
   } while (n < 0 && errno == EINTR);
   return n == 0;
 }
+bool host_ended() { return g_host_pid > 0 && !has_host(); }
 
 uint32_t surface_row_alignment() { return g_surface_rows; }
 
