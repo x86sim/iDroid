@@ -757,6 +757,11 @@ struct Info {
   bool exited;
 };
 bool info_of_pid(int32_t pid, Info* out);
+// Whether the caller is to take the process for one that is being debugged. iOS ends a widget that
+// draws for more than about 30 s unless it is, and one with much to draw takes longer when its code
+// is translated (Stocks: 27 pictures for one request); it was started over for ever. So chronod
+// hears it of an extension that has worked for 10 s. One that waits for something has not.
+bool shown_as_debugged(int32_t pid);
 // KERN_PROC's list: each process that matches a selection (filter_pids' types: 1 all, 2 a
 // process group, 4 an effective uid, 5 a real uid), unreaped ones included, selected and read
 // under one hold of the table lock, so what is given is what was selected. Returns how many

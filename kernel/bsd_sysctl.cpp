@@ -725,7 +725,7 @@ void fill_kinfo_proc(const proc::Info& info, uint8_t* b) {
     memcpy(b, &sec, 8);
     memcpy(b + 8, &usec, 4);
   }
-  put(32, 0x4);                   // p_flag: P_LP64
+  put(32, 0x4 | (proc::shown_as_debugged(info.pid) ? 0x800 : 0));  // p_flag: P_LP64, P_TRACED
   b[36] = info.exited ? 5 : 2;    // p_stat: SZOMB until its parent reaps it, else SRUN
   put(40, static_cast<uint32_t>(info.pid));
   memcpy(b + 243, info.comm, sizeof info.comm);  // p_comm

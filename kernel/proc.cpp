@@ -5573,6 +5573,25 @@ static void wake_after_kill(int32_t gpid, pid_t hpid) {
   if (victim && victim->host_pid == hpid) wake_parent(*victim);
 }
 
+bool shown_as_debugged(int32_t pid) {
+#if IDROID_JIT
+  pid_t host = 0;
+  {
+    shm::Hold h(g->lock);
+    if (!std::string_view(self().path).ends_with("/chronod")) return false;
+    const Proc* p = by_pid(pid);
+    if (!p || std::string_view(p->path).find(".appex/") == std::string_view::npos) return false;
+    host = p->host_pid;
+  }
+  clockid_t clock;
+  timespec used;
+  return host > 0 && clock_getcpuclockid(host, &clock) == 0 && clock_gettime(clock, &used) == 0 && used.tv_sec >= 10;
+#else
+  (void)pid;
+  return false;
+#endif
+}
+
 // Whether this process, sending as `from`, may send Darwin signal `dsig` to `target`, as XNU
 // decides it for a user process (its sandbox/MAC policy and third-party driver exception are
 // not modelled). Logs a refusal. Table lock held.
