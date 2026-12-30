@@ -43,4 +43,10 @@ void port_gone(uint64_t slot);
 // Safe to call from a fatal signal handler (no heap allocation).
 bool report_crash(const CrashInfo& info);
 
+// The return addresses of a frame-pointer chain, at most `cap`; returns how many. A bad pointer ends it.
+uint32_t frame_chain(uint64_t fp, uint64_t* out, uint32_t cap);
+
+// This process's images as dyld lists them: each one's Mach header and path.
+void for_each_image(void (*f)(uint64_t header, const char* path, void* ctx), void* ctx);
+
 }  // namespace idroid::kcdata

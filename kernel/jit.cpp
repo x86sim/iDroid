@@ -68,6 +68,7 @@
 #include "isa_compat.h"
 #include "jit.h"
 #include "gdbstub.h"
+#include "prof.h"
 #include "jit_cache.h"
 #include "log.h"
 #include "pthread_cancel.h"
@@ -1470,6 +1471,21 @@ extern "C" void idroid_signal_entry(int sig, siginfo_t* si, void* ctx) {
   idroid_signal_dispatch(sig, si, &outside);
   if (c && c->in_run) c->jit->HaltExecution(idroid::jit::kHaltAsync);
   errno = saved_errno;
+}
+
+bool idroid::prof::read_registers(void* cpu, Registers* out) {
+  auto* c = static_cast<idroid::jit::Cpu*>(cpu);
+  if (!c->th) return false;
+  out->in_guest = c->in_run;
+  const auto& m = c->th->fast_uc.uc_mcontext;
+  out->pc = c->in_run ? c->jit->GetPC() : m.pc;
+  out->lr = c->in_run ? c->jit->GetRegister(30) : m.regs[30];
+  out->fp = c->in_run ? c->jit->GetRegister(29) : m.regs[29];
+  return true;
+}
+
+uint64_t idroid::prof::block_at(void* cpu, uint64_t host_ip) {
+  return static_cast<idroid::jit::Cpu*>(cpu)->jit->GuestBlockAtHostAddress(host_ip).value_or(0);
 }
 
 extern "C" void idroid_jit_init() {

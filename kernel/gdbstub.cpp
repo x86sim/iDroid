@@ -12,6 +12,7 @@
 #include "jit.h"
 #include "log.h"
 #include "proc.h"
+#include "prof.h"
 #include "signals.h"
 
 #include <fcntl.h>
@@ -959,6 +960,11 @@ void unregister_thread(ThreadState* st) {
   if (it != g_threads.end()) g_threads.erase(it);
 }
 
+void for_each_thread(const std::function<void(ThreadState*)>& f) {
+  std::lock_guard<std::mutex> l(g_thr_mu);
+  for (ThreadState* t : g_threads) f(t);
+}
+
 void set_step_skip(uint64_t pc) { t_skip = pc & kTbi; }
 
 std::optional<uint32_t> read_code(uint64_t a) {
@@ -1004,6 +1010,7 @@ void note_request_signal() { g_req.store(1, std::memory_order_release); }
 void check_request() {
   if (!g_req.exchange(0, std::memory_order_acq_rel)) return;
   const char* udid = getenv("SIMULATOR_UDID");
+  prof::check_request(dbg_dir().c_str(), udid && *udid ? udid : "none");
   char path[300];
   snprintf(path, sizeof path, "%s/x86sim-dbg-req-%s-%d", dbg_dir().c_str(),
            udid && *udid ? udid : "none", proc::self_pid());
@@ -1079,6 +1086,7 @@ void reset_after_fork() {
   g_sock_path[0] = 0;
   new (&g_thr_mu) std::mutex();
   g_threads.clear();
+  prof::reset_after_fork();
 }
 
 void exiting_status(int status) {

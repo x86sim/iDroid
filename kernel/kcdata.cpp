@@ -394,4 +394,39 @@ bool report_crash(const CrashInfo& info) {
   return ok;
 }
 
+uint32_t frame_chain(uint64_t fp, uint64_t* out, uint32_t cap) {
+  uint32_t n = 0;
+  for (uint64_t cur = strip_pac(fp); n < cap && cur && !(cur & 7);) {
+    uint64_t pair[2];
+    if (!safe_read(cur, pair, sizeof pair) || !strip_pac(pair[1])) break;
+    out[n++] = strip_pac(pair[1]);
+    if (strip_pac(pair[0]) <= cur) break;
+    cur = strip_pac(pair[0]);
+  }
+  return n;
+}
+
+void for_each_image(void (*f)(uint64_t header, const char* path, void* ctx), void* ctx) {
+  uint64_t at = 0, size = 0;
+  struct { uint32_t version, count; uint64_t array, notify, flags, dyld; } all{};  // dyld_all_image_infos
+  if (!proc::dyld_info_of_pid(proc::self_pid(), &at, &size) || !at || !safe_read(at, &all, sizeof all)) return;
+  f(all.dyld, "/usr/lib/dyld", ctx);
+  for (uint32_t i = 0; i < all.count; ++i) {
+    struct { uint64_t header, path, date; } image;
+    if (!safe_read(all.array + uint64_t{i} * sizeof image, &image, sizeof image)) return;
+    // (a page at a time: the string may end just before memory that is not there)
+    char path[1024];
+    size_t n = 0;
+    while (n < sizeof path - 1) {
+      const size_t step = std::min<size_t>(sizeof path - 1 - n, 256 - ((image.path + n) & 255));
+      if (!safe_read(image.path + n, path + n, step)) break;
+      const size_t len = strnlen(path + n, step);
+      n += len;
+      if (len < step) break;
+    }
+    path[n] = 0;
+    if (n) f(image.header, path, ctx);
+  }
+}
+
 }  // namespace idroid::kcdata
