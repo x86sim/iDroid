@@ -355,8 +355,45 @@ static void test_signature_inside_commands() {
   free(der);
 }
 
+// A bundle's executable: its Info.plist and CodeResources hashed into slots 1 and 3, with and without entitlements;
+// the hash a parent bundle names it by is its code directory's.
+static void test_bundle_files_are_covered() {
+  auto raw = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x124);
+  static const char plist[] = "<plist>info</plist>", list[] = "<plist>files2</plist>";
+  uint8_t *xml = nullptr, *der = nullptr;
+  size_t xml_len = 0, der_len = 0;
+  check(adhoc_app_entitlements("IDROIDAPPS", "com.example.app", &xml, &xml_len, &der, &der_len), "bundle: entitlements");
+  for (bool ents : {false, true}) {
+    struct AdhocSignInfo info = {"com.example.app", "IDROIDAPPS", ents ? xml : nullptr, ents ? xml_len : 0,
+                                 ents ? der : nullptr, ents ? der_len : 0, false,
+                                 reinterpret_cast<const uint8_t*>(plist), sizeof plist - 1,
+                                 reinterpret_cast<const uint8_t*>(list), sizeof list - 1};
+    uint8_t* out = nullptr;
+    size_t len = 0;
+    check(adhoc_sign_buffer(raw.data(), raw.size(), &info, &out, &len) == ADHOC_SIGN_SIGNED, "bundle: signed");
+    uint8_t want[32], cdhash[20];
+    size_t cd = 0;
+    for (size_t i = 0; i + 4 <= len && !cd; i += 4)
+      if (adhoc_be32(out + i) == ADHOC_CSMAGIC_CODEDIRECTORY) cd = i;
+    check(cd && adhoc_be32(out + cd + 24) == (ents ? 7u : 3u), "bundle: special slots");
+    const uint8_t* slots = out + cd + adhoc_be32(out + cd + 16);
+    adhoc_sha256(info.info_plist, info.info_plist_len, want);
+    check(memcmp(slots - 32, want, 32) == 0, "bundle: slot 1 is Info.plist");
+    adhoc_sha256(info.resources, info.resources_len, want);
+    check(memcmp(slots - 3 * 32, want, 32) == 0, "bundle: slot 3 is CodeResources");
+    adhoc_sha256(out + cd, adhoc_be32(out + cd + 4), want);
+    check(adhoc_cdhash(out, len, cdhash) && memcmp(cdhash, want, 20) == 0, "bundle: code directory hash");
+    free(out);
+  }
+  uint8_t none[20];
+  check(!adhoc_cdhash(raw.data(), raw.size(), none), "bundle: no hash without a signature");
+  free(xml);
+  free(der);
+}
+
 int main() {
   test_signature_inside_commands();
+  test_bundle_files_are_covered();
   // 1. SHA-256 NIST test vectors
   {
     uint8_t h[32];

@@ -450,6 +450,28 @@ static BOOL binaryNeedsCloudKit(NSString* exePath, NSString* bundleDir, BOOL isA
   return needed;
 }
 
+// The bundle `dir` has a new signature, its executable's `code`: the resource list of the bundle it is nested in names it
+// by its code directory's hash.
+static void resealParent(NSString* dir, NSString* code) {
+  uint8_t h[20];
+  NSData* d = [NSData dataWithContentsOfFile:code];
+  if (!d || !adhoc_cdhash(d.bytes, d.length, h)) return;
+  for (NSString* up = dir.stringByDeletingLastPathComponent; up.length > 1; up = up.stringByDeletingLastPathComponent) {
+    NSString* list = [up stringByAppendingPathComponent:@"_CodeSignature/CodeResources"];
+    NSMutableDictionary* seal = [NSMutableDictionary dictionaryWithContentsOfFile:list];
+    if (!seal) continue;
+    NSString* rel = [dir substringFromIndex:up.length + 1];
+    NSMutableDictionary* files = [seal[@"files2"] isKindOfClass:NSDictionary.class] ? [seal[@"files2"] mutableCopy] : nil;
+    if (![files[rel] isKindOfClass:NSDictionary.class] || !files[rel][@"cdhash"]) return;
+    NSMutableString* hex = [NSMutableString string];
+    for (int i = 0; i < 20; ++i) [hex appendFormat:@"%02x", h[i]];
+    files[rel] = @{@"cdhash": [NSData dataWithBytes:h length:20], @"requirement": [NSString stringWithFormat:@"cdhash H\"%@\"", hex]};
+    seal[@"files2"] = files;
+    [[NSPropertyListSerialization dataWithPropertyList:seal format:NSPropertyListXMLFormat_v1_0 options:0 error:nil] writeToFile:list atomically:YES];
+    return;
+  }
+}
+
 // Ad-hoc signs the Mach-O at `path` if it is unsigned, or re-signs an app/appex main
 // executable whose existing signature lacks keychain entitlements. Its signing identifier
 // is its parent bundle's CFBundleIdentifier if an Info.plist sits beside it, otherwise its
@@ -478,9 +500,17 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
     return ADHOC_SIGN_ERROR;
   sign.ents_xml = xml;
   sign.ents_der = der;
+  BOOL bundled = [exe isKindOfClass:NSString.class] && [exe isEqualToString:path.lastPathComponent];
+  NSData* plist = bundled ? [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"Info.plist"]] : nil;
+  NSData* seal = bundled ? [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"_CodeSignature/CodeResources"]] : nil;
+  sign.info_plist = plist.bytes;
+  sign.info_plist_len = plist.length;
+  sign.resources = seal.bytes;
+  sign.resources_len = seal.length;
   enum AdhocSignResult result = adhoc_sign_file_info(path.fileSystemRepresentation, &sign);
   free(xml);
   free(der);
+  if (bundled && result == ADHOC_SIGN_SIGNED) resealParent(dir, path);
   if (main && result == ADHOC_SIGN_SIGNED)
     NSLog(@"%@: signed with the keychain access group %s.%@%@", path.lastPathComponent, kSideloadTeam, ident,
           cloudkit ? @" and CloudKit entitlements" : @"");
@@ -777,7 +807,11 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   BOOL allowResign = ![bundleID isEqual:@"dev.idroid.install"];
   AdhocFrameworkScan sharedFwScan = {NULL, 0, 0};
   BOOL sharedFwScanned = NO;
-  for (NSString* rel in entries) {
+  // (what is nested in a bundle before the bundle, whose signature covers it)
+  NSArray<NSString*>* inner = [entries sortedArrayUsingComparator:^NSComparisonResult(NSString* a, NSString* b) {
+    return [@(b.pathComponents.count) compare:@(a.pathComponents.count)];
+  }];
+  for (NSString* rel in inner) {
     @autoreleasepool {
       NSString* full = [app stringByAppendingPathComponent:rel];
       makeExecutable(full);
