@@ -53,6 +53,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <CommonCrypto/CommonDigest.h>
+
 #include "adhoc_sign.h"
 #include "clipboard_restore.h"
 #import "install_transaction.h"
@@ -450,25 +452,46 @@ static BOOL binaryNeedsCloudKit(NSString* exePath, NSString* bundleDir, BOOL isA
   return needed;
 }
 
-// The bundle `dir` has a new signature, its executable's `code`: the resource list of the bundle it is nested in names it
-// by its code directory's hash.
-static void resealParent(NSString* dir, NSString* code) {
-  uint8_t h[20];
-  NSData* d = [NSData dataWithContentsOfFile:code];
-  if (!d || !adhoc_cdhash(d.bytes, d.length, h)) return;
-  for (NSString* up = dir.stringByDeletingLastPathComponent; up.length > 1; up = up.stringByDeletingLastPathComponent) {
+// `path` was changed: the resource lists of the bundles it is in, up to the app's, get its new hashes. `bundle` is the one it
+// is the executable of (nil: none), whose own list does not have it, and which an outer one may name by its code directory's.
+static void relist(NSString* path, NSString* bundle, NSString* appDir) {
+  NSData* d = [NSData dataWithContentsOfFile:path];
+  if (!d || !appDir) return;
+  uint8_t h1[CC_SHA1_DIGEST_LENGTH], h2[32], code[20];
+  CC_SHA1(d.bytes, (CC_LONG)d.length, h1);
+  adhoc_sha256(d.bytes, d.length, h2);
+  NSData *sha1 = [NSData dataWithBytes:h1 length:sizeof h1], *sha256 = [NSData dataWithBytes:h2 length:sizeof h2];
+  BOOL coded = bundle && adhoc_cdhash(d.bytes, d.length, code);
+  for (NSString* up = path.stringByDeletingLastPathComponent; up.length >= appDir.length; up = up.stringByDeletingLastPathComponent) {
     NSString* list = [up stringByAppendingPathComponent:@"_CodeSignature/CodeResources"];
-    NSMutableDictionary* seal = [NSMutableDictionary dictionaryWithContentsOfFile:list];
-    if (!seal) continue;
-    NSString* rel = [dir substringFromIndex:up.length + 1];
-    NSMutableDictionary* files = [seal[@"files2"] isKindOfClass:NSDictionary.class] ? [seal[@"files2"] mutableCopy] : nil;
-    if (![files[rel] isKindOfClass:NSDictionary.class] || !files[rel][@"cdhash"]) return;
-    NSMutableString* hex = [NSMutableString string];
-    for (int i = 0; i < 20; ++i) [hex appendFormat:@"%02x", h[i]];
-    files[rel] = @{@"cdhash": [NSData dataWithBytes:h length:20], @"requirement": [NSString stringWithFormat:@"cdhash H\"%@\"", hex]};
-    seal[@"files2"] = files;
-    [[NSPropertyListSerialization dataWithPropertyList:seal format:NSPropertyListXMLFormat_v1_0 options:0 error:nil] writeToFile:list atomically:YES];
-    return;
+    NSMutableDictionary* seal = [up isEqual:bundle] || [list isEqual:path] ? nil : [NSMutableDictionary dictionaryWithContentsOfFile:list];
+    BOOL changed = NO;
+    for (NSString* section in @[@"files", @"files2"]) {
+      if (![seal[section] isKindOfClass:NSDictionary.class]) continue;
+      NSMutableDictionary* files = [seal[section] mutableCopy];
+      NSString* rel = [path substringFromIndex:up.length + 1];
+      id was = files[rel];
+      if ([was isKindOfClass:NSData.class]) {
+        files[rel] = sha1;
+      } else if ([was isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary* e = [was mutableCopy];
+        if (e[@"hash"]) e[@"hash"] = sha1;
+        if (e[@"hash2"]) e[@"hash2"] = sha256;
+        files[rel] = e;
+      }
+      NSString* nested = coded && bundle.length > up.length ? [bundle substringFromIndex:up.length + 1] : nil;
+      BOOL named = nested && [files[nested] isKindOfClass:NSDictionary.class] && files[nested][@"cdhash"];
+      if (named) {
+        NSMutableString* hex = [NSMutableString string];
+        for (int i = 0; i < 20; ++i) [hex appendFormat:@"%02x", code[i]];
+        files[nested] = @{@"cdhash": [NSData dataWithBytes:code length:20], @"requirement": [NSString stringWithFormat:@"cdhash H\"%@\"", hex]};
+      }
+      if (!was && !named) continue;
+      seal[section] = files;
+      changed = YES;
+    }
+    if (changed)
+      [[NSPropertyListSerialization dataWithPropertyList:seal format:NSPropertyListXMLFormat_v1_0 options:0 error:nil] writeToFile:list atomically:YES];
   }
 }
 
@@ -502,7 +525,10 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
   sign.ents_der = der;
   BOOL bundled = [exe isKindOfClass:NSString.class] && [exe isEqualToString:path.lastPathComponent];
   NSData* plist = bundled ? [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"Info.plist"]] : nil;
-  NSData* seal = bundled ? [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"_CodeSignature/CodeResources"]] : nil;
+  // (its list has what is nested in it by now; the outer ones have the list)
+  NSString* list = [dir stringByAppendingPathComponent:@"_CodeSignature/CodeResources"];
+  if (bundled) relist(list, nil, appDir);
+  NSData* seal = bundled ? [NSData dataWithContentsOfFile:list] : nil;
   sign.info_plist = plist.bytes;
   sign.info_plist_len = plist.length;
   sign.resources = seal.bytes;
@@ -510,7 +536,7 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
   enum AdhocSignResult result = adhoc_sign_file_info(path.fileSystemRepresentation, &sign);
   free(xml);
   free(der);
-  if (bundled && result == ADHOC_SIGN_SIGNED) resealParent(dir, path);
+  if (result == ADHOC_SIGN_SIGNED) relist(path, bundled ? dir : nil, appDir);
   if (main && result == ADHOC_SIGN_SIGNED)
     NSLog(@"%@: signed with the keychain access group %s.%@%@", path.lastPathComponent, kSideloadTeam, ident,
           cloudkit ? @" and CloudKit entitlements" : @"");
