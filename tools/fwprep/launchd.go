@@ -1173,6 +1173,9 @@ func jobCmd(args []string) (result error) {
 		if err := prepareVisionServices(*root); err != nil {
 			return err
 		}
+		if err := hostJobSource.sync(*root, true); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot register the host's launch daemons: %v\n", err)
+		}
 		return refreshSoftPacga(*root, pacgaProbe)
 	}
 	// The TV has no phone helpers, IPA migration or phone-specific cache updates,
@@ -1229,6 +1232,9 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := ensureMacGuestJobs(*root); err != nil {
 			return err
+		}
+		if err := hostJobSource.sync(*root, true); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot register the host's launch daemons: %v\n", err)
 		}
 		if err := ensureMacHome(*root); err != nil {
 			return err

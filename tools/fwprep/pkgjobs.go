@@ -43,15 +43,63 @@ func isPackageJobKey(key string) bool {
 	return strings.HasPrefix(key, packageJobKey)
 }
 
-// Where host-supplied jobs come from: their folder in the root, the prefix of their keys
-// in launchd's cache (a key under /System/Library/LaunchDaemons that no file of the
-// firmware has: launchd starts only those), and what the log calls one.
+// Where host-supplied jobs come from: their folder in the root, what the name in their keys
+// in launchd's cache starts with (a key under /System/Library/LaunchDaemons that no file of
+// the firmware has: launchd starts only those), and what the log calls one.
 type jobSource struct{ dir, key, what string }
 
 var hostJobSource = jobSource{
 	"private/var/idroid/LaunchDaemons",
-	"/System/Library/LaunchDaemons/dev.idroid.host.",
+	"dev.idroid.host.",
 	"host job",
+}
+
+// cacheKey is a job's key in launchd's cache. One that names a session type is an agent of
+// the user's session (macOS).
+func (src jobSource) cacheKey(name string, job map[string]any) string {
+	folder := "LaunchDaemons"
+	if job["LimitLoadToSessionType"] != nil {
+		folder = "LaunchAgents"
+	}
+	return "/System/Library/" + folder + "/" + src.key + name
+}
+
+func (src jobSource) owns(key string) bool {
+	return strings.HasPrefix(filepath.Base(key), src.key)
+}
+
+// syncAgentFiles makes the source's files in /System/Library/LaunchAgents the agents of
+// jobs: a login reads that folder, and launchd's cache for what it finds there.
+func (src jobSource) syncAgentFiles(root string, jobs map[string]any) error {
+	const folder = "System/Library/LaunchAgents"
+	have, _ := filepath.Glob(filepath.Join(root, folder, src.key+"*.plist"))
+	for _, path := range have {
+		if jobs["/"+folder+"/"+filepath.Base(path)] == nil {
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+		}
+	}
+	for key, job := range jobs {
+		if filepath.Dir(key) != "/"+folder {
+			continue
+		}
+		b, err := plist.Marshal(job, plist.XMLFormat)
+		if err != nil {
+			return err
+		}
+		path := filepath.Join(root, key)
+		if prev, err := os.ReadFile(path); err == nil && bytes.Equal(prev, b) {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		if err := writeFileAtomicMode(path, b, 0o444); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // jobs reads the source's jobs, by their key in launchd's cache. A file that is not a job is
@@ -73,7 +121,7 @@ func (src jobSource) jobs(root string) map[string]map[string]any {
 			fmt.Printf("%s %s left out: %v\n", src.what, name, err)
 			continue
 		}
-		jobs[src.key+name] = job
+		jobs[src.cacheKey(name, job)] = job
 	}
 	return jobs
 }
@@ -130,7 +178,7 @@ func (src jobSource) sync(root string, enable bool) error {
 		found = src.jobs(root)
 	}
 	if len(found) == 0 && !bytes.Contains(raw, []byte(src.key)) && !bytes.Contains(raw, utf16BE(src.key)) {
-		return nil
+		return src.syncAgentFiles(root, nil)
 	}
 	var doc map[string]any
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
@@ -144,7 +192,7 @@ func (src jobSource) sync(root string, enable bool) error {
 	have := map[string]any{}
 	labels, services := map[string]string{}, map[string]string{}
 	for key, rawJob := range lds {
-		if strings.HasPrefix(key, src.key) {
+		if src.owns(key) {
 			have[key] = rawJob
 			continue
 		}
@@ -166,7 +214,7 @@ func (src jobSource) sync(root string, enable bool) error {
 		for _, key := range keys {
 			job := found[key]
 			label := job["Label"].(string)
-			file := strings.TrimPrefix(key, src.key)
+			file := strings.TrimPrefix(filepath.Base(key), src.key)
 			if owner, taken := labels[label]; taken {
 				fmt.Printf("%s %s left out: the label %s is %s's\n", src.what, file, label, ownerOf(owner, label))
 				continue
@@ -191,6 +239,9 @@ func (src jobSource) sync(root string, enable bool) error {
 		}
 	}
 
+	if err := src.syncAgentFiles(root, want); err != nil {
+		return err
+	}
 	if reflect.DeepEqual(have, want) {
 		return nil
 	}
