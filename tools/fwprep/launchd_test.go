@@ -5720,3 +5720,44 @@ func TestMacLaunchdPruneDisablesMdwrite(t *testing.T) {
 		assertPruned(t, root)
 	})
 }
+
+// A Watch has iDroid's installer and network service where someone built them for it, and no job without them
+func TestWatchOwnJobs(t *testing.T) {
+	root := t.TempDir()
+	for path, v := range map[string]map[string]any{
+		"System/Library/CoreServices/SystemVersion.plist": {"ProductName": "Watch OS"},
+		"System/Library/xpc/launchd.plist": {"LaunchDaemons": map[string]any{
+			mdnsJobKey: map[string]any{"Label": "com.apple.mDNSResponder.reloaded", "MachServices": map[string]any{"com.apple.dnssd.service": true}}}},
+	} {
+		path = filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(path, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	has := func(want bool) {
+		t.Helper()
+		if err := ensureOwnJobs(root); err != nil {
+			t.Fatal(err)
+		}
+		live, ok := binaryLaunchdJobs(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+		for _, key := range []string{installerJobKey, dnsJobKey} {
+			if (live[key] != nil) != want {
+				t.Fatalf("%s: there %v (cache read %v), want %v", key, live[key] != nil, ok, want)
+			}
+		}
+	}
+	daemons := filepath.Join(root, "usr/libexec")
+	if err := os.MkdirAll(daemons, 0755); err != nil {
+		t.Fatal(err)
+	}
+	has(false)
+	for _, name := range []string{"idroid-installd", "idroid-dns"} {
+		if err := os.WriteFile(filepath.Join(daemons, name), []byte("x"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	has(true)
+}
