@@ -42,6 +42,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "slow_clock.h"
 #include "signals.h"
 #include "threads.h"
 #include "tcp_endpoints.h"
@@ -139,6 +140,9 @@ int main(int argc, char** argv) {
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--direct-lookup")) path::g_direct_lookup = true;
+    else if (!strcmp(argv[i], "--clock-file") && i + 1 < argc) {
+      if (!slow_clock::open(argv[++i])) logf("ikernel: no clock file %s (errno %d): the phone runs on real time", argv[i], errno);
+    }
     else if (!strcmp(argv[i], "--avc-decoder")) avc::requested |= avc::kAvc;
     else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
     else if (!strcmp(argv[i], "--vp9-decoder")) avc::requested |= avc::kVp9;
