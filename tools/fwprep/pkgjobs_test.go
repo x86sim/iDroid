@@ -96,7 +96,7 @@ func TestSyncHostJobs(t *testing.T) {
 	const lsdKey = "/System/Library/LaunchDaemons/com.apple.lsd.plist"
 	firmware := map[string]any{"Label": "com.apple.lsd", "Program": "/usr/libexec/lsd"}
 	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
-		lsdKey:                     firmware,
+		lsdKey:                      firmware,
 		packageJobKey + "old.plist": map[string]any{"Label": "org.example.old", "Program": "/var/jb/usr/libexec/old"},
 	}}); err != nil {
 		t.Fatal(err)
@@ -104,6 +104,10 @@ func TestSyncHostJobs(t *testing.T) {
 	helper := map[string]any{"Label": "com.x86sim.openurl", "ProgramArguments": []any{"/usr/libexec/x86sim/openurl"},
 		"RunAtLoad": true, "KeepAlive": true}
 	if err := writePlist(filepath.Join(host, "job.plist"), helper); err != nil {
+		t.Fatal(err)
+	}
+	agent := map[string]any{"Label": "com.x86sim.agent", "Program": "/usr/libexec/x86sim/agent", "LimitLoadToSessionType": "Aqua"}
+	if err := writePlist(filepath.Join(host, "agent.plist"), agent); err != nil {
 		t.Fatal(err)
 	}
 	if err := writePlist(filepath.Join(host, "thief.plist"), map[string]any{"Label": "com.apple.lsd", "Program": "/usr/libexec/x86sim/fake"}); err != nil {
@@ -128,18 +132,29 @@ func TestSyncHostJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	lds := read()
-	if len(lds) != 2 || !reflect.DeepEqual(lds[hostJobSource.key+"job.plist"], helper) || !reflect.DeepEqual(lds[lsdKey], firmware) {
+	if len(lds) != 3 || !reflect.DeepEqual(lds["/System/Library/LaunchDaemons/dev.idroid.host.job.plist"], helper) ||
+		!reflect.DeepEqual(lds["/System/Library/LaunchAgents/dev.idroid.host.agent.plist"], agent) || !reflect.DeepEqual(lds[lsdKey], firmware) {
 		t.Errorf("jobs = %#v", lds)
 	}
-	// The host's job gone from its folder: it goes, firmware stays.
-	if err := os.Remove(filepath.Join(host, "job.plist")); err != nil {
-		t.Fatal(err)
+	// An agent's file is there too: a login looks for agents in the folder.
+	agentFile := filepath.Join(root, "System/Library/LaunchAgents/dev.idroid.host.agent.plist")
+	if _, err := os.Stat(agentFile); err != nil {
+		t.Error(err)
+	}
+	// The host's jobs gone from their folder: they go, firmware stays.
+	for _, name := range []string{"job.plist", "agent.plist"} {
+		if err := os.Remove(filepath.Join(host, name)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := hostJobSource.sync(root, true); err != nil {
 		t.Fatal(err)
 	}
 	if lds = read(); len(lds) != 1 || !reflect.DeepEqual(lds[lsdKey], firmware) {
 		t.Errorf("after the host's job went: %#v", lds)
+	}
+	if _, err := os.Stat(agentFile); !os.IsNotExist(err) {
+		t.Errorf("the agent's file after its job went: %v", err)
 	}
 }
 
