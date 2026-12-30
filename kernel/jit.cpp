@@ -32,6 +32,7 @@
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <dynarmic/interface/optimization_flags.h>
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -43,6 +44,7 @@
 #include <sys/syscall.h>
 #include <malloc.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <dirent.h>
 #include <sys/uio.h>
 #include <ucontext.h>
@@ -54,6 +56,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -688,6 +691,7 @@ struct Forward final : Dynarmic::A64::UserCallbacks {
 // memory); an exec drops what is not the shared cache's (note_mapping), whose code is the same
 // in every program.
 Dynarmic::A64::Jit::SharedCode* g_shared;
+Dynarmic::A64::UserConfig g_shared_cfg;
 std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmic::A64::UserConfig& thread_cfg) {
   static std::shared_ptr<Dynarmic::A64::Jit::SharedCode> code = [&] {
     Dynarmic::A64::UserConfig c = thread_cfg;
@@ -705,6 +709,7 @@ std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmic::A64:
     }
     auto sc = Dynarmic::A64::Jit::MakeSharedCode(c);
     g_shared = sc.get();
+    g_shared_cfg = c;
     return sc;
   }();
   return code;
@@ -920,9 +925,27 @@ struct BuildCallbacks final : Dynarmic::A64::UserCallbacks {
   u64 GetCNTPCT() override { return arch::cntvct(); }
 };
 
+// Translates `order`'s blocks in a translator of its own and puts them in place as the image: its size, 0 for none.
+size_t build_image(const std::vector<u64>& order, const char* image) {
+  Dynarmic::A64::UserConfig cfg = g_shared_cfg;
+  // In ikernel's own memory: the prelude's thunks load this address, and a thread's heap (above 4 GB) takes a longer
+  // instruction than a process's callbacks (the main heap) do; an image with a prelude of another size is refused.
+  alignas(BuildCallbacks) static char callbacks[sizeof(BuildCallbacks)];
+  cfg.callbacks = new (callbacks) BuildCallbacks;
+  auto sc = Dynarmic::A64::Jit::MakeSharedCode(cfg);
+  Dynarmic::A64::Jit jit(cfg, sc);
+  for (u64 d : order) jit.Pretranslate(d);
+  char tmp[4300];
+  snprintf(tmp, sizeof tmp, "%s.union.%d", image, getpid());
+  const size_t bytes = Dynarmic::A64::Jit::SavePersistentCache(*sc, tmp, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi);
+  if (bytes && rename(tmp, image) == 0) return bytes;
+  unlink(tmp);
+  return 0;
+}
+
 std::atomic<int> g_union_busy{0};
 
-void union_build(Dynarmic::A64::UserConfig cfg) {
+void union_build() {
   setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
   timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -955,31 +978,11 @@ void union_build(Dynarmic::A64::UserConfig cfg) {
     g_union_busy.store(0);
     return;
   }
-  // In ikernel's own memory: the prelude's thunks load this address, and a thread's heap (above 4 GB) takes a longer
-  // instruction than a process's callbacks (the main heap) do; an image with a prelude of another size is refused.
-  alignas(BuildCallbacks) static char callbacks[sizeof(BuildCallbacks)];
-  cfg.callbacks = new (callbacks) BuildCallbacks;
   // In the guest's order: the processes' files list blocks as a hash table holds them, and code laid out so had a
   // launch wait for code from memory 70 % of its cycles.
   constexpr u64 kPc = (u64{1} << 56) - 1;
   std::sort(order.begin(), order.end(), [](u64 a, u64 b) { return (a & kPc) != (b & kPc) ? (a & kPc) < (b & kPc) : a < b; });
-  cfg.shared_translations = true;
-  cfg.tpidr_el0 = nullptr;
-  cfg.tpidrro_el0 = nullptr;
-  cfg.code_cache_size = static_cast<size_t>(1536) << 20;
-  size_t bytes = 0;
-  {
-    auto sc = Dynarmic::A64::Jit::MakeSharedCode(cfg);
-    Dynarmic::A64::Jit jit(cfg, sc);
-    for (u64 d : order) jit.Pretranslate(d);
-    char tmp[4300];
-    snprintf(tmp, sizeof tmp, "%s.union.%d", image, getpid());
-    bytes = Dynarmic::A64::Jit::SavePersistentCache(*sc, tmp, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi);
-    if (!bytes || rename(tmp, image) != 0) {
-      unlink(tmp);
-      bytes = 0;
-    }
-  }
+  const size_t bytes = build_image(order, image);
   if (bytes)
     for (const std::string& p : read) unlink(p.c_str());
   clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -1005,7 +1008,7 @@ void union_tick() {
   int idle = 0;
   if (!g_union_busy.compare_exchange_strong(idle, 1)) return;
   at = now + 600;
-  std::thread(union_build, t_cpu->cfg).detach();
+  std::thread(union_build).detach();
 }
 
 // The trainer (SpringBoard) saves its translations 45 s after its start, and again 2 min later.
@@ -1210,6 +1213,74 @@ void set_cache_dir(const char* dir) {
   g_cache_on = true;
 }
 
+namespace {
+// Another build of ikernel (every update of x86sim) or another host CPU is another key: without this the first boot
+// after an update translated everything again (77 s against 39 s for an iPhone). What the image used last under another
+// key holds is known, so its blocks are translated here, before any guest code runs. In a child: the image is only good
+// for processes with the memory layout this one has when it loads it, so nothing may be left in its heap.
+bool migrate_image(const char* image) {
+  char prefix[4200];
+  cache_path(prefix, sizeof prefix, "");
+  const std::string own = strrchr(prefix, '/') + 1;
+  std::string from;
+  time_t last = 0;
+  if (DIR* d = opendir(g_cache_dir)) {
+    while (dirent* e = readdir(d)) {
+      const std::string n = e->d_name;
+      struct stat st;
+      if (n.size() != own.size() + 4 || n.compare(0, 33, own, 0, 33) != 0 || n.compare(own.size(), 4, ".bin") != 0) continue;
+      const std::string p = std::string(g_cache_dir) + "/" + n;
+      if (stat(p.c_str(), &st) == 0 && st.st_atime > last) last = st.st_atime, from = p;
+    }
+    closedir(d);
+  }
+  if (from.empty()) return false;
+  timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    signal(SIGALRM, SIG_DFL);
+    alarm(120);
+    const std::vector<u64> order = Dynarmic::A64::Jit::ReadPersistentDescriptors(from, g_cache_uuid, 0);
+    _exit(!order.empty() && build_image(order, image) ? 0 : 1);
+  }
+  int status = 1;
+  while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  logf("jit cache: %s from another build's %s in %.1f s", status == 0 ? "made" : "not made", from.c_str(),
+       (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+  return status == 0;
+}
+
+// Files nothing used lately go; each build of ikernel left ~170 MB. Another key's: when its image was not loaded for a
+// day. This one's: mapped copies made for another layout (dynarmic's .map files; a missing one is made again). A
+// process that has one mapped keeps it.
+void drop_old_images() {
+  namespace fs = std::filesystem;
+  char prefix[4200];
+  cache_path(prefix, sizeof prefix, "");
+  const std::string own = strrchr(prefix, '/') + 1;
+  const auto unused_days = [](const std::string& path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 ? (time(nullptr) - st.st_atime) / 86400 : 1 << 20;
+  };
+  std::error_code ec;
+  std::vector<fs::path> old;
+  for (const auto& e : fs::directory_iterator(g_cache_dir, ec)) {
+    const std::string n = e.path().filename();
+    if (n.size() <= own.size() || n.compare(0, 33, own, 0, 33) != 0) continue;
+    if (n.compare(0, own.size(), own) == 0
+            // (the file system itself notes a use only once a day)
+            ? n.find(".map") != std::string::npos && unused_days(e.path()) >= 2
+            : unused_days(std::string(g_cache_dir) + "/" + n.substr(0, own.size()) + ".bin") >= 1)
+      old.push_back(e.path());
+  }
+  for (const auto& p : old) fs::remove_all(p, ec);
+  if (!old.empty()) logf("jit cache: %zu unused files removed", old.size());
+}
+}  // namespace
+
 void cache_mapped(uint64_t base, uint64_t size) {
   // the first process only (a fork keeps what it loaded), before any guest code ran
   static bool once = false;
@@ -1222,7 +1293,7 @@ void cache_mapped(uint64_t base, uint64_t size) {
   char path[4200];
   cache_path(path, sizeof path, ".bin");
   struct stat st{};
-  if (stat(path, &st) != 0) {
+  if (stat(path, &st) != 0 && !(migrate_image(path) && stat(path, &st) == 0)) {
     logf("jit cache: none yet at %s", path);
     return;
   }
@@ -1236,6 +1307,12 @@ void cache_mapped(uint64_t base, uint64_t size) {
   g_applied.store(g_gen.load(std::memory_order_acquire), std::memory_order_release);
   const size_t n = Dynarmic::A64::Jit::LoadPersistentCache(*g_shared, path, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi, true);
   g_image_loaded = n != 0;
+  if (n) {
+    // in use (drop_old_images); the time it was written is part of its .map's name
+    const timespec used[2] = {{0, UTIME_NOW}, {0, UTIME_OMIT}};
+    utimensat(AT_FDCWD, path, used, 0);
+    drop_old_images();
+  }
   clock_gettime(CLOCK_MONOTONIC, &t1);
   logf("jit cache: loaded %zu blocks from %s (%.1f MB, %.0f ms)", n, path, st.st_size / 1048576.0,
        (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);

@@ -9,7 +9,8 @@
 // code runs, so every process it forks starts with those translations (fork keeps them). The trainer process
 // (SpringBoard, which runs most of the frameworks' code by the time the Home Screen settles) saves its translations
 // of the shared cache's range there 45 s after it starts and again 2 min later. The key is the dyld cache's UUID, this
-// ikernel binary and the host CPU's features: a new firmware, a rebuilt ikernel or another processor misses.
+// ikernel binary and the host CPU's features. A rebuilt ikernel or another processor makes its image from the blocks of the
+// one used last; files nothing used for a day or two go.
 #pragma once
 #include <cstdint>
 
