@@ -434,11 +434,25 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
         }
         off += 16 + r[3];
       }
-      const uint32_t voucher = have ? ipc::kobject_port(mig::Kobj::kVoucher, persona) : 0;
+      const uint32_t voucher = have ? ipc::voucher_port(persona) : 0;
       if (!put<uint32_t>(a[3], voucher)) {
         if (voucher) ipc::port_deallocate(voucher);
         return KERN_MEMORY_ERROR;
       }
+      return KERN_SUCCESS;
+    }
+    case M_mach_voucher_extract_attr_recipe_trap: {
+      // (voucher, key, recipe*, size*): one recipe without content for the bank attribute, the
+      // only one kept here; an attribute that the voucher does not have is of size 0.
+      uint64_t data = 0;
+      uint32_t room = 0;
+      if (!copy_in(&room, a[3], sizeof room)) return KERN_MEMORY_ERROR;
+      if (room > 5120) return static_cast<uint32_t>(-307);  // MIG_ARRAY_TOO_LARGE
+      if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) != mig::Kobj::kVoucher) return ipc::MACH_SEND_INVALID_DEST;
+      const uint32_t recipe[4] = {static_cast<uint32_t>(a[1])};
+      if (room < sizeof recipe) return 3;  // KERN_NO_SPACE
+      const uint32_t size = recipe[0] == 3 /* bank */ ? sizeof recipe : 0;
+      if ((size && !copy_out(a[2], recipe, size)) || !put<uint32_t>(a[3], size)) return KERN_MEMORY_ERROR;
       return KERN_SUCCESS;
     }
     case M_task_dyld_process_info_notify_get_trap:

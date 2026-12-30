@@ -433,7 +433,7 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
                            static_cast<uint32_t>(self), 2};
           memcpy(b, v, 16);
           copy_comm(b + 16, 16, exe_name(target_path));
-          uint32_t tail[7] = {0x10 /*LP64*/, cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid, cr.svgid};
+          uint32_t tail[7] = {0x10u /*LP64*/ | (proc::shown_as_debugged(self) ? 2u : 0) /*TRACED*/, cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid, cr.svgid};
           memcpy(b + 32, tail, sizeof tail);
           return copy_out(buf, cap, b, sizeof b);
         }

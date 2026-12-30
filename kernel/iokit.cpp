@@ -227,13 +227,14 @@ class BinParser {
   }
   bool one(Value* v, bool* end, int depth = 0) {
     if (depth > 64) return false;
+    const size_t start = pos_;
     uint32_t key;
     if (!word(&key)) return false;
     uint32_t type = key & 0x7F000000u, len = key & 0x00FFFFFFu;
     *end = key & 0x80000000u;
     size_t padded = (len + 3) & ~3u;
-    size_t my_index = objs_.size();
-    objs_.emplace_back();
+    const size_t my_index = objs_.size();
+    if (!again_) objs_.push_back({start});
     switch (type) {
       case 0x01000000: case 0x02000000: case 0x03000000: {
         v->t = type == 0x01000000 ? Value::kDict : type == 0x02000000 ? Value::kArray : Value::kSet;
@@ -281,19 +282,34 @@ class BinParser {
         v->b = len != 0;
         break;
       case 0x0C000000:  // reference to an earlier object
-        if (len >= my_index) return false;
-        *v = objs_[len];
-        objs_.pop_back();
-        return true;
+        if (!again_) objs_.pop_back();
+        if (len >= objs_.size()) return false;
+        return !objs_[len].complete || read_again(objs_[len].at, v, depth + 1);
       default:
         return false;
     }
-    objs_[my_index] = *v;
+    if (!again_) objs_[my_index].complete = true;
     return true;
   }
+  bool read_again(size_t at, Value* v, int depth) {
+    const size_t pos = std::exchange(pos_, at);
+    const bool again = std::exchange(again_, true);
+    bool end;
+    const bool ok = one(v, &end, depth);
+    pos_ = pos;
+    again_ = again;
+    return ok;
+  }
+  // The objects so far, which later ones refer to by number: where each is, not a copy of it. One
+  // that is still being read refers to itself: that stays empty.
+  struct Object {
+    size_t at;
+    bool complete = false;
+  };
   const uint8_t* p_;
   size_t n_, pos_ = 0;
-  std::vector<Value> objs_;
+  std::vector<Object> objs_;
+  bool again_ = false;  // reads an object that has its number already
 };
 
 void ser(std::vector<uint8_t>& o, const Value& v, bool last) {
@@ -573,6 +589,8 @@ struct InputSlot {
 struct KeyboardSlot : InputSlot {
   uint32_t leds = 0;
   std::vector<uint32_t> held;  // page << 16 | usage, in press order; g_hid_lock
+  uint32_t lifted_shift = 0;   // the Shift key let go last, until tell_shift_again() is done with it
+  uint64_t lifted_ns = 0;
 };
 KeyboardSlot g_keyboards[hostlink::kKeyboards];
 struct ButtonSlot : InputSlot {
@@ -686,7 +704,8 @@ bool current_input(const Node& n, uint32_t generation) {
 char g_serial_override[64];
 std::string g_default_serial;
 
-int add_node(const Value& v, int parent) {
+// Takes the properties out of the value.
+int add_node(Value& v, int parent) {
   int idx = static_cast<int>(g_nodes.size());
   g_nodes.emplace_back();
   Node n;
@@ -696,11 +715,15 @@ int add_node(const Value& v, int parent) {
     for (const auto& c : x->arr) n.chain.push_back(c.s);
   if (const Value* x = v.get("id")) n.id = x->num;
   if (const Value* x = v.get("planes")) n.planes = static_cast<int>(x->num);
-  if (const Value* x = v.get("props")) n.props = *x;
+  const auto member = [&v](const char* key) {
+    const auto it = std::find_if(v.dict.begin(), v.dict.end(), [key](const auto& e) { return e.first == key; });
+    return it == v.dict.end() ? nullptr : &it->second;
+  };
+  if (Value* x = member("props")) n.props = std::move(*x);
   n.parent = parent;
   g_nodes[idx] = std::move(n);
-  if (const Value* x = v.get("children"))
-    for (const auto& c : x->arr) {
+  if (Value* x = member("children"))
+    for (Value& c : x->arr) {
       // The Camera2 provider builds its preview graph on Metal. With no
       // accelerator for cameracaptured, announcing the camera makes the
       // service abort repeatedly ("Output can't be nil", #1672).
@@ -4334,6 +4357,7 @@ void release_keyboard(unsigned slot) {
   for (auto it = k.held.rbegin(); it != k.held.rend(); ++it)
     enqueue_key(d, *it >> 16, *it & 0xffff, false);
   k.held.clear();
+  k.lifted_shift = 0;
   k.leds = 0;
   enqueue_key(d, kUsagePageKeyboard, kUsageKeyboardPower, false);
 }
@@ -4342,6 +4366,18 @@ bool valid_key(uint32_t key) {
   uint32_t page = key >> 16, usage = key & 0xffff;
   return (page == kUsagePageKeyboard && usage >= 4 && usage <= 0xe7 && usage != kUsageKeyboardPower) ||
          (page == kUsagePageConsumer && usage && usage <= 0x2ff) || (page == 0xff && usage == 3);
+}
+
+bool is_shift(uint32_t key) { return key == (kUsagePageKeyboard << 16 | 0xe1) || key == (kUsagePageKeyboard << 16 | 0xe5); }
+
+// An app that is slow with a letter, as with its first one, can hear that Shift was let go
+// before it is done with the letter. It then takes Shift for held, in the next letters too,
+// until it hears of it again: so the next keys of the seconds after tell it once more.
+void tell_shift_again(KeyboardSlot& k, HidService& d) {
+  constexpr uint64_t kSlowNs = 3'000'000'000;
+  if (!k.lifted_shift || std::any_of(k.held.begin(), k.held.end(), is_shift)) return;
+  enqueue_key(d, k.lifted_shift >> 16, k.lifted_shift & 0xffff, false);
+  if (now_ns() - k.lifted_ns > kSlowNs) k.lifted_shift = 0;
 }
 
 void keyboard_key(const hostlink::Input& in) {
@@ -4356,6 +4392,12 @@ void keyboard_key(const hostlink::Input& in) {
     k.held.erase(it);
   }
   HidService& d = *hid_service(k.node);
+  if (is_shift(in.a)) {
+    k.lifted_shift = in.b ? 0 : in.a;
+    k.lifted_ns = now_ns();
+  } else if (in.b) {
+    tell_shift_again(k, d);
+  }
   enqueue_key(d, page, usage, in.b, mach_time_of(d.input_time, in.time_ns));
 }
 
@@ -5175,8 +5217,8 @@ bool report_fits(const HidService& d) {
     return free > (g_car_controls_held.size() + 3) * ctrl;
   }
   if (n.keyboard >= 0) {
-    // One new down, all ups, power off/on during handoff, and wrap padding.
-    return free > (g_keyboards[n.keyboard].held.size() + 5) * key;
+    // One new down, Shift told again, all ups, power off/on during handoff, and wrap padding.
+    return free > (g_keyboards[n.keyboard].held.size() + 6) * key;
   }
   if (n.gamepad >= 0) {
     constexpr size_t pad = 4 + sizeof(PadReport);

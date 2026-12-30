@@ -123,6 +123,7 @@ struct Knote {
   uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
   uint32_t mem_seq;             // EVFILT_MEMORYSTATUS: last seen mem_pressure_seq
   uint32_t wait_token;        // a SYNC_WAIT knote: its waiter's token (0 once the slot is reused)
+  bool* wait_over;            // of that waiter: set by the wake that takes the knote away
   uint32_t delivered;         // events handed out (diagnostics)
   uint32_t activations;       // activate() calls: tells one that came while g_lock was dropped
   uint16_t pw_prev, pw_next;  // 1-based links of that list (0 = none)
@@ -1116,6 +1117,12 @@ void detach_knote(int i) {
   k.kq_prev = 0;
   k.kq_next = 0;
   k.used = false;
+  if (k.kev.filter == EVFILT_WORKLOOP && g_wl_waiters[i] > 0) {
+    // The waiter looks again: it has been woken, or registers anew (apply_workloop).
+    k.wait_over = nullptr;
+    g_wl_seq[i].fetch_add(1, std::memory_order_release);
+    queue_wake(&g_wl_seq[i], true);
+  }
   if (i < g_free_knote_hint) g_free_knote_hint = i;
 }
 
@@ -2545,9 +2552,8 @@ int apply_workloop(int kq, const Kev& c) {
   if (c.fflags & NOTE_WL_SYNC_WAKE) {
     if (c.flags & EV_DELETE) {  // wake and drop: the waiter sees its knote gone and returns
       if (i < 0) return d::ENOENT_;
+      if (g_knotes[i].wait_over) *g_knotes[i].wait_over = true;
       detach_knote(i);
-      g_wl_seq[i].fetch_add(1, std::memory_order_release);
-      if (g_wl_waiters[i] > 0) queue_wake(&g_wl_seq[i], true);
       return 0;
     }
     if (i < 0) {
@@ -2565,42 +2571,56 @@ int apply_workloop(int kq, const Kev& c) {
     return 0;
   }
   if (c.fflags & NOTE_WL_SYNC_WAIT) {
-    if (i < 0) {
-      i = free_knote();
-      if (i < 0) return d::ENOMEM_;
-      g_knotes[i] = {};
-      attach_knote(i, kq);
-      g_knotes[i].kev = c;
-    }
     // The waker deletes the knote (EV_DELETE) and the slot may go to a new knote before
     // this thread runs again: the token tells this wait's knote from a later tenant.
     static uint32_t next_token = 0;
-    uint32_t token = ++next_token ? next_token : ++next_token;
-    g_knotes[i].wait_token = token;
-    auto mine = [&] { return g_knotes[i].used && g_knotes[i].wait_token == token; };
-    if (mine() && !g_knotes[i].wl_woken) {
-      ++g_wl_waiters[i];
-      while (mine() && !g_knotes[i].wl_woken && !thread_ending()) {
-        uint32_t seq = g_wl_seq[i].load(std::memory_order_acquire);
-        temp_unlock();
-        {
-          threads::BlockingGuard bg;
-          futex_call(&g_wl_seq[i], FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
+    const uint32_t token = ++next_token ? next_token : ++next_token;
+    const uint64_t id = q.wl_id;
+    bool over = false;
+    const auto mine = [&] { return i >= 0 && g_knotes[i].used && g_knotes[i].wait_token == token; };
+    for (;;) {
+      if (!mine()) {
+        // The first time, or something other than a wake took the knote away: without one no
+        // waker would find this thread, and it would wait for good.
+        if (!q.used || q.wl_id != id) return 0;
+        i = find(kq, c.ident, EVFILT_WORKLOOP, 0, false);
+        if (i < 0) {
+          i = free_knote();
+          if (i < 0) return d::ENOMEM_;
+          g_knotes[i] = {};
+          attach_knote(i, kq);
+          g_knotes[i].kev = c;
         }
-#if IDROID_JIT
-        gdbstub::poll_request();
-#endif
-        g_lock.lock();
+        g_knotes[i].wait_token = token;
+        g_knotes[i].wait_over = &over;
       }
-      --g_wl_waiters[i];
+      if (g_knotes[i].wl_woken) break;
+      const int slot = i;
+      const uint32_t seq = g_wl_seq[slot].load(std::memory_order_acquire);
+      ++g_wl_waiters[slot];
+      temp_unlock();
+      {
+        threads::BlockingGuard bg;
+        futex_call(&g_wl_seq[slot], FUTEX_WAIT_PRIVATE, static_cast<int>(seq));
+      }
+#if IDROID_JIT
+      gdbstub::poll_request();
+#endif
+      g_lock.lock();
+      --g_wl_waiters[slot];
+      if (over) return 0;
       if (thread_ending()) {
         // There may be no owner left to wake us during exec. A waker
         // could already have deleted and recycled the slot.
-        if (mine()) detach_knote(i);
+        if (mine()) {
+          g_knotes[i].wait_over = nullptr;
+          detach_knote(i);
+        }
         return d::EINTR_;
       }
     }
-    if (mine()) g_knotes[i].wl_woken = false;
+    g_knotes[i].wl_woken = false;
+    g_knotes[i].wait_over = nullptr;
     return 0;
   }
   return 0;  // DISCOVER / ownership updates

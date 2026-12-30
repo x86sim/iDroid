@@ -135,6 +135,7 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
+uint32_t voucher_port(uint32_t persona);  // a send right to the persona's voucher; 0: none left
 // A send right to IOKit's main port, the same port for every task.
 uint32_t io_main_port();
 // A send right to the wall-clock service (CALENDAR_CLOCK), one port like the main port above.

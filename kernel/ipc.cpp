@@ -150,7 +150,7 @@ struct Port {
   Kind kind;
   mig::Kobj kobj;
   uint64_t kobj_data;
-  uint32_t io_next;  // another live attachment of the same registry node
+  uint32_t io_next;  // another live attachment of the same registry node, or the next voucher
   uint64_t interest_wake;     // generation-tagged wake port for IOKit notifications
   uint32_t interest_service;  // retained provider port for kIoInterest
   bool interest_active;       // the registration reply has been received
@@ -293,6 +293,7 @@ struct Ipc {
   uint32_t host_port, host_priv_port, clock_port, calendar_clock_port, io_main_port;
   uint64_t host_special[64];  // host special ports set by launchd (port keys, a send right each)
   ExcAction host_exc[kExcSlots];  // host exception handlers (indexed by exception type bit)
+  uint32_t vouchers;  // the live vouchers' ports, linked by io_next
   uint32_t io_object[kMaxIoObjects];  // head of each node's live registry ports under the IPC lock
   uint32_t port_free_q[kMaxPorts];  // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
   SetLink* setlink_free;            // pooled under g->lock to avoid nested shm::Lock on CFRunLoop member churn
@@ -459,8 +460,8 @@ void free_port(uint32_t id) {
   Port& p = g->ports[id];
   if (!p.used) return;
   uint32_t index = static_cast<uint32_t>(p.kobj_data);
-  if (p.kobj == mig::Kobj::kIoObject && index < kMaxIoObjects) {
-    uint32_t* link = &g->io_object[index];
+  if (const bool voucher = p.kobj == mig::Kobj::kVoucher; voucher || (p.kobj == mig::Kobj::kIoObject && index < kMaxIoObjects)) {
+    uint32_t* link = voucher ? &g->vouchers : &g->io_object[index];
     while (*link && *link != id) link = &g->ports[*link].io_next;
     if (*link) *link = p.io_next;
   }
@@ -1968,6 +1969,24 @@ void activate_io_interest(uint64_t key) {
   }
 }
 
+// Vouchers of the same content are one voucher, as on XNU, where clients compare them by name. The
+// persona is all that one has here. A send right for the caller; 0: no port left. Under g->lock.
+static uint32_t voucher_of(uint32_t persona) {
+  uint32_t id = g->vouchers;
+  while (id && static_cast<uint32_t>(g->ports[id].kobj_data) != persona) id = g->ports[id].io_next;
+  if (!id) {
+    id = try_alloc_port(Kind::kKobj);
+    if (!id) return 0;
+    Port& v = g->ports[id];
+    v.kobj = mig::Kobj::kVoucher;
+    v.kobj_data = persona;
+    v.io_next = g->vouchers;
+    g->vouchers = id;
+  }
+  g->ports[id].srights++;
+  return id;
+}
+
 // Phase 1 of copyout (under g->lock): transfer carried port rights into this task's space
 // and snapshot port metadata. Repurposes d.port / d.ports[k] to hold receiver names.
 CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id, uint64_t options) {
@@ -2000,13 +2019,7 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id, uint64_t options) {
       if (persona != sent) {  // not one this task may take on: its own, in a voucher of its own
         drop_send(voucher_port);
         // With no port left it gets no voucher, and so stays in its own persona too.
-        voucher_port = try_alloc_port(Kind::kKobj);
-        if (voucher_port) {
-          Port& v = g->ports[voucher_port];
-          v.kobj = mig::Kobj::kVoucher;
-          v.kobj_data = persona;
-          v.srights = 1;
-        }
+        voucher_port = voucher_of(persona);
       }
       if (voucher_port) meta.voucher_name = insert_live(voucher_port, R_SEND);
       note_inserted_right(meta, voucher_port, R_SEND, meta.voucher_name);
@@ -3424,6 +3437,13 @@ uint32_t calendar_clock_port() {
   IpcHold h;
   g->ports[g->calendar_clock_port].srights++;
   return insert_live(g->calendar_clock_port, R_SEND);
+}
+
+uint32_t voucher_port(uint32_t persona) {
+  IpcHold h;
+  const uint32_t id = voucher_of(persona);
+  const uint32_t name = id ? insert_live(id, R_SEND) : 0;
+  return name == kDead ? 0 : name;
 }
 
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
