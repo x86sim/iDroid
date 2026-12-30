@@ -67,6 +67,7 @@ Use-linear-ten-bit-layers-for-the-mono-headset-displ.patch
 Limit-compiler-pressure-for-the-mono-compositor.patch
 graphics-allow-partial-memory_map-without-capping-ho.patch
 RtSwapchain-enable-mutable-sRGB-drawable-views-when-.patch
+pool-compact-Shared-headroom-on-low-RAM-Android.patch
 window-a-host-that-never-opens-the-window-takes-any-.patch
 device-choice-a-headless-build-takes-a-GPU-without-V.patch
 rt-platform-the-runtime-picks-a-pass-s-own-inputs-fo.patch

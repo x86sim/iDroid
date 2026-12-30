@@ -88,25 +88,21 @@ static_assert(sizeof(Kev) == 72);
 
 struct Knote {
   bool used;
-  int kq;
-  Kev kev;           // as registered (ident, filter, flags, fflags, data, udata, ext)
   bool enabled;
   bool active;       // condition holds / fired and not yet delivered
   bool in_active;    // linked into g_kqs[kq].active_head
   uint16_t active_prev, active_next;  // 1-based circular active list (0 when unlinked)
+  Kev kev;           // as registered (ident, filter, flags, fflags, data, udata, ext)
   int64_t fired;     // timers: expirations; user: pending
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
-  bool in_epoll;
-  bool pw_listed;             // on this process's EVFILT_PROC/SIGNAL list (see pw_add)
-  int edge_fd = -1;
   uint64_t watch_key;  // edge token or Mach port identity, depending on filter
-  uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
-  bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
-  bool busy;                  // being produced (g_lock may be dropped meanwhile)
-  bool dying;                 // being dropped (g_lock may be dropped meanwhile)
-  bool defer_delete;          // a delete was answered EINPROGRESS (the owner acknowledges)
   proc::ExitWatch* exit_watch;
+  bool* wait_over;            // of that waiter: set by the wake that takes the knote away
+  uint64_t hook_cookie;       // unique ready-hook cookie identifying this knote generation
+  int kq;
+  int edge_fd = -1;
+  uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   union {
     uint32_t p_execs;      // EVFILT_PROC: the target's exec count when last seen
     uint32_t vnode_links;  // EVFILT_VNODE: the file's link count when last seen
@@ -123,13 +119,17 @@ struct Knote {
   uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
   uint32_t mem_seq;             // EVFILT_MEMORYSTATUS: last seen mem_pressure_seq
   uint32_t wait_token;        // a SYNC_WAIT knote: its waiter's token (0 once the slot is reused)
-  bool* wait_over;            // of that waiter: set by the wake that takes the knote away
   uint32_t delivered;         // events handed out (diagnostics)
   uint32_t activations;       // activate() calls: tells one that came while g_lock was dropped
-  uint16_t pw_prev, pw_next;  // 1-based links of that list (0 = none)
-  uint64_t hook_cookie;       // unique ready-hook cookie identifying this knote generation
-  uint16_t kq_prev, kq_next;  // 1-based intrusive doubly-linked list on owning Kq (0 = null)
+  bool in_epoll;
+  bool pw_listed;             // on this process's EVFILT_PROC/SIGNAL list (see pw_add)
+  bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
+  bool busy;                  // being produced (g_lock may be dropped meanwhile)
+  bool dying;                 // being dropped (g_lock may be dropped meanwhile)
+  bool defer_delete;          // a delete was answered EINPROGRESS (the owner acknowledges)
   int16_t timer_pos = -1;     // index in g_timer_knotes (-1 = not listed)
+  uint16_t pw_prev, pw_next;  // 1-based links of that list (0 = none)
+  uint16_t kq_prev, kq_next;  // 1-based intrusive doubly-linked list on owning Kq (0 = null)
 };
 
 struct Kq {
@@ -821,6 +821,19 @@ void unwatch_edge(Knote& k) {
   k.watch_key = 0;
 }
 
+// Whether epoll's `events` say that the knote's file is at its end. An error alone is one for a
+// pipe without a reader, not for a datagram socket: a port found closed is only a pending error
+// there (XNU's filt_soread_common, "temporary udp error"). The socket stays connected, and the
+// next datagram arrives as ever.
+bool at_end(const Knote& k, uint32_t events) {
+  if (events & (k.kev.filter == EVFILT_WRITE ? EPOLLHUP : EPOLLHUP | EPOLLRDHUP)) return true;
+  if (!(events & EPOLLERR)) return false;
+  int type = 0;
+  socklen_t len = sizeof type;
+  return getsockopt(static_cast<int>(k.kev.ident), SOL_SOCKET, SO_TYPE, &type, &len) != 0 ||
+         type == SOCK_STREAM || type == SOCK_SEQPACKET;
+}
+
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
 constexpr uint64_t kNetworkEvent = 1ull << 62;
 constexpr uint64_t kVnodeEvent = 1ull << 61;
@@ -845,7 +858,7 @@ uint32_t inotify_mask_for_vnode(uint32_t fflags) {
   uint32_t mask = 0;
   if (fflags & (NOTE_DELETE | NOTE_REVOKE)) mask |= IN_DELETE_SELF;
   if (fflags & (NOTE_WRITE | NOTE_EXTEND)) {
-    mask |= IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
+    mask |= IN_MODIFY | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
   }
   // The watched descriptor keeps the file open, so its removal comes as IN_ATTRIB too:
   // IN_DELETE_SELF waits for the last close.
@@ -858,7 +871,7 @@ uint32_t inotify_mask_for_vnode(uint32_t fflags) {
 uint32_t vnode_notes_from_inotify(uint32_t mask) {
   uint32_t notes = 0;
   if (mask & (IN_DELETE_SELF | IN_UNMOUNT)) notes |= NOTE_DELETE | NOTE_LINK | NOTE_REVOKE;
-  if (mask & (IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
+  if (mask & (IN_MODIFY | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
     notes |= NOTE_WRITE | NOTE_EXTEND;
   if (mask & IN_ATTRIB) notes |= NOTE_ATTRIB;  // and vnode_link_notes
   if (mask & IN_MOVE_SELF) notes |= NOTE_RENAME;
@@ -894,24 +907,12 @@ void arm_vnode_watch(int i, int fd, bool counted = false) {
     }
     return;
   }
-  char proc_fd[64];
-  snprintf(proc_fd, sizeof proc_fd, "/proc/self/fd/%d", fd);
-  char path_buf[PATH_MAX];
-  ssize_t plen = readlink(proc_fd, path_buf, sizeof path_buf - 1);
-  if (plen <= 0 || !ensure_vnode_fd()) return;
-  path_buf[plen] = '\0';
-  static constexpr const char kDeleted[] = " (deleted)";
-  if (plen >= static_cast<ssize_t>(sizeof kDeleted - 1) &&
-      strcmp(path_buf + plen - (sizeof kDeleted - 1), kDeleted) == 0) {
-    uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
-    if (matched) {
-      k.vnode_pending |= matched;
-      activate(i);
-    }
-    return;
-  }
-  int wd = inotify_add_watch(g_vnode_fd, path_buf,
-                             inotify_mask_for_vnode(k.kev.fflags) | IN_MASK_ADD);
+  if (!ensure_vnode_fd()) return;
+  // By the descriptor, not by the file's name: that one may be another file's by now, and of a
+  // symbolic link (O_SYMLINK) it would lead on to the link's target.
+  char path[64];
+  snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+  int wd = inotify_add_watch(g_vnode_fd, path, inotify_mask_for_vnode(k.kev.fflags) | IN_MASK_ADD);
   if (wd >= 0) k.vnode_wd = wd;
 }
 
@@ -940,6 +941,9 @@ void drain_vnode_events() {
     while (off + static_cast<ssize_t>(sizeof(inotify_event)) <= n) {
       const auto* ev = reinterpret_cast<const inotify_event*>(buf + off);
       off += static_cast<ssize_t>(sizeof(inotify_event)) + static_cast<ssize_t>(ev->len);
+      // A name: an entry of the watched folder. The folder itself changes only when one comes, goes
+      // or is renamed, not when a file in it is written or has its mode changed.
+      if (ev->len && !(ev->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))) continue;
       uint32_t notes = vnode_notes_from_inotify(ev->mask);
       for (int j = 0; j < g_knote_end; ++j) {
         Knote& k = g_knotes[j];
@@ -981,9 +985,7 @@ void* epoll_main(void*) {
         int j = fd & 0xffff;
         Knote& k = g_knotes[j];
         if (k.edge_fd < 0 || k.watch_key != evs[i].data.u64) continue;
-        if (k.kev.filter == EVFILT_WRITE ? (events & (EPOLLERR | EPOLLHUP))
-                                         : (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)))
-          k.kev.flags |= EV_EOF;
+        if (at_end(k, events)) k.kev.flags |= EV_EOF;
         activate(j);
         continue;
       }
@@ -1004,20 +1006,22 @@ void* epoll_main(void*) {
           // needs to drain the response and may write to the other half. Never read
           // SO_ERROR here: the pending error belongs to the guest.
           uint32_t previous = k.sock_state;
-          if (events & (EPOLLERR | EPOLLHUP)) k.sock_state = kDisconnected | kReadClosed | kWriteClosed;
-          else {
+          if (at_end(k, events & (EPOLLERR | EPOLLHUP))) {
+            k.sock_state = kDisconnected | kReadClosed | kWriteClosed;
+          } else {
             k.sock_state |= kConnected;
             if (events & EPOLLRDHUP) k.sock_state |= kReadClosed;
           }
           // A newly asserted flag triggers delivery of all requested current levels.
           if (!(k.sock_state & ~previous & k.kev.fflags)) {
-            uint32_t next = epoll_events(k);
+            // epoll repeats a datagram socket's error until the guest takes it: not armed again
+            // until the guest changes the filter.
+            uint32_t next = (events & EPOLLERR) ? 0 : epoll_events(k);
             k.in_epoll = next != 0;
             remaining |= next;
             continue;
           }
-        } else if (k.kev.filter == EVFILT_WRITE ? (events & (EPOLLERR | EPOLLHUP))
-                                                : (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP))) {
+        } else if (at_end(k, events)) {
           k.kev.flags |= EV_EOF;
         }
         activate(j);
@@ -1850,7 +1854,9 @@ int apply(int kq, const Kev& c) {
     k.enabled = false;
     active_list_remove(i);
   }
-  if ((c.flags & EV_ENABLE) || (c.filter == EVFILT_SOCK && (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD)) {
+  if ((c.flags & EV_ENABLE) ||
+      ((c.filter == EVFILT_SOCK || (c.filter == EVFILT_MACHPORT && k.enabled)) &&
+       (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD)) {
     if (!k.enabled && c.filter == EVFILT_TIMER && k.interval && k.fired && k.deadline) {
       // Fold in missed periods before this call can collect the pending
       // event. Resume timing even if the next deadline is still ahead.
@@ -1865,6 +1871,11 @@ int apply(int kq, const Kev& c) {
         (k.kev.filter == EVFILT_SOCK && !k.active && sock_can_arm(k)))
       epoll_arm(i);
     if (k.kev.filter == EVFILT_MACHPORT) {
+      struct Pin {
+        Kq& q;
+        explicit Pin(Kq& queue) : q(queue) { ++q.active_refs; }
+        ~Pin() { --q.active_refs; }
+      } pin(g_kqs[kq]);
       uint32_t sz;
       uint64_t cookie = k.hook_cookie;
       uint32_t port = static_cast<uint32_t>(k.kev.ident);
@@ -1949,7 +1960,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
       if (polled > 0) {
         // Never read SO_ERROR here: Linux clears sk_err on read, so the pending
         // error belongs to the guest's getsockopt(SO_ERROR) (see epoll_main).
-        if (pf.revents & (POLLERR | POLLHUP | POLLRDHUP)) out->flags |= EV_EOF;
+        if (at_end(k, static_cast<uint32_t>(pf.revents))) out->flags |= EV_EOF;
         if (pf.revents & POLLPRI) out->data = 1;
       }
       k.active = false;
@@ -1974,7 +1985,8 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
         epoll_arm(i);  // not delivered: still enabled, waits for the next readiness
         return false;
       }
-      if (polled > 0 && (pf.revents & POLLERR)) {
+      // All of poll's flags: a shutdown since the activation is the end as well.
+      if (polled > 0 && at_end(k, static_cast<uint32_t>(pf.revents))) {
         // Never read SO_ERROR here: leave the pending error for the guest.
         out->flags |= EV_EOF;
       }
@@ -2595,6 +2607,13 @@ int apply_workloop(int kq, const Kev& c) {
         g_knotes[i].wait_over = &over;
       }
       if (g_knotes[i].wl_woken) break;
+      if (thread_ending()) {
+        if (mine()) {
+          g_knotes[i].wait_over = nullptr;
+          detach_knote(i);
+        }
+        return d::EINTR_;
+      }
       const int slot = i;
       const uint32_t seq = g_wl_seq[slot].load(std::memory_order_acquire);
       ++g_wl_waiters[slot];
@@ -3047,9 +3066,22 @@ void reset_after_fork() {
 void reset_after_exec() {
   // Host helpers survive exec. Keep their lock, threads and epoll instance.
   // proc_main and EV_DELETE must finish accessing each watch before removal.
-  KevHold hold;
-  reset_queues(true);
-  kick_timers();
+  struct PortHook { uint32_t name; uint64_t cookie; };
+  std::vector<PortHook> hooks;
+  {
+    KevHold hold;
+    for (int i = 0; i < g_knote_end; ++i) {
+      const Knote& k = g_knotes[i];
+      if (k.used && k.kev.filter == EVFILT_MACHPORT)
+        hooks.push_back({static_cast<uint32_t>(k.kev.ident), k.hook_cookie});
+    }
+    reset_queues(true);
+    kick_timers();
+  }
+  // The task and its port names survive exec, so nothing else ends the old image's hooks:
+  // each exec would leave one more on a port the new image watches again. Cleared without
+  // g_lock, as drop() does; until then the watcher finds no knote for their cookies.
+  for (const PortHook& h : hooks) ipc::clear_ready_hook(h.name, h.cookie);
 }
 
 void wake_timers() { kick_timers(); }

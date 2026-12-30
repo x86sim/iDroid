@@ -208,6 +208,11 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
 void set_dispatchqueue_offset(uint64_t off);
 bool try_heal_zero_x18_tsd_fault(guest_ucontext_t* uc, uint64_t faddr, uint64_t tsd);
+// True when a synchronous SIGSEGV at a null (or PAC-tagged null) PC came from guest execution
+// rather than host code. `from_guest` comes from idroid_signal_entry checking whether the
+// interrupted TPIDR_EL0 matched this thread's ThreadHost*.
+bool is_guest_null_pc_fault(int sig, int si_code, uint64_t pc, uint64_t fault_addr,
+                            const ThreadHost* th, uint64_t sp, uint64_t lr, bool from_guest);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, guest_ucontext_t* uc);
 
@@ -325,7 +330,7 @@ extern "C" void idroid_jit_safepoint(idroid::ThreadHost* th, idroid::guest_ucont
 extern "C" void idroid_jit_exception(int sig, int code, uint64_t addr, idroid::guest_ucontext_t* uc);
 extern "C" bool idroid_jit_resolve_fault(int sig, int code, uint64_t pc, uint64_t addr);
 extern "C" void idroid_fast_svc_dispatch(idroid::ThreadHost* th, idroid::guest_ucontext_t* uc);
-extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx);
+extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx, int from_guest);
 namespace idroid::jit {
 // Guest code at [addr, addr + len) may have changed: translations of it are dropped (in every
 // thread of this process, before it next runs guest code). len 0: all of them (exec).

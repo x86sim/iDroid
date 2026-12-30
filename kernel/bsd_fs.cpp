@@ -272,13 +272,20 @@ const Mount& mount_of(const char* guest) {
 
 // The mount whose fsid a path reports as its device: stat's st_dev, getattrlist's
 // ATTR_CMN_DEVID and ATTR_CMN_FSID, and the inode-path caches. macOS joins its System and
-// Data volumes into one tree, and "/" and the firmlinked trees on Data (/Users, /Library,
-// ...) report the same device there. /Users has its parent at that device's object 2, which
-// is "/", and Finder walks up to it from the home folder. statfs, the volume attributes and
-// ATTR_CMNEXT_REALDEVID/REALFSID still name the Data volume (mount_of).
+// Data volumes into one tree, all of which reports one device (measured on a Mac): "/" is
+// object 2 of it, the parent of /Users, and the root of Data is kMacDataRoot. Finder walks up
+// to "/" from the home folder, and takes the two for one volume only when their devices are
+// the same and their statfs ones are not. statfs, the volume attributes and
+// ATTR_CMNEXT_REALDEVID/REALFSID name each its own volume (mount_of).
+// The device is Data's: mds stops itself when a volume's fsid is not the device of its files.
+// It takes VOL_CAP_FMT_VOL_GROUPS (ATTR_VOL_CAPABILITIES below) with it: without that one
+// Foundation takes Data's mount point for the root it walks up to, and a bookmark's path went
+// round System/Volumes/Data for ever.
+constexpr uint64_t kMacDataRoot = 0xfffffff00000002;
+uint64_t mount_root_id(const Mount& m) { return m.fsid == kMacData.fsid && d::g_macos_ssv ? kMacDataRoot : 2; }
 const Mount& identity_mount(const char* guest) {
-  if (firmlink_mount(guest)) return kMacMounts[0];  // "/"
-  return mount_of(guest);
+  const Mount& m = mount_of(guest);
+  return joined_dev(m.fsid) == m.fsid ? m : kMacData;
 }
 
 // Physical allocated bytes (st_blocks * 512) and entry count under a held directory
@@ -411,12 +418,17 @@ constexpr size_t kDarwinPathMax = 1024;
 int copy_in_path(uint64_t p, char* out) { return copy_in_str(p, out, kDarwinPathMax); }
 
 int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* guest_out = nullptr,
-            bool no_link_anywhere = false) {
-  if (g[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(g, follow, host_out, guest_out, nullptr, no_link_anywhere);
+            bool no_link_anywhere = false, struct stat* st = nullptr, bool* have_st = nullptr) {
   char base[path::kMax];
-  if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
-  return path::resolve(g, follow, host_out, guest_out, base, no_link_anywhere);
+  const char* b = nullptr;
+  if (g[0] != '/' && static_cast<int32_t>(dirfd) != d::AT_FDCWD_) {
+    if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
+    b = base;
+  }
+  if (have_st) *have_st = false;
+  if (follow && !no_link_anywhere && st && have_st)
+    return path::resolve_stat(g, true, host_out, st, have_st, b, guest_out);
+  return path::resolve(g, follow, host_out, guest_out, b, no_link_anywhere);
 }
 
 int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr,
@@ -710,10 +722,32 @@ struct InoCacheStripe {
   shm::Lock lock;
   uint8_t pad[64 - sizeof(shm::Lock)];
 };
+// Folders once more, on their own: Files adds up a folder's size by asking for each folder
+// below it by number, long after the files listed since then have taken the slots above, and
+// each one not found there is a walk over the tree. Most paths are short; the few long ones
+// have a table to themselves.
+template <size_t kSets, size_t kLen>
+struct DirTable {
+  static constexpr size_t kWays = 4, kMaxLen = kLen;
+  static_assert(kSets % kInoCacheStripes == 0);
+  struct Entry {
+    uint64_t ino;
+    int32_t fsid;
+    uint32_t used;
+    char path[kLen];
+  };
+  Entry sets[kSets][kWays];
+  static size_t set_of(int32_t fsid, uint64_t ino) {
+    return static_cast<size_t>((static_cast<uint32_t>(fsid) ^ ino) % kSets);
+  }
+};
 struct PrebootIndex;
 struct InoCache {
   InoCacheStripe stripes[kInoCacheStripes];
   InoCacheSlot slots[kInoCacheSize];
+  DirTable<4096, 176> dirs;
+  DirTable<512, 400> long_dirs;
+  std::atomic<uint32_t> dir_clock;
   shm::Lock preboot_lock;
   std::atomic<PrebootIndex*> preboot;
 };
@@ -946,8 +980,21 @@ bool folds_names(const char* host_path, int fd, const struct stat& st, bool* kno
   return ok && (flags & FS_CASEFOLD_FL);
 }
 
+// Keep the final component's metadata only for this getattrlist(at) call.
+struct AttrLookup {
+  struct stat st;
+  bool have_st, dir_only;
+
+  int resolve(int64_t dirfd, const char* name, uint64_t options, char* host, char* guest) {
+    // A trailing slash requires a directory: follow a final link unless links are forbidden.
+    dir_only = name[0] && name[strlen(name) - 1] == '/';
+    const bool follow = dir_only || !(options & (kFsoptNoFollow | kFsoptNoFollowAny));
+    return at_path(dirfd, name, follow, host, guest, options & kFsoptNoFollowAny, &st, &have_st);
+  }
+};
+
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
-                   uint64_t size, uint64_t options, int fd = -1, bool dir_only = false,
+                   uint64_t size, uint64_t options, int fd = -1, const AttrLookup* lookup = nullptr,
                    BulkDirectory* bulk = nullptr) {
   if (!bulk && size && !vm::range_in_guest(buf, size)) return Sys::fail(d::EFAULT_);
   uint32_t single[6];  // bitmapcount|reserved, common, vol, dir, file, fork
@@ -960,6 +1007,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     return Sys::fail(d::EINVAL_);
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, fork, (unsigned long long)options, (unsigned long long)size);
+  const bool dir_only = lookup && lookup->dir_only;
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
   // A name can be replaced between stat and the document ID query. Pin
   // the same inode for both, including no-follow bulk directory entries.
@@ -977,9 +1025,21 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   struct stat st;
   const char* name = strrchr(guest_path, '/');
   name = name && name[1] ? name + 1 : guest_path;
-  int r;
+  // realpath asks for NAME, DEVID, OBJTYPE and OBJID on successive prefixes.
+  // The walker already knows the type and inode of sealed directory components.
+  // Keep mount selection, inode recording and attribute packing on the usual path.
+  const bool identity_only = !bulk && fd < 0 && !dir_only && options == kFsoptNoFollow &&
+                             common == 0x2b && !(vol | dir | file | fork);
+  const uint64_t ino = identity_only ? path::cached_sealed_directory_inode(guest_path) : 0;
+  // A descriptor (including a document ID pin) takes precedence over the path walk.
+  int r = 0;
   if (fd >= 0) r = fstat(fd, &st);
-  else r = nofollow ? lstat(host_path, &st) : stat(host_path, &st);
+  else if (lookup && lookup->have_st) st = lookup->st;
+  else if (ino) {
+    st = {};
+    st.st_mode = S_IFDIR;
+    st.st_ino = ino;
+  } else r = nofollow ? lstat(host_path, &st) : stat(host_path, &st);
   if (r != 0) return Sys::fail(d::err(errno));
   if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
   bool need_owner = (common & (0x8000u | 0x10000u)) != 0;
@@ -1063,7 +1123,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (error_packed) o.put32(0);
   const bool listed = bulk != nullptr;
   Mount mnt = mount_of(guest_path);
-  const int32_t devid = firmlink_mount(guest_path) ? kMacMounts[0].fsid : mnt.fsid;  // one mount snapshot
+  const int32_t devid = joined_dev(mnt.fsid);  // one mount snapshot
   // FSOPT_RETURN_REALDEV (bsd/sys/attr.h): return the physical mount's dev/fsid in
   // ATTR_CMN_DEVID and ATTR_CMN_FSID (used by statfs_ext(STATFS_EXT_NOBLOCK)), while
   // keeping inode-path cache entries indexed under the logical device.
@@ -1082,14 +1142,17 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   }
   // Translate the root ID only after taking locks on the real inode.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
-  if (vol_root)
-    st.st_ino = 2;
-  else
+  const uint64_t root_ino = (options & kFsoptReturnRealDev) ? 2 : mount_root_id(mnt);  // as volume_dev's real
+  if (vol_root) {
+    st.st_ino = root_ino;
+  } else {
     record_inode_path(devid, st.st_ino, guest_path, listed);
+    if (S_ISDIR(st.st_mode)) record_dir_path(devid, st.st_ino, guest_path);
+  }
   // On macOS the two roots of the joined System/Data tree report themselves
   // as their parent. Keep object 1 for the roots of other volumes.
   const bool joined_volume = d::g_macos_ssv && (mnt.fsid == kMacMounts[0].fsid || mnt.fsid == kMacData.fsid);
-  uint64_t parent_ino = vol_root && !joined_volume ? 1 : 2;
+  uint64_t parent_ino = !vol_root ? 2 : joined_volume ? st.st_ino : 1;
   if (!vol_root && (rc & (0x80u | 0x4000000u))) {
     const char* slash = strrchr(guest_path, '/');
     if (slash && slash > guest_path) {
@@ -1099,7 +1162,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         memcpy(pg, guest_path, plen);
         pg[plen] = 0;
         if (strcmp(pg, mnt.on) == 0) {
-          parent_ino = 2;
+          parent_ino = root_ino;
         } else if (bulk && bulk->sealed_parent) {
           if (!bulk->ino) {
             struct stat pst;
@@ -1108,12 +1171,14 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           if (bulk->ino) {
             parent_ino = bulk->ino;
             record_inode_path(devid, parent_ino, pg, true);
+            record_dir_path(devid, parent_ino, pg);
           }
-        } else if (path::resolve(pg, true, ph) == 0) {
+        } else if (path::resolve_real(pg, true, ph) == 0) {
           struct stat pst{};
           if (stat(ph, &pst) == 0) {
             parent_ino = pst.st_ino;
             record_inode_path(devid, parent_ino, pg, listed);
+            record_dir_path(devid, parent_ino, pg);
           }
         }
       }
@@ -1169,7 +1234,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
       case 0x2000000: o.put64(st.st_ino); break;
       case 0x4000000: o.put64(parent_ino); break;
-      case 0x8000000: o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1)); break;
+      case 0x8000000: {
+        char name[path::kMax];
+        snprintf(name, sizeof name, "%s", guest_path);
+        path::to_process_name(name);
+        o.ref(name, static_cast<uint32_t>(strlen(name) + 1));
+        break;
+      }
       case 0x10000000: ts(st.st_ctim); break;
       case 0x20000000: break;  // placed first, above
       // DATA_PROTECT_FLAGS: class D (no protection), what F_GETPROTECTIONCLASS answers.
@@ -1221,19 +1292,22 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // sensitive and preserving, fast statfs, 2TB, hidden files, 64-bit ids.
           // Omit VOL_CAP_FMT_DECMPFS_COMPRESSION (0x10000): reads do not decompress decmpfs
           // and setxattr/fsetxattr refuse com.apple.decmpfs with ENOTSUP.
-          // Use the real file IDs on the Mac's Preboot volume. Carbon's fallback
-          // FileIDTree can lose track of the App cryptex's nested bundle paths.
-          // Leave the firmlinked Mac system/data tree on path-based bookmarks.
-          const bool path_from_id = !d::g_macos_ssv || !strcmp(mnt.on, kMacPreboot);
+          // Use the real file IDs on the Mac's System, Data and Preboot volumes. Carbon's
+          // fallback FileIDTree can lose track of the App cryptex's nested bundle paths.
+          const bool joined = d::g_macos_ssv && joined_dev(mnt.fsid) == kMacData.fsid;
+          const bool path_from_id = !d::g_macos_ssv || joined || !strcmp(mnt.on, kMacPreboot);
           // VOL_CAP_FMT_CASE_SENSITIVE (Darwin sys/attr.h). Preserve case either way.
           const uint32_t sensitive = folds_names(host_path, fd, st) ? 0u : 0x100u;
-          const uint32_t vol_groups =
-              (d::g_macos_ssv && (mnt.fsid == kMacMounts[0].fsid || mnt.fsid == kMacData.fsid))
-                  ? 0x01000000u /*VOL_CAP_FMT_VOL_GROUPS*/
-                  : 0u;
+          // VOL_CAP_FMT_VOL_GROUPS goes with path_from_id, as on a Mac: with the one and not the
+          // other CarbonCore takes "/"'s parent for another volume's, and FSFindFolder and the
+          // Component Manager (osascript's languages) find nothing.
+          // macOS assigns and keeps document IDs on the Data volume (set_guest_flags gives
+          // one under UF_TRACKED and writes it beside the flags in user.idroid.flags), so the
+          // capability is advertised there; the sealed system volume has none.
+          const uint32_t documents = (d::g_macos_ssv && mnt.fsid == kMacData.fsid) ? 0x80000u : 0u;
           const uint32_t fmt_caps = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | sensitive | 0x200 | 0x400 | 0x800 |
-                                    0x2000 | (path_from_id ? 0x4000u : 0u) | 0x20000 |
-                                    vol_groups |
+                                    0x2000 | (path_from_id ? 0x4000u : 0u) | 0x20000 | documents |
+                                    (joined ? 0x01000000u /*VOL_CAP_FMT_VOL_GROUPS*/ : 0u) |
                                     // VOL_CAP_FMT_CLONE_MAPPING (Darwin <sys/attr.h>)
                                     0x04000000u |
                                     (sealed_sys ? 0x02000000u /*VOL_CAP_FMT_SEALED*/ : 0u);
@@ -1683,6 +1757,10 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
 
 namespace {
 
+// A file with one of these flags has nothing else of it changed: UF_IMMUTABLE, UF_APPEND,
+// SF_IMMUTABLE, SF_APPEND.
+constexpr uint32_t kNoChange = 0x2u | 0x4u | 0x20000u | 0x40000u;
+
 // setattrlist, fsetattrlist and setattrlistat, in the order of XNU's setattrlist_internal:
 // the file is found first, then the list is validated and the buffer unpacked, the caller
 // is authorized for all of it (vnode_authattr's rules), and only then is anything changed.
@@ -1855,10 +1933,9 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
     new_mode = st.st_mode & 07777u & ~static_cast<uint32_t>(S_ISUID | S_ISGID);
     has_mode = true;
   }
-  // A file that is immutable or append-only (UF_IMMUTABLE, UF_APPEND, SF_IMMUTABLE,
-  // SF_APPEND) has nothing else changed, the superuser's or not, except by the call that
-  // changes one of those flags. The host knows nothing of them: they are checked here.
-  constexpr uint32_t kNoChange = 0x2u | 0x4u | 0x20000u | 0x40000u;
+  // A file that is immutable or append-only (kNoChange) has nothing else changed, the
+  // superuser's or not, except by the call that changes one of those flags. The host knows
+  // nothing of them: they are checked here.
   if ((old_flags & kNoChange) && !(has_flags && ((new_flags ^ old_flags) & kNoChange)) &&
       (has_times || has_mode || has_uid || has_gid || has_flags || has_finder || has_acl))
     return Sys::fail(d::EPERM_);
@@ -2676,6 +2753,64 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
 }
 }  // namespace
 
+template <class T>
+static void put_dir(T& table, int32_t fsid, uint64_t ino, const char* guest, size_t len) {
+  const size_t set = T::set_of(fsid, ino);
+  shm::Hold h(g_ino_cache->stripes[set % kInoCacheStripes].lock);
+  const uint32_t now = g_ino_cache->dir_clock.fetch_add(1, std::memory_order_relaxed);
+  typename T::Entry* to = nullptr;
+  for (auto& e : table.sets[set]) {
+    if (!e.ino || (e.ino == ino && e.fsid == fsid)) {
+      to = &e;
+      break;
+    }
+    if (!to || now - e.used > now - to->used) to = &e;
+  }
+  to->ino = ino;
+  to->fsid = fsid;
+  to->used = now;
+  memcpy(to->path, guest, len + 1);
+}
+
+void record_dir_path(int32_t fsid, uint64_t ino, const char* guest) {
+  if (!g_ino_cache || !guest || guest[0] != '/' || ino <= 2) return;
+  // The system volume has more folders than all the others, and no one asks for them.
+  // Told by its number: callers hold names from the mount list, which must not be taken again here.
+  if (fsid == kMacMounts[0].fsid) return;
+  const size_t len = strlen(guest);
+  if (len < g_ino_cache->dirs.kMaxLen) {
+    put_dir(g_ino_cache->dirs, fsid, ino, guest, len);
+  } else if (len < g_ino_cache->long_dirs.kMaxLen) {
+    put_dir(g_ino_cache->long_dirs, fsid, ino, guest, len);
+  }
+}
+
+// The folder with this number, if it is still where it was seen last.
+template <class T>
+[[gnu::noinline]] static bool known_dir(T& table, int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  char guest[T::kMaxLen], host[path::kMax];
+  {
+    const size_t set = T::set_of(fsid, ino);
+    shm::Hold h(g_ino_cache->stripes[set % kInoCacheStripes].lock);
+    typename T::Entry* known = nullptr;
+    for (auto& e : table.sets[set]) {
+      if (e.ino == ino && e.fsid == fsid) known = &e;
+    }
+    if (!known) return false;
+    known->used = g_ino_cache->dir_clock.fetch_add(1, std::memory_order_relaxed);
+    memcpy(guest, known->path, sizeof guest);
+  }
+  const size_t len = strlen(guest);
+  struct stat st;
+  if (len >= cap || path::resolve(guest, false, host) != 0 || lstat(host, &st) != 0 ||
+      static_cast<uint64_t>(st.st_ino) != ino || !S_ISDIR(st.st_mode) ||
+      !identity_matches(fsid, host)) {
+    return false;
+  }
+  memcpy(out, guest, len + 1);
+  return true;
+}
+
 bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const char* stale) {
   // A caller names the volume with the fsid it was given, and only that volume's tree is
   // searched: an answer from another volume is a path to a different file that happens to
@@ -2686,6 +2821,10 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
   if (!out || cap == 0 || ino <= 2) return false;
   const char* mount = mount_point(fsid);
   if (!mount) return false;
+  if (g_ino_cache && (known_dir(g_ino_cache->dirs, fsid, ino, out, cap) ||
+                      known_dir(g_ino_cache->long_dirs, fsid, ino, out, cap))) {
+    return true;
+  }
 
   // A rename can leave a valid object outside the fixed search roots or beyond their
   // depth limit. Look only at its former siblings before the ordinary fallback. Copy
@@ -2725,15 +2864,28 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
     // fwprep provisions this home on the Mac. Do not walk ~/Library or
     // /System recursively just to recover a bookmark after a restart.
     for (const char* r : {"/Users/darwin/Downloads", "/Users/darwin/Documents", "/Users/darwin/Desktop"}) {
-      if (identity_mount(r).fsid != firmlink_alias(fsid)) continue;
+      if (identity_mount(r).fsid != joined_dev(fsid)) continue;
       int budget = 1024;
       if (try_root(r, 3, &budget, nullptr, 0)) return true;
     }
     for (const char* r : {"/Applications", "/System/Applications", "/System/Applications/Utilities"}) {
-      if (identity_mount(r).fsid != firmlink_alias(fsid)) continue;
+      if (identity_mount(r).fsid != joined_dev(fsid)) continue;
       int budget = 2048;
       if (try_root(r, 0, &budget, nullptr, 0, Walk::Apps)) return true;
     }
+  }
+
+  // The places a caller's own files are: an app's containers, the user's folder. (Not
+  // /System, whose files no one replaces.)
+  static const char* const kRoots[] = {"/private/var/mobile", "/private/var/containers",
+                                       "/private/var/db", "/private/var/tmp", "/private/tmp"};
+
+  // Two levels of each first. The walks below go down to the bottom of one folder before they
+  // look at the next, so a folder right in ~/Library came after some ten thousand entries of
+  // the containers, and Files asks for each of those by number when it adds up their sizes.
+  for (const char* r : kRoots) {
+    int budget = 1024;
+    if (try_root(r, kInodeWalkDepth - 1, &budget, nullptr, 0)) return true;
   }
 
   // Prioritize app group and app data containers with dedicated, bounded budgets so
@@ -2756,10 +2908,7 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
     if (budget > 0) completed[n_completed++] = r;
   }
 
-  // The places a caller's own files are: an app's containers, the user's folder. (Not
-  // /System, whose files no one replaces.) Keep the full original 4096-entry budget.
-  static const char* const kRoots[] = {"/private/var/mobile", "/private/var/containers",
-                                       "/private/var/db", "/private/var/tmp", "/private/tmp"};
+  // Then all of those places, with the full original 4096-entry budget.
   int budget = 4096;  // entries looked at, so that a miss is not a stall
   for (const char* r : kRoots) {
     if (try_root(r, 0, &budget, completed, n_completed)) return true;
@@ -2791,36 +2940,10 @@ const char* mount_point(int32_t fsid) {
 }
 
 const char* firmlink_mount(const char* guest) {
-  // tools/fwprep/macos.go represents these firmlinks with links pointing
-  // from Data to the visible names. Match only a complete first component.
   if (!d::g_macos_ssv || !guest || guest[0] != '/') return nullptr;
   if (g_fold_len && !strncmp(guest, g_fold_mount, g_fold_len) &&
       (!guest[g_fold_len] || guest[g_fold_len] == '/')) return nullptr;
-  for (const char* root : {
-           "/Users",
-           "/private",
-           "/Applications",
-           "/Library",
-           "/opt",
-           "/AppleInternal",
-           "/cores",
-           "/pkg",
-           "/System/Library/Caches",
-           "/System/Library/Assets",
-           "/System/Library/PreinstalledAssets",
-           "/System/Library/AssetsV2",
-           "/System/Library/PreinstalledAssetsV2",
-           "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library",
-           "/System/Library/Speech",
-           "/usr/local",
-           "/usr/libexec/cups",
-           "/usr/share/snmp",
-       }) {
-    if (guest[1] != root[1]) continue;
-    size_t len = strlen(root);
-    if (!strncmp(guest, root, len) && (!guest[len] || guest[len] == '/')) return kMacData.on;
-  }
-  return nullptr;
+  return path::firmlink_root(guest) ? kMacData.on : nullptr;
 }
 
 static bool lookup_local_exact(int32_t fsid, uint64_t ino, char* out, size_t cap) {
@@ -2843,10 +2966,8 @@ static bool lookup_local_exact(int32_t fsid, uint64_t ino, char* out, size_t cap
 
 bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   if (lookup_local_exact(fsid, ino, out, cap)) return true;
-  // As lookup_inode_path: the Data volume's own fsid names a firmlinked file, whose entry is
-  // under the device of "/".
-  const int32_t alias = firmlink_alias(fsid);
-  return alias != fsid && lookup_local_exact(alias, ino, out, cap) && firmlink_mount(out);
+  const int32_t dev = joined_dev(fsid);  // as lookup_inode_path
+  return dev != fsid && lookup_local_exact(dev, ino, out, cap);
 }
 
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
@@ -2866,45 +2987,48 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
     }
   }
   if (lookup_local_exact(fsid, ino, out, cap)) return true;
-  // The Data volume's own fsid names a firmlinked file too: its entry is under the device of
-  // "/", which it reports (identity_mount). The shared entry there comes before this process's
-  // own (the recursion checks it first): another process may have recorded a move since.
-  const int32_t alias = firmlink_alias(fsid);
-  return alias != fsid && lookup_inode_path(alias, ino, out, cap) && firmlink_mount(out);
+  // The fsid of "/" names a file of the joined volumes too: its entry is under the device they
+  // report (identity_mount). The shared entry there comes before this process's own (the
+  // recursion checks it first): another process may have recorded a move since.
+  const int32_t dev = joined_dev(fsid);
+  return dev != fsid && lookup_inode_path(dev, ino, out, cap);
 }
 
-bool volume_root(const char* guest) {
+uint64_t volume_root_id(const char* guest) {
   int count;
   const Mount* ms = active_mounts(&count);
   for (int i = 0; i < count; ++i)
-    if (!strcmp(ms[i].on, guest)) return true;
-  return false;
+    if (!strcmp(ms[i].on, guest)) return mount_root_id(ms[i]);
+  return 0;
 }
 
-int32_t volume_dev(const char* host_path, bool* at_root) {
-  if (at_root) *at_root = false;
+const char* volume_root_path(int32_t fsid, uint64_t id) {
+  const bool joined = d::g_macos_ssv && joined_dev(fsid) == kMacData.fsid;
+  if (joined && id == kMacDataRoot) return kMacData.on;
+  if (id != 2) return nullptr;
+  return joined ? "/" : mount_point(fsid);
+}
+
+int32_t volume_dev(const char* host_path, uint64_t* root_id, bool real) {
+  if (root_id) *root_id = 0;
   const size_t rl = path::root_len();
   if (strncmp(host_path, path::root(), rl) == 0 && (host_path[rl] == '/' || !host_path[rl])) {
     const char* guest = host_path[rl] ? host_path + rl : "/";
-    const Mount& m = identity_mount(guest);
-    if (at_root) *at_root = !strcmp(guest, m.on);
-    return m.fsid;
+    if (root_id) *root_id = volume_root_id(guest);
+    if (!real) return identity_mount(guest).fsid;
+    if (root_id && *root_id) *root_id = 2;  // each volume's own number for its root
+    return mount_of(guest).fsid;
   }
   if (strncmp(host_path, "/dev", 4) == 0 && (host_path[4] == '/' || !host_path[4])) return mount_of("/dev").fsid;
   return -1;
 }
 
-int32_t firmlink_alias(int32_t fsid) {
-  return d::g_macos_ssv && fsid == kMacData.fsid ? kMacMounts[0].fsid : fsid;
+int32_t joined_dev(int32_t fsid) {
+  return d::g_macos_ssv && fsid == kMacMounts[0].fsid ? kMacData.fsid : fsid;
 }
 
 bool identity_matches(int32_t fsid, const char* host_path) {
-  const int32_t dev = volume_dev(host_path);
-  if (dev == fsid) return true;
-  if (firmlink_alias(fsid) == fsid || dev != firmlink_alias(fsid)) return false;
-  const size_t rl = path::root_len();
-  if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return false;
-  return firmlink_mount(host_path + rl) != nullptr;
+  return volume_dev(host_path) == joined_dev(fsid);
 }
 
 int32_t volume_dev(int fd) {
@@ -2916,16 +3040,110 @@ int32_t volume_dev(int fd) {
   return volume_dev(host_path);
 }
 
-// fchmod_extended(fd, uid, gid, mode, xsecurity): the owner and the mode of a descriptor in
-// one call, as chmod_extended() does for a path. An id or a mode of -1 leaves it alone, and
-// ACLs are not kept. 0 or a Darwin errno.
-int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode) {
+// chown/lchown/fchown/fchownat ownership rules and set-ID clearing (XNU chown1 / vnode_authattr).
+// An id of -1 (0xffffffff) leaves that field unchanged. Only root may change uid; a non-root
+// owner may keep the existing gid or change it to one of its own groups (egid or supplementary).
+// Passing a uid or gid other than -1 clears S_ISUID and S_ISGID on non-symlinks, matching XNU.
+// The target is pinned with O_PATH and mutated through /proc/self/fd/N under AttrHold so
+// concurrent path replacement, descriptor reuse, or chmod cannot lose updates or retarget writes.
+int chown_fd_or_path(const char* hp, int fd, uint32_t uid, uint32_t gid, bool follow,
+                     bool as_dir = false) {
+  const bool by_fd = hp == nullptr;
+  int held = by_fd
+                 ? hold_file(fd)
+                 : open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) |
+                                (as_dir ? O_DIRECTORY : 0));
+  if (held < 0) return by_fd ? d::EBADF_ : d::err(errno);
+  char proc_path[32];
+  path::format_proc_self_fd(proc_path, sizeof proc_path, held);
   struct stat st;
-  if (fstat(fd, &st) != 0) return d::err(errno);
+  if (fstat(held, &st) != 0) {
+    int e = d::err(errno);
+    close(held);
+    return e;
+  }
+  int err_own = 0;
+  {
+    AttrHold attr_hold(st);
+    if (fstat(held, &st) != 0) {
+      err_own = d::err(errno);
+    } else {
+      const bool is_link = S_ISLNK(st.st_mode);
+      d::apply_guest_mode(st, proc_path, -1, !is_link);
+      const proc::Cred& cr = proc::cred();
+      if (cr.euid != 0 &&
+          (st.st_uid != cr.euid || (uid != 0xffffffffu && uid != st.st_uid) ||
+           (gid != 0xffffffffu && gid != st.st_gid && !proc::in_group(cr, gid, cr.egid)))) {
+        err_own = d::EPERM_;
+      } else if (d::is_read_only_fd(held)) {
+        err_own = d::EROFS_;
+      } else if (!is_link) {
+        err_own = d::set_owner(proc_path, -1, uid == 0xffffffffu ? st.st_uid : uid,
+                               gid == 0xffffffffu ? st.st_gid : gid, true);
+        if (!err_own && (uid != 0xffffffffu || gid != 0xffffffffu) &&
+            (st.st_mode & (S_ISUID | S_ISGID))) {
+          err_own = d::set_guest_mode(
+              proc_path, -1,
+              st.st_mode & 07777u & ~static_cast<uint32_t>(S_ISUID | S_ISGID), true);
+        }
+      }
+    }
+  }
+  close(held);
+  return err_own;
+}
+
+// chmod/fchmod/fchmodat/chmod_extended mode writer coordinated with chown via AttrHold.
+// Keeps d::set_guest_mode lock-free so callers already holding AttrHold (do_setattrlist) do not
+// acquire the stripe recursively.
+int chmod_fd_or_path(const char* hp, int fd, uint32_t mode, bool follow, bool as_dir = false) {
+  const bool by_fd = hp == nullptr;
+  int held = by_fd
+                 ? hold_file(fd)
+                 : open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) |
+                                (as_dir ? O_DIRECTORY : 0));
+  if (held < 0) return by_fd ? d::EBADF_ : d::err(errno);
+  if (d::is_read_only_fd(held)) {
+    close(held);
+    return d::EROFS_;
+  }
+  struct stat st;
+  if (fstat(held, &st) != 0) {
+    int e = d::err(errno);
+    close(held);
+    return e;
+  }
+  char proc_path[32];
+  if (!S_ISLNK(st.st_mode)) path::format_proc_self_fd(proc_path, sizeof proc_path, held);
+  int r;
+  {
+    AttrHold attr_hold(st);
+    r = S_ISLNK(st.st_mode) ? d::set_guest_mode(nullptr, held, mode, false)
+                            : d::set_guest_mode(proc_path, -1, mode, true);
+  }
+  close(held);
+  return r;
+}
+
+// fchmod_extended(fd, uid, gid, mode, xsecurity): the owner, the mode and the ACL of a
+// descriptor in one call, as chmod_extended() does for a path. An id of -1 or of kAuthIdNone
+// (libSystem's "no id"), or a mode of -1, leaves it alone, and so does an `acl` of null (a
+// length of 0 removes the ACL). The ACL is the owner's and root's to change, and not while the
+// file may not change. The file is read, authorized and changed as in do_setattrlist: through
+// the name of `held`, which no other thread may close. 0 or a Darwin errno.
+int fchmod_extended(int held, uint32_t uid, uint32_t gid, int32_t mode, const void* acl, size_t acl_len) {
+  if (uid == proc::kAuthIdNone) uid = 0xffffffffu;
+  if (gid == proc::kAuthIdNone) gid = 0xffffffffu;
+  struct stat st;
+  if (fstat(held, &st) != 0) return d::err(errno);
   // Nothing asked for: no attribute is set and none is authorized, so this succeeds for
   // anyone with the descriptor.
-  if (uid == 0xffffffffu && gid == 0xffffffffu && mode == -1) return 0;
-  d::apply_guest_mode(st, nullptr, fd);
+  if (uid == 0xffffffffu && gid == 0xffffffffu && mode == -1 && !acl) return 0;
+  if (d::is_read_only_fd(held)) return d::EROFS_;
+  char file[32];
+  path::format_proc_self_fd(file, sizeof file, held);
+  AttrHold attr_hold(st);
+  d::apply_guest_mode(st, file, -1);
   const proc::Cred& cr = proc::cred();
   // As fchown()'s and setattrlist's: the owner is the superuser's to move, and the group is
   // the owner's to move, to one of its own.
@@ -2933,12 +3151,45 @@ int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode) {
   if (gid != 0xffffffffu && gid != st.st_gid && cr.euid != 0 &&
       (st.st_uid != cr.euid || gid != cr.egid))
     return d::EPERM_;
-  int r = 0;
-  if (uid != 0xffffffffu || gid != 0xffffffffu)
-    r = d::set_owner(nullptr, fd, uid == 0xffffffffu ? st.st_uid : uid,
+  if (acl && ((cr.euid != 0 && st.st_uid != cr.euid) || (d::get_guest_flags(file, -1) & kNoChange)))
+    return d::EPERM_;
+  int r = acl ? d::set_guest_acl(file, -1, true, acl, acl_len) : 0;
+  if (!r && (uid != 0xffffffffu || gid != 0xffffffffu))
+    r = d::set_owner(file, -1, uid == 0xffffffffu ? st.st_uid : uid,
                      gid == 0xffffffffu ? st.st_gid : gid);
-  if (!r && mode != -1) r = d::set_guest_mode(nullptr, fd, static_cast<uint32_t>(mode));
+  if (!r && mode != -1) r = d::set_guest_mode(file, -1, static_cast<uint32_t>(mode));
   return r;
+}
+
+// [f]chmod_extended(path or fd, uid, gid, mode, xsecurity): by path the ids are ignored. A
+// function of its own for the ACL on its stack.
+__attribute__((noinline)) static int chmod_extended_call(bool by_fd, const uint64_t* a) {
+  constexpr uint64_t kRemoveAcl = 1;  // _FILESEC_REMOVE_ACL
+  uint8_t acl[d::kAclMaxSize];
+  size_t acl_len = 0;
+  int e;
+  if (a[4] != kRemoveAcl && (e = copy_in_filesec(a[4], acl, sizeof acl, &acl_len))) return e;
+  const uint8_t* const new_acl = a[4] ? acl : nullptr;
+  // The file itself, held from here to the last change (fchmod_extended).
+  int held;
+  if (by_fd) {
+    held = hold_file(static_cast<int>(a[0]));
+    if (held < 0) return d::EBADF_;
+  } else {
+    char gpath[kDarwinPathMax], hp[path::kMax];
+    if ((e = copy_in_path(a[0], gpath)) || (e = at_path(d::AT_FDCWD_, gpath, true, hp))) return e;
+    if (sandbox::host_path_denied(hp, true)) return d::EPERM_;
+    if (d::is_read_only_host_path(hp)) return d::EROFS_;
+    held = open(hp, O_PATH | O_CLOEXEC | (path::names_directory(gpath) ? O_DIRECTORY : 0));
+    if (held < 0) return d::err(errno);
+  }
+  e = sandbox::fd_denied(held, true)
+          ? d::EPERM_
+          : fchmod_extended(held, by_fd ? static_cast<uint32_t>(a[1]) : proc::kAuthIdNone,
+                            by_fd ? static_cast<uint32_t>(a[2]) : proc::kAuthIdNone,
+                            static_cast<int32_t>(a[3]), new_acl, acl_len);
+  close(held);
+  return e;
 }
 
 namespace {
@@ -3037,7 +3288,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
       } else {
         if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
-        path::resolve(gpath, true, hp);
+        path::resolve_real(gpath, true, hp);
       }
       Mount m = mount_of(gpath);
       if (strcmp(m.on, "/") == 0 && d::is_macos_sealed_guest_path(gpath))
@@ -3103,7 +3354,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint32_t fl = static_cast<uint32_t>(a[byfd ? 3 : 4]);
       if (byfd) {
         char g[path::kMax];
-        if ((e = fd_guest_path(static_cast<int>(a[0]), g)) || (e = path::resolve(g, true, hp))) { *out = Sys::fail(e); return true; }
+        if ((e = fd_guest_path(static_cast<int>(a[0]), g)) || (e = path::resolve_real(g, true, hp))) { *out = Sys::fail(e); return true; }
       } else if ((e = at(static_cast<int64_t>(a[0]), a[1], !(fl & 1), hp))) {
         *out = Sys::fail(e);
         return true;
@@ -3254,14 +3505,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       return true;
     }
-    case B_chmod_extended: {
-      // (path, uid, gid, mode, xsecurity): -1 leaves an id or the mode alone; ACLs are
-      // not kept.
-      if ((e = at(d::AT_FDCWD_, a[0], true, hp))) { *out = Sys::fail(e); return true; }
-      if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-      if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      int r = 0;
-      if (static_cast<int32_t>(a[3]) != -1) r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]));
+    case B_chmod_extended: case B_fchmod_extended: {
+      const int r = chmod_extended_call(n == B_fchmod_extended, a);
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
@@ -3282,27 +3527,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       struct stat dst;
       if (as_dir && stat(hp, &dst) == 0 && !S_ISDIR(dst.st_mode)) { *out = Sys::fail(d::ENOTDIR_); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-      int r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[isat ? 2 : 1]), follow);
+      int r = chmod_fd_or_path(hp, -1, static_cast<uint32_t>(a[isat ? 2 : 1]), follow, as_dir);
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
     case B_fchmod: {
       if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
-      int r = d::set_guest_mode(nullptr, static_cast<int>(a[0]), static_cast<uint32_t>(a[1]));
-      *out = r ? Sys::fail(r) : Sys::ok();
-      return true;
-    }
-    case B_fchmod_extended: {
-      // (fd, uid, gid, mode, xsecurity): chmod_extended() on a descriptor.
-      if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
-      int r = fchmod_extended(static_cast<int>(a[0]), static_cast<uint32_t>(a[1]),
-                              static_cast<uint32_t>(a[2]), static_cast<int32_t>(a[3]));
+      int r = chmod_fd_or_path(nullptr, static_cast<int>(a[0]), static_cast<uint32_t>(a[1]), true);
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
     case B_chown: case B_lchown: case B_fchown: case B_fchownat: {
       // (path|fd, uid, gid) / fchownat(dirfd, path, uid, gid, flag); -1 keeps a value
-      struct stat st;
       if (n == B_fchownat && (static_cast<uint32_t>(a[4]) & ~d::AT_ATTR_FLAGS_)) { *out = Sys::fail(d::EINVAL_); return true; }
       const bool no_links = n == B_fchownat && (a[4] & d::AT_SYMLINK_NOFOLLOW_ANY_);
       int fd = n == B_fchown ? static_cast<int>(a[0]) : -1;
@@ -3324,17 +3560,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      int r = fd >= 0 ? fstat(fd, &st) : follow ? stat(hp, &st) : lstat(hp, &st);
-      if (r != 0) { *out = Sys::fail(d::err(errno)); return true; }
-      d::apply_guest_mode(st, fd >= 0 ? nullptr : hp, fd, follow);
       int k = n == B_fchownat ? 2 : 1;
       uint32_t uid = static_cast<uint32_t>(a[k]), gid = static_cast<uint32_t>(a[k + 1]);
-      if (proc::cred().euid != 0 && ((uid != 0xffffffffu && uid != st.st_uid) || st.st_uid != proc::cred().euid)) {
-        *out = Sys::fail(d::EPERM_);
-        return true;
-      }
-      int err_own = d::set_owner(fd >= 0 ? nullptr : hp, fd, uid == 0xffffffffu ? st.st_uid : uid,
-                                 gid == 0xffffffffu ? st.st_gid : gid, follow);
+      int err_own = chown_fd_or_path(fd >= 0 ? nullptr : hp, fd, uid, gid, follow, as_dir);
       *out = err_own ? Sys::fail(err_own) : Sys::ok();
       return true;
     }
@@ -3462,6 +3690,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_sync: *out = Sys::ok(); return true;
+    case B_chroot: {
+      // XNU chroot(2): only the super-user may move the root, and the name must be a
+      // directory once links are followed (ENOTDIR).
+      if (proc::cred().euid != 0) { *out = Sys::fail(d::EPERM_); return true; }
+      if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, true, hp))) { *out = Sys::fail(e); return true; }
+      if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
+      e = path::chroot(gpath);
+      if (!e) proc::set_root();
+      *out = e ? Sys::fail(e) : Sys::ok();
+      return true;
+    }
     case B_chdir:
       if ((e = copy_in_path(a[0], gpath)) || (e = path::resolve(gpath, true, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
@@ -3731,7 +3970,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_getattrlist: case B_getattrlistat: case B_fgetattrlist: {
       if (n == B_fgetattrlist) {
         if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
-        path::resolve(gpath, true, hp);
+        path::resolve_real(gpath, true, hp);
         *out = do_getattrlist(hp, gpath, a[1], a[2], a[3], a[4], static_cast<int>(a[0]));
         return true;
       }
@@ -3739,16 +3978,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint64_t opts = isat ? a[5] : a[4];
       char raw[kDarwinPathMax];
       if ((e = copy_in_path(a[isat ? 1 : 0], raw))) { *out = Sys::fail(e); return true; }
-      size_t len = strlen(raw);
-      // A path that ends in a slash names a directory: a link there must be followed (and
-      // fails with ELOOP under "/.nofollow/" or FSOPT_NOFOLLOW_ANY).
-      const bool dir_only = len > 0 && raw[len - 1] == '/';
-      const bool follow = dir_only || !(opts & (kFsoptNoFollow | kFsoptNoFollowAny));
-      const bool no_links = (opts & kFsoptNoFollowAny) != 0;
-      if ((e = at_path(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, raw, follow, hp,
-                       gpath, no_links))) { *out = Sys::fail(e); return true; }
+      AttrLookup lookup;
+      if ((e = lookup.resolve(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, raw, opts, hp, gpath))) {
+        *out = Sys::fail(e);
+        return true;
+      }
       if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
-      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, dir_only);
+      *out = do_getattrlist(hp, gpath, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts, -1, &lookup);
       return true;
     }
     case B_setattrlist: case B_setattrlistat: case B_fsetattrlist: {
@@ -3868,7 +4104,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       const bool sealed = dir_host[0] != 0;
-      if (!sealed && (e = path::resolve(dir_guest, true, dir_host))) { *out = Sys::fail(e); return true; }
+      if (!sealed && (e = path::resolve_real(dir_guest, true, dir_host))) { *out = Sys::fail(e); return true; }
       char ch[path::kMax], cg[path::kMax];
       BulkDirectory bulk{al, sealed ? dir_host : nullptr};
       const size_t hlen = strlen(dir_host);
@@ -3904,10 +4140,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;
           alignas(8) uint8_t rec[8192];
-          Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
+          const char* entry_host = ch;
+          // A firmlink of the Data volume is the folder it names (path::resolve).
+          const char* entry_guest = cg;
+          char vh[path::kMax], vg[path::kMax];
+          if (de->d_type == DT_LNK && path::is_data_firmlink(cg) && path::resolve(cg, false, vh, vg) == 0) {
+            entry_host = vh;
+            entry_guest = vg;
+          }
+          Sys r = do_getattrlist(entry_host, entry_guest, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
                                  kFsoptNoFollow | kFsoptCmnExtended |
                                      (a[4] & (0x8 /*FSOPT_PACK_INVAL_ATTRS*/ | kFsoptReturnRealDev)),
-                                 -1, false, &bulk);
+                                 -1, nullptr, &bulk);
           if (r.err) {
             // A failed document lookup must not silently hide a Mac file.
             // Return completed records first, then retry from this entry.
@@ -4331,11 +4575,9 @@ bool apfs_fsctl(int fd, uint64_t path_addr, uint32_t req, uint64_t data, uint64_
 
 Sys getattrlist_path(const char* guest_path, uint64_t alist, uint64_t buf, size_t size, uint64_t options) {
   char hp[path::kMax], gpath[path::kMax];
-  const bool no_links = (options & kFsoptNoFollowAny) != 0;
-  const bool dir_only = guest_path[0] && guest_path[strlen(guest_path) - 1] == '/';
-  const bool follow = dir_only || !(options & (kFsoptNoFollow | kFsoptNoFollowAny));
-  if (int e = path::resolve(guest_path, follow, hp, gpath, nullptr, no_links)) return Sys::fail(e);
-  return do_getattrlist(hp, gpath, alist, buf, size, options, -1, dir_only);
+  AttrLookup lookup;
+  if (int e = lookup.resolve(d::AT_FDCWD_, guest_path, options, hp, gpath)) return Sys::fail(e);
+  return do_getattrlist(hp, gpath, alist, buf, size, options, -1, &lookup);
 }
 
 Sys fsetattrlist_fd(int fd, uint64_t alist, uint64_t buf, size_t size, uint64_t options) {

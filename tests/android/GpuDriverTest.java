@@ -471,6 +471,12 @@ public class GpuDriverTest {
                 Arrays.asList("--system-env", "CA_VIBRANT_CLAMP_LIMIT=1")) >= 0;
         if (clamped != expected)
             throw new AssertionError("vibrancy clamp for " + device + "/" + attempt.probe);
+        boolean edrPinned = java.util.Collections.indexOfSubList(options,
+                Arrays.asList("--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0")) >= 0;
+        boolean compOff = java.util.Collections.indexOfSubList(options,
+                Arrays.asList("--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1")) >= 0;
+        if (edrPinned != device.ios() || compOff != device.ios())
+            throw new AssertionError("SDR HDR env for " + device + "/" + attempt.probe);
     }
 
     private static void checkHostIsolation(File log) throws Exception {
@@ -539,6 +545,51 @@ public class GpuDriverTest {
             throw new AssertionError("6 GB PanVK caps Auto refresh to 60 Hz via RAM threshold");
         if (!Gpu.capsAutoRefreshTo60(panvkSmall, ram16g))
             throw new AssertionError("small-floor PanVK caps Auto refresh to 60 Hz");
+        // Mid/low-tier CPU or <= 720p panel caps Auto refresh to 60 Hz on iPhone even on >= 8 GB RAM,
+        // but non-phone guests (e.g. Mac/Apple TV on an external 120 Hz display) are not capped by
+        // the phone's internal panel or phone CPU tier.
+        if (!Gpu.capsAutoRefreshTo60(systemFull, ram8g, 1080, true))
+            throw new AssertionError("8 GB mid/low CPU caps Auto refresh to 60 Hz");
+        if (!Gpu.capsAutoRefreshTo60(systemFull, ram8g, 720, false))
+            throw new AssertionError("720p panel caps Auto refresh to 60 Hz");
+        if (Gpu.capsAutoRefreshTo60(systemFull, ram8g, 1080, false))
+            throw new AssertionError("8 GB 1080p flagship keeps high refresh");
+        if (Gpu.capsAutoRefreshTo60(Device.MAC, systemFull, ram8g, 720, true))
+            throw new AssertionError("Mac external display must not be capped by internal 720p panel");
+        if (Gpu.capsAutoRefreshTo60(Device.TV, systemFull, ram8g, 720, true))
+            throw new AssertionError("Apple TV external display must not be capped by internal 720p panel");
+        if (!Gpu.capsAutoRefreshTo60(Device.MAC, systemSmall, ram16g, 1440, false))
+            throw new AssertionError("small-floor GPU still caps Mac Auto refresh");
+        if (!Gpu.capsAutoRefreshTo60(Device.MAC, systemFull, ram6g, 1440, false))
+            throw new AssertionError("<= 6.5 GiB RAM still caps Mac Auto refresh");
+        // Remembered small-floor check accepts both "small" and "adapt" (which also runs small=true).
+        String stamp = "install fingerprint AUTO";
+        if (!Gpu.isRememberedSmallFloor(Arrays.asList("system", stamp, "small"), stamp))
+            throw new AssertionError("matching small-floor record detected");
+        if (!Gpu.isRememberedSmallFloor(Arrays.asList("system", stamp, "adapt"), stamp))
+            throw new AssertionError("matching adapter record is also small-floor");
+        if (Gpu.isRememberedSmallFloor(Arrays.asList("system", "stale stamp", "small"), stamp))
+            throw new AssertionError("stale stamp must not match");
+        if (Gpu.isRememberedSmallFloor(Arrays.asList("panvk", stamp), stamp))
+            throw new AssertionError("full-floor record is not small-floor");
+        // Actual small-floor / adapter fallback switches Auto-quality boots to lighter (2x)
+        // even with no prior remembered record (including stock 1170x2532 where display == null).
+        Gpu.Attempt systemAdapt = new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        Gpu.Attempt servicesOnly = new Gpu.Attempt(Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
+        PhoneDisplay full3x = new PhoneDisplay(360, 3, false, 1080, 2400);
+        PhoneDisplay light2x = new PhoneDisplay(390, 2, false, 1080, 2400);
+        if (Gpu.displayForAttempt(systemFull, full3x, light2x, true) != full3x)
+            throw new AssertionError("full attempt keeps 3x under Auto");
+        if (Gpu.displayForAttempt(systemSmall, full3x, light2x, true) != light2x)
+            throw new AssertionError("small-floor fallback uses 2x under Auto");
+        if (Gpu.displayForAttempt(systemAdapt, full3x, light2x, true) != light2x)
+            throw new AssertionError("adapter fallback uses 2x under Auto");
+        if (Gpu.displayForAttempt(systemSmall, null, light2x, true) != light2x)
+            throw new AssertionError("small-floor fallback overrides stock null display under Auto");
+        if (Gpu.displayForAttempt(systemSmall, full3x, light2x, false) != full3x)
+            throw new AssertionError("explicit 3x or --phone-display override stays 3x on small-floor");
+        if (Gpu.displayForAttempt(servicesOnly, full3x, light2x, false) != light2x)
+            throw new AssertionError("CPU rendering always uses lighter 2x");
     }
 
     public static void main(String[] args) throws Exception {
@@ -623,6 +674,18 @@ public class GpuDriverTest {
                 throw new AssertionError("watch does not read identity panel");
             if (Gpu.needsIdentityPanel(Device.MAC, null))
                 throw new AssertionError("mac does not read identity panel");
+            if (Gpu.RefreshMode.resolve(null, false, Device.TV, false) != Gpu.RefreshMode.HZ60)
+                throw new AssertionError("tvOS internal unset refresh mode must default to 60 Hz");
+            if (Gpu.RefreshMode.resolve("AUTO", false, Device.TV, false) != Gpu.RefreshMode.AUTO)
+                throw new AssertionError("tvOS explicit AUTO refresh mode must be preserved");
+            if (Gpu.RefreshMode.resolve("HZ30", false, Device.TV, false) != Gpu.RefreshMode.HZ30)
+                throw new AssertionError("tvOS explicit HZ30 refresh mode must be preserved");
+            if (Gpu.RefreshMode.resolve(null, false, Device.TV, true) != Gpu.RefreshMode.AUTO)
+                throw new AssertionError("tvOS external unset refresh mode must stay AUTO");
+            if (Gpu.RefreshMode.resolve(null, false, Device.PHONE, false) != Gpu.RefreshMode.AUTO)
+                throw new AssertionError("iPhone unset refresh mode must stay AUTO");
+            if (Gpu.RefreshMode.resolve(null, true, Device.PHONE, false) != Gpu.RefreshMode.HZ60)
+                throw new AssertionError("legacy cap-60hz must resolve to 60 Hz");
             File argsFile = new File(home, "gpu-host.args");
             try {
                 Files.write(argsFile.toPath(), Arrays.asList(""));
