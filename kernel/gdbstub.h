@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <optional>
 
 namespace idroid {
@@ -46,6 +47,8 @@ inline bool pending_or_active() {
 // Called from jit.cpp: thread registration, code fetch, breakpoints, safepoints, exceptions.
 void register_thread(ThreadState* st);
 void unregister_thread(ThreadState* st);
+// Every guest thread, with the list held: none goes meanwhile.
+void for_each_thread(const std::function<void(ThreadState*)>& f);
 std::optional<uint32_t> read_code(uint64_t a);
 void set_step_skip(uint64_t pc);
 void on_breakpoint(ThreadState* st, uint64_t addr);

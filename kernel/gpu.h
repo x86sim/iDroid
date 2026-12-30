@@ -38,6 +38,8 @@ bool present();
 bool pci_ids(uint32_t* vendor_id, uint32_t* device_id);
 // A recorded accelerator can be enumerated but cannot execute Metal blits.
 bool has_host();
+// Whether the host was there and ended. Not known (false) of one outside this PID namespace, whose pid reads as 0.
+bool host_ended();
 // The immutable boot-time liveness descriptor, inherited by guest forks.
 bool is_host_pidfd(int fd);
 // Any long-lived GPU-internal descriptor (host pidfd or cached surface RAM fd).

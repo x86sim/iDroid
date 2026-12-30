@@ -677,7 +677,7 @@ bool published(const Node& n) {
   if (!n.planes) return false;
   // The registry outlives gpu-host. A restarted cameracaptured would otherwise
   // match the bridge again and abort building its Metal preview graph (#4886).
-  if (n.cls == "AppleCamera" && n.name == "iDroidCamera" && !gpu::has_host()) return false;
+  if (n.cls == "AppleCamera" && n.name == "iDroidCamera" && gpu::host_ended()) return false;
   if (!n.hotplug()) return true;
   shm::Hold hold(g_inputs->lock);
   return g_inputs->device(n).flags & 1;

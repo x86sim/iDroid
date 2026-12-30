@@ -134,6 +134,34 @@ static void renderPreview(id sink, SEL selector, CMSampleBufferRef sample, id in
   if (copy) CFRelease(copy);
 }
 
+// The camera graph's nodes agree on pixel formats, and on an iPhone's chip they prefer its compressed ones ('|8f0' for
+// '420f'; also '&', '-' and '/'), which only that chip's blocks read and write. The scaler here does not: an app's
+// upright preview, turned a quarter by it, lost every frame (VTPixelRotationSession, -12914). So each node names
+// the plain format instead.
+static NSArray *plainFormats(NSArray *formats) {
+  // (by their last three letters: 8f0, 8v0, xf0, xv0, 8f2, 8v2, xf2, xv2, BGA)
+  static const struct { OSType compressed, plain; } known[] = {
+    {0x386630, '420f'}, {0x387630, '420v'}, {0x786630, 'xf20'}, {0x787630, 'x420'}, {0x386632, '422f'},
+    {0x387632, '422v'}, {0x786632, 'xf22'}, {0x787632, 'x422'}, {0x424741, 'BGRA'}};
+  NSMutableArray *plain = [NSMutableArray array];
+  for (NSNumber *format in formats) {
+    OSType f = [format unsignedIntValue];
+    if (f >> 24 && strchr("&-|/", (int)(f >> 24)))
+      for (size_t i = 0; i < sizeof known / sizeof *known; i++)
+        if ((f & 0xffffff) == known[i].compressed) f = known[i].plain;
+    if (![plain containsObject:@(f)]) [plain addObject:@(f)];
+  }
+  return plain;
+}
+
+static void (*setSupported)(id, SEL, NSArray *), (*setPreferred)(id, SEL, NSArray *);
+static void setPlainSupported(id self, SEL selector, NSArray *formats) {
+  setSupported(self, selector, formats ? plainFormats(formats) : nil);
+}
+static void setPlainPreferred(id self, SEL selector, NSArray *formats) {
+  setPreferred(self, selector, formats ? plainFormats(formats) : nil);
+}
+
 // Primary preview, thumbnails and capture outputs share upstream buffers. Convert
 // at the image queue boundary so the compositor can keep its normal wallpaper path.
 // Every image queue sink is converted, not only the stock Camera's preview layer
@@ -144,4 +172,11 @@ __attribute__((constructor)) static void installPreviewConversion(void) {
   Method render = class_getInstanceMethod(sink, NSSelectorFromString(@"renderSampleBuffer:forInput:"));
   if (render)
     renderSample = (void *)method_setImplementation(render, (IMP)renderPreview);
+  Class requirements = NSClassFromString(@"BWVideoFormatRequirements");
+  Method supported = class_getInstanceMethod(requirements, NSSelectorFromString(@"setSupportedPixelFormats:"));
+  Method preferred = class_getInstanceMethod(requirements, NSSelectorFromString(@"setPreferredPixelFormats:"));
+  if (supported)
+    setSupported = (void *)method_setImplementation(supported, (IMP)setPlainSupported);
+  if (preferred)
+    setPreferred = (void *)method_setImplementation(preferred, (IMP)setPlainPreferred);
 }
