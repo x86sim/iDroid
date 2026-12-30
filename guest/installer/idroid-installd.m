@@ -514,6 +514,20 @@ static NSMutableDictionary* legacyDictionary(NSString* type, NSString* cls, NSSt
   return d;
 }
 
+// The other half of an app for iPhone and Watch: of an iPhone app the Watch app in it (Watch/*.app), of a Watch app the
+// iPhone app it names. installd finds it at the install; appconduitd and WatchConnectivity know the pair by it alone.
+static NSArray* counterparts(NSString* path, NSDictionary* info) {
+  NSMutableArray* ids = [NSMutableArray new];
+  if ([info[@"WKCompanionAppBundleIdentifier"] isKindOfClass:NSString.class]) [ids addObject:info[@"WKCompanionAppBundleIdentifier"]];
+  NSString* watch = [path stringByAppendingPathComponent:@"Watch"];
+  for (NSString* name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:watch error:nil]) {
+    if (![name.pathExtension isEqualToString:@"app"]) continue;
+    NSDictionary* w = installDictionary([[watch stringByAppendingPathComponent:name] stringByAppendingPathComponent:@"Info.plist"]);
+    if ([w isKindOfClass:NSDictionary.class] && [w[@"CFBundleIdentifier"] isKindOfClass:NSString.class]) [ids addObject:w[@"CFBundleIdentifier"]];
+  }
+  return ids;
+}
+
 // The app at `path` (in its bundle container) registered alone, as installd registers an install: its dictionary and
 // one for each of its plug-ins (PlugIns/*.appex: ApplicationType PluginKitPlugin, their own data containers,
 // PluginOwnerBundleID the app) through LSInstallInfo. Needs the entitlement
@@ -526,6 +540,11 @@ static BOOL registerOne(NSString* ident, NSString* path, NSDictionary* info) {
   if (!d) return NO;
   d[@"BundleContainer"] = path.stringByDeletingLastPathComponent;
   d[@"IsDeletable"] = @YES;
+  NSArray* pair = counterparts(path, info);
+  if (pair.count) {
+    d[@"LSCounterpartIdentifiers"] = pair;
+    d[@"IsEligibleForWatchAppInstall"] = @YES;  // (else a paired iPhone has its Watch app removed at their next full sync)
+  }
   NSMutableArray* all = [NSMutableArray arrayWithObject:d];
   NSString* plugIns = [path stringByAppendingPathComponent:@"PlugIns"];
   for (NSString* name in [fm contentsOfDirectoryAtPath:plugIns error:nil]) {
