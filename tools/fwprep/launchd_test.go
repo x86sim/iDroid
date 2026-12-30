@@ -5721,11 +5721,17 @@ func TestMacLaunchdPruneDisablesMdwrite(t *testing.T) {
 	})
 }
 
-// A Watch has iDroid's installer and network service where someone built them for it, and no job without them
-func TestWatchOwnJobs(t *testing.T) {
+// A Watch and a Vision Pro have iDroid's installer and network service where someone built them for them, and no job without them
+func TestWatchAndVisionOwnJobs(t *testing.T) {
+	for _, product := range []string{"Watch OS", "xrOS"} {
+		t.Run(product, func(t *testing.T) { ownJobsWhereBuilt(t, product) })
+	}
+}
+
+func ownJobsWhereBuilt(t *testing.T, product string) {
 	root := t.TempDir()
 	for path, v := range map[string]map[string]any{
-		"System/Library/CoreServices/SystemVersion.plist": {"ProductName": "Watch OS"},
+		"System/Library/CoreServices/SystemVersion.plist": {"ProductName": product},
 		"System/Library/xpc/launchd.plist": {"LaunchDaemons": map[string]any{
 			mdnsJobKey: map[string]any{"Label": "com.apple.mDNSResponder.reloaded", "MachServices": map[string]any{"com.apple.dnssd.service": true}}}},
 	} {
