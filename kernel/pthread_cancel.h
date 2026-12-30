@@ -9,6 +9,9 @@
 #include <cerrno>
 #include <cstdint>
 #include <sched.h>
+#include <sys/syscall.h>
+
+#include <ctime>
 
 namespace idroid::pthread_cancel {
 
@@ -188,6 +191,9 @@ inline bool use_cancel_syscall() {
   return __builtin_expect(t_active_cancel_flags != nullptr && g_cancel_syscall != nullptr, 0);
 }
 
+// How long a futex's timeout is on the host while the phone's clock has another speed (slow_clock.h)
+inline const timespec* (*g_host_timeout)(const timespec*, timespec*) = nullptr;
+
 // Issues a raw Linux syscall via entry.S idroid_cancel_syscall with zero lost-wakeup
 // window before `svc #0`. Translates Linux -errno returns into -1 + errno like libc.
 // `num` must be a call Android's app seccomp filter allows, which is what bionic itself
@@ -196,6 +202,8 @@ inline bool use_cancel_syscall() {
 // there do not catch it.
 inline long raw_or_cancel(long num, long a0 = 0, long a1 = 0, long a2 = 0,
                           long a3 = 0, long a4 = 0, long a5 = 0) {
+  timespec host;
+  if (g_host_timeout && num == SYS_futex) a3 = reinterpret_cast<long>(g_host_timeout(reinterpret_cast<const timespec*>(a3), &host));
   const long r = g_cancel_syscall(t_active_cancel_flags, num, a0, a1, a2, a3, a4, a5);
   if (r < 0 && r > -4096) {
     errno = static_cast<int>(-r);

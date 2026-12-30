@@ -39,6 +39,7 @@ endif()
 
 add_executable(ikernel
   kernel/main.cpp
+  kernel/slow_clock.cpp
   ${IDROID_BACKEND}
   kernel/log.cpp
   kernel/darwin.cpp
@@ -99,6 +100,10 @@ add_executable(ikernel
 )
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
+# The phone's clock (kernel/slow_clock.h): every clock read and timed wait of ikernel's
+foreach(call clock_gettime gettimeofday time setitimer nanosleep usleep ppoll poll pthread_cond_timedwait pthread_cond_clockwait syscall)
+  target_link_options(ikernel PRIVATE -Wl,--wrap=${call})
+endforeach()
 if(IDROID_JIT)
   target_link_libraries(ikernel PRIVATE dynarmic)
   # LDXP/STXP and CASP: 16-byte compare-and-swap (cmpxchg16b).
