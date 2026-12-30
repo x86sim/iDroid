@@ -1468,7 +1468,7 @@ extern "C" void idroid_signal_entry(int sig, siginfo_t* si, void* ctx) {
   // current while it runs translated code); the safepoint after the run delivers it.
   guest_ucontext_t outside;
   memset(&outside.uc_mcontext, 0, offsetof(idroid::guest_mcontext_t, __reserved));
-  idroid_signal_dispatch(sig, si, &outside);
+  idroid_signal_dispatch(sig, si, &outside, 0);
   if (c && c->in_run) c->jit->HaltExecution(idroid::jit::kHaltAsync);
   errno = saved_errno;
 }

@@ -1174,7 +1174,8 @@ const registryVersion = "21\n"
 const watchRegistryVersion = "3.9\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-14\n"
+// mac-15: above our mac-14 (trackpad HIDScrollResolution) and upstream's mac-14 (partition Base/ID + iSC size), so roots either stamped rebuild
+const macRegistryVersion = "mac-15\n"
 
 // And of an iPad's tree.
 const padRegistryVersion = "pad-12\n"
