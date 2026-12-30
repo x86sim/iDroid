@@ -53,6 +53,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <CommonCrypto/CommonDigest.h>
+
 #include "adhoc_sign.h"
 #include "clipboard_restore.h"
 #import "install_transaction.h"
@@ -450,6 +452,49 @@ static BOOL binaryNeedsCloudKit(NSString* exePath, NSString* bundleDir, BOOL isA
   return needed;
 }
 
+// `path` was changed: the resource lists of the bundles it is in, up to the app's, get its new hashes. `bundle` is the one it
+// is the executable of (nil: none), whose own list does not have it, and which an outer one may name by its code directory's.
+static void relist(NSString* path, NSString* bundle, NSString* appDir) {
+  NSData* d = [NSData dataWithContentsOfFile:path];
+  if (!d || !appDir) return;
+  uint8_t h1[CC_SHA1_DIGEST_LENGTH], h2[32], code[20];
+  CC_SHA1(d.bytes, (CC_LONG)d.length, h1);
+  adhoc_sha256(d.bytes, d.length, h2);
+  NSData *sha1 = [NSData dataWithBytes:h1 length:sizeof h1], *sha256 = [NSData dataWithBytes:h2 length:sizeof h2];
+  BOOL coded = bundle && adhoc_cdhash(d.bytes, d.length, code);
+  for (NSString* up = path.stringByDeletingLastPathComponent; up.length >= appDir.length; up = up.stringByDeletingLastPathComponent) {
+    NSString* list = [up stringByAppendingPathComponent:@"_CodeSignature/CodeResources"];
+    NSMutableDictionary* seal = [up isEqual:bundle] || [list isEqual:path] ? nil : [NSMutableDictionary dictionaryWithContentsOfFile:list];
+    BOOL changed = NO;
+    for (NSString* section in @[@"files", @"files2"]) {
+      if (![seal[section] isKindOfClass:NSDictionary.class]) continue;
+      NSMutableDictionary* files = [seal[section] mutableCopy];
+      NSString* rel = [path substringFromIndex:up.length + 1];
+      id was = files[rel];
+      if ([was isKindOfClass:NSData.class]) {
+        files[rel] = sha1;
+      } else if ([was isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary* e = [was mutableCopy];
+        if (e[@"hash"]) e[@"hash"] = sha1;
+        if (e[@"hash2"]) e[@"hash2"] = sha256;
+        files[rel] = e;
+      }
+      NSString* nested = coded && bundle.length > up.length ? [bundle substringFromIndex:up.length + 1] : nil;
+      BOOL named = nested && [files[nested] isKindOfClass:NSDictionary.class] && files[nested][@"cdhash"];
+      if (named) {
+        NSMutableString* hex = [NSMutableString string];
+        for (int i = 0; i < 20; ++i) [hex appendFormat:@"%02x", code[i]];
+        files[nested] = @{@"cdhash": [NSData dataWithBytes:code length:20], @"requirement": [NSString stringWithFormat:@"cdhash H\"%@\"", hex]};
+      }
+      if (!was && !named) continue;
+      seal[section] = files;
+      changed = YES;
+    }
+    if (changed)
+      [[NSPropertyListSerialization dataWithPropertyList:seal format:NSPropertyListXMLFormat_v1_0 options:0 error:nil] writeToFile:list atomically:YES];
+  }
+}
+
 // Ad-hoc signs the Mach-O at `path` if it is unsigned, or re-signs an app/appex main
 // executable whose existing signature lacks keychain entitlements. Its signing identifier
 // is its parent bundle's CFBundleIdentifier if an Info.plist sits beside it, otherwise its
@@ -478,9 +523,20 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
     return ADHOC_SIGN_ERROR;
   sign.ents_xml = xml;
   sign.ents_der = der;
+  BOOL bundled = [exe isKindOfClass:NSString.class] && [exe isEqualToString:path.lastPathComponent];
+  NSData* plist = bundled ? [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"Info.plist"]] : nil;
+  // (its list has what is nested in it by now; the outer ones have the list)
+  NSString* list = [dir stringByAppendingPathComponent:@"_CodeSignature/CodeResources"];
+  if (bundled) relist(list, nil, appDir);
+  NSData* seal = bundled ? [NSData dataWithContentsOfFile:list] : nil;
+  sign.info_plist = plist.bytes;
+  sign.info_plist_len = plist.length;
+  sign.resources = seal.bytes;
+  sign.resources_len = seal.length;
   enum AdhocSignResult result = adhoc_sign_file_info(path.fileSystemRepresentation, &sign);
   free(xml);
   free(der);
+  if (result == ADHOC_SIGN_SIGNED) relist(path, bundled ? dir : nil, appDir);
   if (main && result == ADHOC_SIGN_SIGNED)
     NSLog(@"%@: signed with the keychain access group %s.%@%@", path.lastPathComponent, kSideloadTeam, ident,
           cloudkit ? @" and CloudKit entitlements" : @"");
@@ -514,6 +570,20 @@ static NSMutableDictionary* legacyDictionary(NSString* type, NSString* cls, NSSt
   return d;
 }
 
+// The other half of an app for iPhone and Watch: of an iPhone app the Watch app in it (Watch/*.app), of a Watch app the
+// iPhone app it names. installd finds it at the install; appconduitd and WatchConnectivity know the pair by it alone.
+static NSArray* counterparts(NSString* path, NSDictionary* info) {
+  NSMutableArray* ids = [NSMutableArray new];
+  if ([info[@"WKCompanionAppBundleIdentifier"] isKindOfClass:NSString.class]) [ids addObject:info[@"WKCompanionAppBundleIdentifier"]];
+  NSString* watch = [path stringByAppendingPathComponent:@"Watch"];
+  for (NSString* name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:watch error:nil]) {
+    if (![name.pathExtension isEqualToString:@"app"]) continue;
+    NSDictionary* w = installDictionary([[watch stringByAppendingPathComponent:name] stringByAppendingPathComponent:@"Info.plist"]);
+    if ([w isKindOfClass:NSDictionary.class] && [w[@"CFBundleIdentifier"] isKindOfClass:NSString.class]) [ids addObject:w[@"CFBundleIdentifier"]];
+  }
+  return ids;
+}
+
 // The app at `path` (in its bundle container) registered alone, as installd registers an install: its dictionary and
 // one for each of its plug-ins (PlugIns/*.appex: ApplicationType PluginKitPlugin, their own data containers,
 // PluginOwnerBundleID the app) through LSInstallInfo. Needs the entitlement
@@ -526,6 +596,11 @@ static BOOL registerOne(NSString* ident, NSString* path, NSDictionary* info) {
   if (!d) return NO;
   d[@"BundleContainer"] = path.stringByDeletingLastPathComponent;
   d[@"IsDeletable"] = @YES;
+  NSArray* pair = counterparts(path, info);
+  if (pair.count) {
+    d[@"LSCounterpartIdentifiers"] = pair;
+    d[@"IsEligibleForWatchAppInstall"] = @YES;  // (else a paired iPhone has its Watch app removed at their next full sync)
+  }
   NSMutableArray* all = [NSMutableArray arrayWithObject:d];
   NSString* plugIns = [path stringByAppendingPathComponent:@"PlugIns"];
   for (NSString* name in [fm contentsOfDirectoryAtPath:plugIns error:nil]) {
@@ -758,7 +833,11 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   BOOL allowResign = ![bundleID isEqual:@"dev.idroid.install"];
   AdhocFrameworkScan sharedFwScan = {NULL, 0, 0};
   BOOL sharedFwScanned = NO;
-  for (NSString* rel in entries) {
+  // (what is nested in a bundle before the bundle, whose signature covers it)
+  NSArray<NSString*>* inner = [entries sortedArrayUsingComparator:^NSComparisonResult(NSString* a, NSString* b) {
+    return [@(b.pathComponents.count) compare:@(a.pathComponents.count)];
+  }];
+  for (NSString* rel in inner) {
     @autoreleasepool {
       NSString* full = [app stringByAppendingPathComponent:rel];
       makeExecutable(full);

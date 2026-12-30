@@ -84,7 +84,9 @@ enum AdhocSignResult {
 #define ADHOC_CSMAGIC_EMBEDDED_ENTITLEMENTS 0xFADE7171u
 #define ADHOC_CSMAGIC_EMBEDDED_DER_ENTITLEMENTS 0xFADE7172u
 #define ADHOC_CSSLOT_CODEDIRECTORY 0u
+#define ADHOC_CSSLOT_INFO 1u
 #define ADHOC_CSSLOT_REQUIREMENTS 2u
+#define ADHOC_CSSLOT_RESOURCES 3u
 #define ADHOC_CSSLOT_ENTITLEMENTS 5u
 #define ADHOC_CSSLOT_DER_ENTITLEMENTS 7u
 #define ADHOC_CS_VERSION 0x20400u
@@ -102,6 +104,8 @@ enum AdhocSignResult {
 // identifier then defaults, the team ID and the entitlements are left out. The entitlements
 // are the payloads only (an XML plist, its DER encoding), without blob headers. Setting
 // keep_existing_signature preserves any existing LC_CODE_SIGNATURE byte-for-byte.
+// For a bundle's main executable, the bundle's Info.plist and _CodeSignature/CodeResources as
+// the files are: the signature covers them, as codesign(1)'s does (installd takes no other).
 struct AdhocSignInfo {
   const char* identifier;
   const char* team_id;
@@ -110,6 +114,10 @@ struct AdhocSignInfo {
   const uint8_t* ents_der;
   size_t ents_der_len;
   bool keep_existing_signature;
+  const uint8_t* info_plist;
+  size_t info_plist_len;
+  const uint8_t* resources;
+  size_t resources_len;
 };
 
 static inline uint32_t adhoc_le32(const uint8_t* p) {
@@ -1543,6 +1551,8 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
   // the CodeDirectory's special slots reach down to the last of them.
   bool has_ents = xml_len > 0 || der_len > 0;
   uint32_t n_special = der_len ? ADHOC_CSSLOT_DER_ENTITLEMENTS : (has_ents ? ADHOC_CSSLOT_ENTITLEMENTS : 0u);
+  uint32_t n_sealed = info && info->resources ? ADHOC_CSSLOT_RESOURCES : (info && info->info_plist ? ADHOC_CSSLOT_INFO : 0u);
+  if (n_special < n_sealed) n_special = n_sealed;
   uint32_t n_blobs = 1u + (has_ents ? 1u : 0u) + (xml_len ? 1u : 0u) + (der_len ? 1u : 0u);
   uint64_t req_size = has_ents ? ADHOC_REQUIREMENTS_SIZE : 0u;
   uint64_t xml_size = xml_len ? ADHOC_BLOB_HEADER_SIZE + xml_len : 0u;
@@ -1685,6 +1695,11 @@ static inline enum AdhocSignResult adhoc_sign_slice(const uint8_t* slice, size_t
   for (uint32_t slot = 1; slot <= n_special; ++slot) {
     if (special[slot]) adhoc_sha256(special[slot], special_len[slot], cd + cd_hash_offset - slot * ADHOC_CS_HASH_SIZE);
   }
+  // (these two are files beside the executable, not blobs in the signature)
+  if (info && info->info_plist)
+    adhoc_sha256(info->info_plist, info->info_plist_len, cd + cd_hash_offset - ADHOC_CSSLOT_INFO * ADHOC_CS_HASH_SIZE);
+  if (info && info->resources)
+    adhoc_sha256(info->resources, info->resources_len, cd + cd_hash_offset - ADHOC_CSSLOT_RESOURCES * ADHOC_CS_HASH_SIZE);
 
   // Hash each 16 KiB page of [0, dataoff).
   uint8_t* hash_dst = cd + cd_hash_offset;
@@ -1807,6 +1822,45 @@ static inline enum AdhocSignResult adhoc_sign_buffer(const uint8_t* data, size_t
 cleanup:
   for (uint32_t i = 0; i < nfat; ++i) free(slices[i].signed_buf);
   return res;
+}
+
+// The code directory hash of a signed thin or fat Mach-O (its arm64 slice): how a bundle's
+// CodeResources names the code nested in it.
+static inline bool adhoc_cdhash(const uint8_t* d, size_t len, uint8_t out[20]) {
+  if (len >= 8u && adhoc_be32(d) == ADHOC_FAT_MAGIC_BE) {
+    uint32_t n = adhoc_be32(d + 4);
+    for (uint32_t i = 0; i < n && 8u + ((uint64_t)i + 1u) * 20u <= len; ++i) {
+      const uint8_t* a = d + 8u + (size_t)i * 20u;
+      uint32_t off = adhoc_be32(a + 8), size = adhoc_be32(a + 12);
+      if (adhoc_be32(a) != ADHOC_CPU_TYPE_ARM64 || off > len || size > len - off) continue;
+      return size >= 4u && adhoc_be32(d + off) != ADHOC_FAT_MAGIC_BE && adhoc_cdhash(d + off, size, out);
+    }
+    return false;
+  }
+  if (len < 32u || adhoc_le32(d) != ADHOC_MH_MAGIC_64) return false;
+  uint64_t p = 32u;
+  for (uint32_t i = 0, n = adhoc_le32(d + 16); i < n && p + 8u <= len; ++i) {
+    uint32_t size = adhoc_le32(d + p + 4);
+    if (size < 8u || size > len - p) return false;
+    if (adhoc_le32(d + p) != ADHOC_LC_CODE_SIGNATURE || size < 16u) {
+      p += size;
+      continue;
+    }
+    uint64_t off = adhoc_le32(d + p + 8), room = adhoc_le32(d + p + 12);
+    if (off > len || room > len - off || room < 12u) return false;
+    const uint8_t* sb = d + off;
+    for (uint32_t k = 0, blobs = adhoc_be32(sb + 8); k < blobs && 12u + ((uint64_t)k + 1u) * 8u <= room; ++k) {
+      if (adhoc_be32(sb + 12u + k * 8u) != ADHOC_CSSLOT_CODEDIRECTORY) continue;
+      uint64_t at = adhoc_be32(sb + 16u + k * 8u);
+      if (at + 8u > room || adhoc_be32(sb + at + 4) > room - at) return false;
+      uint8_t h[32];
+      adhoc_sha256(sb + at, adhoc_be32(sb + at + 4), h);
+      memcpy(out, h, 20);
+      return true;
+    }
+    return false;
+  }
+  return false;
 }
 
 static inline bool adhoc_write_all(int fd, const uint8_t* buf, size_t len) {
