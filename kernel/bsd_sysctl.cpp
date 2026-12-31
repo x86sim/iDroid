@@ -29,6 +29,7 @@
 #include "panel_clients.h"
 #include "loader.h"
 #include "log.h"
+#include "motion_socket.h"
 #include "path.h"
 #include "proc.h"
 #include "sensors.h"
@@ -515,13 +516,13 @@ Sys motion_value(const uint64_t* a) {
   const int len = snprintf(addr.sun_path + 1, sizeof addr.sun_path - 1, "idroid.motion.%u", getuid());
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return Sys::fail(d::EIO_);
-  timeval timeout{0, 100000};
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
   ucred peer{};
   socklen_t size = sizeof peer;
-  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&addr), offsetof(sockaddr_un, sun_path) + 1 + len) == 0 &&
+  const int64_t deadline = motion_socket::deadline_us(100);
+  bool ok = deadline >= 0 &&
+            connect(fd, reinterpret_cast<sockaddr*>(&addr), offsetof(sockaddr_un, sun_path) + 1 + len) == 0 &&
             getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 && peer.uid == getuid() &&
-            recv(fd, sample, sizeof sample, MSG_WAITALL) == sizeof sample;
+            motion_socket::recv_all(fd, sample, sizeof sample, deadline);
   close(fd);
   if (!ok) return Sys::fail(d::EAGAIN_);
   return copy_out(a[2], sample, sizeof sample) ? Sys::ok() : Sys::fail(d::EFAULT_);
@@ -1066,6 +1067,10 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   if (!e) {
     Dyn* dv = dyn_find(nm, a[1]);
     if (a[4] && a[1] < sizeof g_dyn[0].name) {  // a write: remember it
+      if (!dv && g_ndyn == 64) {
+        ILOG(kMissing, "sysctlbyname %.*s set (table full)", static_cast<int>(a[1]), nm);
+        return Sys::ok();
+      }
       uint32_t dlen = static_cast<uint32_t>(a[5] < sizeof dv->val ? a[5] : sizeof dv->val);
       uint8_t tmp[sizeof dv->val];
       if (dlen && !copy_in(tmp, a[4], dlen)) return Sys::fail(d::EFAULT_);

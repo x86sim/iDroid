@@ -363,9 +363,11 @@ static void test_bundle_files_are_covered() {
   uint8_t *xml = nullptr, *der = nullptr;
   size_t xml_len = 0, der_len = 0;
   check(adhoc_app_entitlements("IDROIDAPPS", "com.example.app", &xml, &xml_len, &der, &der_len), "bundle: entitlements");
-  for (bool ents : {false, true}) {
+  // (the last: an app that came signed, whose entitlements the installer replaces)
+  for (int round = 0; round < 3; ++round) {
+    const bool ents = round > 0, replace = round == 2;
     struct AdhocSignInfo info = {"com.example.app", "IDROIDAPPS", ents ? xml : nullptr, ents ? xml_len : 0,
-                                 ents ? der : nullptr, ents ? der_len : 0, false,
+                                 ents ? der : nullptr, ents ? der_len : 0, false, replace,
                                  reinterpret_cast<const uint8_t*>(plist), sizeof plist - 1,
                                  reinterpret_cast<const uint8_t*>(list), sizeof list - 1};
     uint8_t* out = nullptr;
@@ -383,8 +385,10 @@ static void test_bundle_files_are_covered() {
     check(memcmp(slots - 3 * 32, want, 32) == 0, "bundle: slot 3 is CodeResources");
     adhoc_sha256(out + cd, adhoc_be32(out + cd + 4), want);
     check(adhoc_cdhash(out, len, cdhash) && memcmp(cdhash, want, 20) == 0, "bundle: code directory hash");
+    if (ents) raw.assign(out, out + len);
     free(out);
   }
+  raw = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x124);
   uint8_t none[20];
   check(!adhoc_cdhash(raw.data(), raw.size(), none), "bundle: no hash without a signature");
   free(xml);
@@ -440,7 +444,7 @@ int main() {
     uint8_t *xml = nullptr, *der = nullptr;
     size_t xml_len = 0, der_len = 0;
     AdhocPlistVal *from_xml = nullptr, *from_der = nullptr;
-    check(adhoc_app_entitlements_with_group("IDROIDAPPS", "dev.demo.widget", "group.dev.demo",
+    check(adhoc_app_entitlements_with_group("IDROIDAPPS", "dev.demo.widget", "group.dev.demo", nullptr,
                                            &xml, &xml_len, &der, &der_len) &&
               adhoc_plist_parse_xml(xml, xml_len, &from_xml) &&
               adhoc_plist_parse_der(der, der_len, &from_der) &&
@@ -1177,7 +1181,7 @@ int main() {
 
     uint8_t *xml = nullptr, *der = nullptr;
     size_t xml_len = 0, der_len = 0;
-    check(adhoc_app_entitlements_full("IDROIDAPPS", "mobile.byteplayer", nullptr, true,
+    check(adhoc_app_entitlements_full("IDROIDAPPS", "mobile.byteplayer", nullptr, nullptr, 0, true,
                                       &xml, &xml_len, &der, &der_len),
           "7: build CloudKit app entitlements");
     AdhocPlistVal *from_xml = nullptr, *from_der = nullptr;

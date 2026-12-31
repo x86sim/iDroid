@@ -52,14 +52,20 @@ func macTrackpadService(id *ids) *regNode {
 		pointer = append(pointer, element(9, button, false))
 	}
 	scroll := vArray{element(1, 0x38, true), element(0x0C, 0x238, true)}
-	return hidService(id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, vDict{
+	driver := hidService(id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, vDict{
 		{"DeviceUsagePairs", vArray{
 			vDict{{"DeviceUsagePage", vNum(1)}, {"DeviceUsage", vNum(2)}},
-			vDict{{"DeviceUsagePage", vNum(1)}, {"DeviceUsage", vNum(1)}}}},
+			vDict{{"DeviceUsagePage", vNum(1)}, {"DeviceUsage", vNum(1)}},
+			vDict{{"DeviceUsagePage", vNum(0x0d)}, {"DeviceUsage", vNum(0x05)}}}},
+		{"TrackpadEmbedded", vBool(true)},
 		{"RelativePointer", vDict{{"Elements", pointer}}},
 		{"Scroll", vDict{{"Elements", scroll}}},
 		{"SupportedHIDEventMask", vNum(1<<17 | 1<<6)}, // pointer and scroll
 		{"HIDPointerButtonCount", vU32(5)},
+		// PreferencePanesSupport matches both keys on the existing pointer
+		// service to discover a trackpad. Keep its event usages and reports.
+		{"ApplePreferenceIdentifier", vStr("com.apple.AppleMultitouchTrackpad")},
+		{"ApplePreferenceCapability", vNum(2)},
 		{"HIDPointerAccelerationType", vStr("HIDTrackpadAcceleration")},
 		{"HIDScrollAccelerationType", vStr("HIDTrackpadScrollAcceleration")},
 		// 16.16 fixed point. WindowServer takes a device over 18 for one that scrolls by points, as a
@@ -68,6 +74,33 @@ func macTrackpadService(id *ids) *regNode {
 		{"HIDPointerResolution", vU32(400 << 16)},
 		{"HIDScrollResolution", vU32(400 << 16)},
 	})
+	// Match the built-in trackpad driver while keeping the existing IOHIDEventService.
+	driver.class = "AppleMultitouchTrackpadHIDEventDriver"
+	driver.chain = cat(driver.chain, driver.class)
+	driver.props.set("IOClass", vStr(driver.class))
+	// macOS 27 System Settings enumerates AppleMultitouchDevice with
+	// MTHIDDevice=true. The child describes the surface, not a second pointer.
+	deviceID := id.take()
+	driver.children = append(driver.children, &regNode{
+		name: "AppleMultitouchDevice", class: "AppleMultitouchDevice",
+		chain: cat(base, "AppleMultitouchDevice"), planes: 1, id: deviceID,
+		props: vDict{
+			{"IOClass", vStr("AppleMultitouchDevice")},
+			{"IOUserClientClass", vStr("AppleMultitouchDeviceUserClient")},
+			{"Product", vStr("Apple Internal Trackpad")},
+			{"MTHIDDevice", vBool(true)}, {"MT Built-In", vBool(true)},
+			{"DisplayIntegrated", vBool(false)}, {"HSTouchHIDService", vBool(true)},
+			{"Transport", vStr("SPI")}, {"Multitouch ID", vNum(deviceID)},
+			{"PrimaryUsagePage", vNum(13)}, {"PrimaryUsage", vNum(5)},
+			{"DeviceUsagePairs", vArray{vDict{{"DeviceUsagePage", vNum(13)}, {"DeviceUsage", vNum(5)}}}},
+			// Built-in trackpad family and logical grid reported by macOS IORegistry.
+			{"Family ID", vNum(111)}, {"Sensor Rows", vNum(22)}, {"Sensor Columns", vNum(30)},
+			{"ReportInterval", vNum(8000)},
+			// M367FC evdev reports 3683 / 33 and 2175 / 37 mm, in hundredths of a mm.
+			{"Sensor Surface Width", vNum(11161)}, {"Sensor Surface Height", vNum(5878)},
+		},
+	})
+	return driver
 }
 
 // buildMacRegistry builds the IOKit registry for an Apple Silicon Mac firmware.
@@ -842,6 +875,9 @@ var macCoreAgents = map[string]bool{
 	"com.apple.MenuBarAgent":                               true,
 	"com.apple.controlcenter":                              true,
 	"com.apple.controlcenter.PreloginSystemBannerRenderer": true,
+	// Publish device availability at login and after HID changes so System Settings
+	// can offer its Trackpad and Mouse panes.
+	"com.apple.systemsettingsagent": true,
 	// Wi-Fi status UI; its KeepAlive PathState fires when airportd creates /private/var/run/wifi.
 	"com.apple.wifi.WiFiAgent":                 true,
 	"com.apple.notificationcenterui":           true,
@@ -1001,8 +1037,8 @@ func ensureMacHome(root string) error {
 	return nil
 }
 
-// mac-23: above our mac-22 and upstream's mac-21 (system cloudd on demand + mdwrite disabled), so roots either pruned re-prune
-const macLaunchdPruneVersion = "mac-23\n"
+// mac-24: above our mac-23 (Finder folders, services) and upstream's mac-22 (systemsettingsagent), so roots either pruned re-prune
+const macLaunchdPruneVersion = "mac-24\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
