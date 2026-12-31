@@ -53,7 +53,7 @@ index 06148e0758101d6dd4c15f05c8d196c127e1eae0..4a33f15513f5bb55e1667c33aa1fb0ac
                  uses.saw_shapes_in_buffer(self.shapes_in_buffer.borrow_mut().drain(..));
                  uses.saw_named(self.shapes_named.borrow_mut().drain(..));
 diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
-index e690510a09117fc3cc3cf3b574dd8e18bb755e6f..b63018b962f42a33f423738279c3ad8bc69e6d2c 100644
+index 6753fbb6a12cbc57a2b6d74dedd49caa1ff46601..57de0af453cf8855decc28a175001a13fbff4b8b 100644
 --- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
 @@ -3647,7 +3647,9 @@ pub(crate) struct SurfaceCaches<P: Platform> {
@@ -226,7 +226,7 @@ index e690510a09117fc3cc3cf3b574dd8e18bb755e6f..b63018b962f42a33f423738279c3ad8b
  /// The transfer queue's command buffers, committed with the caches' lock let go of: each one a
  /// copy encodes whole under the lock is owed its commit ([`SurfaceCaches::owed_commits`]), handed
  /// here in the order encoded as the lock is let go of ([`Locked`]), and committed then, in that
-@@ -11636,13 +11712,28 @@ impl<P: Platform> Caches<P> {
+@@ -11687,13 +11763,28 @@ impl<P: Platform> Caches<P> {
          self.lock().set_deferred_carries();
      }
  
@@ -256,7 +256,7 @@ index e690510a09117fc3cc3cf3b574dd8e18bb755e6f..b63018b962f42a33f423738279c3ad8b
              state.wait_open(&self.moved, &mut open, || {
                  format!("block {block:#x}'s pages wait for the command buffers that write it")
              });
-@@ -11977,6 +12068,7 @@ impl<P: Platform> Caches<P> {
+@@ -12028,6 +12119,7 @@ impl<P: Platform> Caches<P> {
              named: Vec::new(),
              over: Vec::new(),
              video,
@@ -264,7 +264,7 @@ index e690510a09117fc3cc3cf3b574dd8e18bb755e6f..b63018b962f42a33f423738279c3ad8b
              pages: Vec::new(),
          };
          let mut waits = reached;
-@@ -12117,6 +12209,7 @@ impl<P: Platform> Caches<P> {
+@@ -12168,6 +12260,7 @@ impl<P: Platform> Caches<P> {
          for (drawn, memory) in undrawn {
              drawn.unwritten(&*memory);
          }
@@ -272,7 +272,7 @@ index e690510a09117fc3cc3cf3b574dd8e18bb755e6f..b63018b962f42a33f423738279c3ad8b
          let done = commit().map(|()| signalled);
          let mut state = self.lock();
          if let Ok(Some(value)) = done {
-@@ -12135,7 +12228,7 @@ impl<P: Platform> Caches<P> {
+@@ -12186,7 +12279,7 @@ impl<P: Platform> Caches<P> {
          reserve_ahead(&mut state, device, &deferred);
          state.after_recovery(device);
          if done.is_ok() {
@@ -281,7 +281,7 @@ index e690510a09117fc3cc3cf3b574dd8e18bb755e6f..b63018b962f42a33f423738279c3ad8b
          } else {
              // Never run, so nothing waits behind it, but a copy asked meanwhile, which waits for
              // its end value: its stand-in signals past it ([`Self::signal_end`]).
-@@ -18299,6 +18392,171 @@ pub(super) mod tests {
+@@ -18350,6 +18443,171 @@ pub(super) mod tests {
          assert!(downloaded.load(Ordering::SeqCst));
      }
  
