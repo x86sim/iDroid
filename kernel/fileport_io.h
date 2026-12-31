@@ -80,9 +80,18 @@ inline ssize_t recvmsg_deadline(int fd, msghdr* msg, int flags, int64_t deadline
     errno = EAGAIN;
     return -1;
   }
+  // Linux looks at a SOCK_SEQPACKET's queue first and at the peer's close after it: a read that does not wait says the
+  // end where the relay's reply and its close came in between. The reply is there when it is read again.
+  const msghdr asked = *msg;
+  bool ended = false;
   while (true) {
+    *msg = asked;  // (a read that found the end has set the control length to 0)
     const ssize_t n = recvmsg(fd, msg, flags | MSG_DONTWAIT);
-    if (n >= 0) return n;
+    if (n > 0 || (n == 0 && ended)) return n;
+    if (n == 0) {
+      ended = true;
+      continue;
+    }
     if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) return -1;
     const int wait_ms = remaining_ms(deadline_us);
     if (wait_ms <= 0) {

@@ -21,6 +21,7 @@
 
 namespace idroid {
 namespace identity { bool mac() { return false; } }
+namespace proc { void post_memorystatus(uint32_t) {} int32_t host_pid_of(int32_t) { return 0; } }
 void logf(const char*, ...) {}
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
   return pthread_create(t, attr, fn, arg);
