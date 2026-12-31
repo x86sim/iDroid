@@ -3597,6 +3597,7 @@ void reset_sync_after_fork(bool exec) {
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
   reset_volume_uuid_cache_after_fork();
+  reset_big_folders_after_fork();
   for (auto& s : g_ulock_stripes) {
     new (&s.lock) Lock();
     s.total.store(0, std::memory_order_relaxed);
