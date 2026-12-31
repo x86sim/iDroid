@@ -813,6 +813,7 @@ int main() {
     check(root_is(kSystem, 2, "/") && root_is(kData, 2, "/") && root_is(kData, kDataRoot, data) &&
               root_is(kSystem, kDataRoot, data) && root_is(kPreboot, 2, preboot) && root_is(kPreboot, kDataRoot, nullptr),
           "the roots of the joined volumes by number");
+    check(root_is(0x1000004, 2, nullptr), "a Mac's OS cryptex is a folder of Preboot, not a volume of its own");
     check(recover(kSystem, editor) && recover(kSystem, std::string(editor) + "/Contents/MacOS/Editor"),
           "cold references to a Mac utility and its executable");
     check(recover(kData, std::string(editor) + "/Contents/MacOS/Editor"),
