@@ -4979,6 +4979,24 @@ func TestMacAppCryptexLinksAndDockDefaults(t *testing.T) {
 			t.Fatalf("%s mode = %04o, want at least 0755", rel, st.Mode().Perm())
 		}
 	}
+	// The next start finds the modes right and leaves Preboot's change time, which the guest
+	// takes for the volume's creation date, alone.
+	preboot := filepath.Join(root, "System/Volumes/Preboot")
+	changed := func() syscall.Timespec {
+		st, err := os.Stat(preboot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Sys().(*syscall.Stat_t).Ctim
+	}
+	was := changed()
+	time.Sleep(20 * time.Millisecond)
+	if err := ensureMacApplicationsLinks(root); err != nil {
+		t.Fatal(err)
+	}
+	if changed() != was {
+		t.Fatal("a start with the right modes changed Preboot's change time")
+	}
 	if err := refreshMacLaunchd(root); err != nil {
 		t.Fatal(err)
 	}

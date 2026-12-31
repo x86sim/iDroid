@@ -2417,8 +2417,10 @@ func ensureMacApplicationsLinks(root string) error {
 		"System/Volumes/Preboot/Cryptexes/OS",
 		"System/Volumes/Preboot/Cryptexes/App",
 	} {
+		// Only where the mode is another: a chmod to the same mode still moves the change
+		// time, which the guest is told is Preboot's creation date (ikernel's ATTR_CMN_CRTIME).
 		p := filepath.Join(root, d)
-		if st, err := os.Stat(p); err == nil && st.IsDir() {
+		if st, err := os.Stat(p); err == nil && st.IsDir() && st.Mode().Perm() != 0o755 {
 			_ = os.Chmod(p, 0o755)
 		}
 	}
