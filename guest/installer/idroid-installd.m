@@ -523,7 +523,9 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
   // only: the shared application group the app was installed with is carried over separately.
   // A bundle whose main executable the signer cannot sign, such as a Watch companion built for
   // arm64_32, is left as it shipped: replacement is required only where it can happen.
-  const BOOL replace = main && allowResign && adhoc_file_has_arm64(path.fileSystemRepresentation);
+  // x86Sim: not replaced. People install their own apps here, and those keep what they declare (push, HealthKit,
+  // associated domains), as on Apple's simulator; upstream guards a phone against the private ones of a stranger's IPA.
+  const BOOL replace = NO;
   NSString *installedExePath = nil;
   if (replace) {
     LSApplicationProxy *installed =
