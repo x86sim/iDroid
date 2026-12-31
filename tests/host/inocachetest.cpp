@@ -15,6 +15,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
@@ -892,6 +894,27 @@ int main() {
     check(trap::find_inode_path(kData, linked.st_ino, out, sizeof out) && link == out, "nor do another process's listings");
     check(!unlink((root3_s + link).c_str()) && !trap::find_inode_path(kData, linked.st_ino, out, sizeof out),
           "and not when it is gone");
+    // A child forked while another thread lists a big folder has the lock taken, by a thread it does not have.
+    std::atomic<bool> stop{false};
+    std::thread lister([&] {
+      while (!stop) trap::note_big_folder("/System/Library/PrivateFrameworks", 40);
+    });
+    int hung = 0;
+    for (int i = 0; i < 50 && !hung; ++i) {
+      const pid_t child = fork();
+      if (child == 0) {
+        alarm(2);
+        trap::reset_big_folders_after_fork();
+        trap::note_big_folder("/System/Library/PrivateFrameworks", 40);
+        _exit(0);
+      }
+      int status = 0;
+      waitpid(child, &status, 0);
+      hung += status != 0;
+    }
+    stop = true;
+    lister.join();
+    check(!hung, "a child forked during a listing can list");
     // Use a fresh empty directory on hosts that support per-directory casefold.
     const std::string parent = "/Users/darwin/Documents", mount = parent + "/Games";
     const std::string folder = root3_s + mount, doc = mount + "/tracked";

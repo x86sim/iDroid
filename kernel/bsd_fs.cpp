@@ -2893,6 +2893,9 @@ void note_big_folder(const char* guest, size_t items) {
   memcpy(b.path[to], guest, len + 1);
 }
 
+// The child has none of the parent's other threads: one of them may have held the lock.
+void reset_big_folders_after_fork() { new (&g_big_folders.lock) shm::Lock(); }
+
 // The item with this number in one of them: by the numbers the folder itself lists, no item is opened.
 [[gnu::noinline]] static bool find_in_big_folders(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   bool tried[BigFolders::kMost]{};
