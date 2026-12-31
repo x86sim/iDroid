@@ -736,6 +736,18 @@ func pruneLaunchdCache(root string) error {
 	return writeFileAtomic(stampPath, []byte(wantStamp))
 }
 
+// companionLabels are what a paired simulator's iPhone runs for its watch of the jobs disabled on a phone: back with
+// -watch-companion (WatchConnectivity, the settings and faces of the Watch app, notifications, their first sync).
+var companionLabels = []string{
+	"com.apple.wcd",
+	"com.apple.nanoprefsyncd.2",
+	"com.apple.nanotimekitcompaniond",
+	"com.apple.pairedsyncd",
+	"com.apple.companionappd",
+	"com.apple.bulletindistributord",
+	"com.apple.nanophone",
+}
+
 // On a watch the system application is Carousel, and the daemons that keep a phone in
 // touch with its watch are the watch's own: they stay.
 var watchKeepLabels = map[string]bool{
@@ -1144,7 +1156,7 @@ func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	vision := fl.Bool("vision", false, "require the supported visionOS build and shared cache")
-	companion := fl.Bool("watch-companion", false, "restore WatchConnectivity on demand on iPhone")
+	companion := fl.Bool("watch-companion", false, "run an iPhone's daemons for a paired watch")
 	carPlay := fl.Bool("carplay", false, "restore the iPhone's CarPlay services on demand")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
 	islandFill := fl.String("island-fill", "", "yes or no: draw the idle Dynamic Island pill in SpringBoard; empty: leave it")
@@ -1331,11 +1343,13 @@ func jobCmd(args []string) (result error) {
 			packagesErr = errors.Join(packagesErr, fmt.Errorf("the packages' IOKit services are still listed: %w", err))
 		}
 	}
-	// CarPlay and WatchConnectivity share the package restoration path so
+	// CarPlay and a paired watch share the package restoration path so
 	// the job cache and disabled.plist agree without editing the saved .orig.
 	phone := (*carPlay || *companion) && phoneRoot(*root)
 	if phone && *companion {
-		restored["com.apple.wcd"] = true
+		for _, l := range companionLabels {
+			restored[l] = true
+		}
 	}
 	if phone && *carPlay {
 		restored["com.apple.carkitd"] = true
