@@ -101,8 +101,10 @@ const Mount kMounts[] = {
 // Distinct fsid per mount (CarbonCore FileIDTree aborts on duplicate fsid). Every device
 // named here is one the IOKit registry publishes: a guest that resolves each mount's device
 // by its BSD Name (as it does when it scans the volumes) finds nothing for a device the
-// registry does not have. The OS cryptex is a directory of the Preboot volume, so its mount
-// names that volume's device, which fwprep publishes as disk1s3.
+// registry does not have, and no two mounts name the same device. The OS cryptex is a folder
+// of the Preboot volume here, as on a Mac, and no mount of its own: with a second one on Preboot's
+// device, the bookmarks to Preboot that lsd saves as it starts lack the volume's name and UUID and
+// are refused later, and Safari, which is on Preboot, is unknown for seconds after a login.
 constexpr char kMacPreboot[] = "/System/Volumes/Preboot";
 // Some Mac clients cache case sensitivity by fsid. This directory mount
 // has a separate identity, but no second block device. Use its backing
@@ -118,7 +120,6 @@ const Mount kMacMounts[] = {
     {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
     kMacData,
     {kMacPreboot, "apfs", "/dev/disk1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000003},
-    {"/System/Cryptexes/OS", "apfs", "/dev/disk1s3", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
     // fwprep's iSC container publishes this as a separate, writable APFS volume.
     {"/System/Volumes/Hardware", "apfs", "/dev/disk2s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000005},
     // Last, omitted unless configured before the first guest process.

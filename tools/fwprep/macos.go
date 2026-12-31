@@ -1038,7 +1038,8 @@ func ensureMacHome(root string) error {
 }
 
 // mac-24: above our mac-23 (Finder folders, services) and upstream's mac-22 (systemsettingsagent), so roots either pruned re-prune
-const macLaunchdPruneVersion = "mac-24\n"
+// mac-25: the app databases made while /System/Cryptexes/OS was a volume of its own are removed
+const macLaunchdPruneVersion = "mac-25\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -1114,6 +1115,9 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
+		return err
+	}
+	if err := clearMacLaunchServicesCaches(root); err != nil {
 		return err
 	}
 	if err := repairMacAssetsV2PermissionsAndUAF(root); err != nil {
@@ -1931,6 +1935,27 @@ func pruneMacLaunchDir(root, relDir string, core map[string]bool, reabsorbDisabl
 			continue
 		}
 		if err := os.WriteFile(dstPath, outJob, 0o444); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// clearMacLaunchServicesCaches removes every user's app databases. The bookmarks to Preboot in those
+// made while the kernel listed two mounts on its device never resolve, and lsd keeps them: Safari, which
+// is on Preboot, is unknown for seconds after each login until the database is made anew.
+func clearMacLaunchServicesCaches(root string) error {
+	guest, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer guest.Close()
+	caches, err := fs.Glob(guest.FS(), "private/var/folders/*/*/0/com.apple.LaunchServices.dv")
+	if err != nil {
+		return err
+	}
+	for _, cache := range caches {
+		if err := removeLaunchIndexes(guest, cache); err != nil {
 			return err
 		}
 	}

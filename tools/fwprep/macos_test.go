@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -720,5 +721,43 @@ func TestRemoveMacRestoreLog(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "other")); err != nil {
 		t.Errorf("another file went with it: %v", err)
+	}
+}
+
+// A Mac's app databases go once: the bookmarks to Preboot in those made while the kernel listed
+// two mounts on its device never resolve. What else is in the users' folders stays.
+func TestMacLaunchServicesCachesCleared(t *testing.T) {
+	root := t.TempDir()
+	dir := "private/var/folders/%s/0/com.apple.LaunchServices.dv/%s"
+	gone := []string{"com.apple.LaunchServices-35651616-v2.csstore", "SystemDataOnly-com.apple.LaunchServices-35651616-v2.csstore"}
+	kept := []string{"other.csstore", "com.apple.LaunchServices.error"}
+	for _, user := range []string{"vb/user", "zz/root"} {
+		for _, name := range append(append([]string{}, gone...), kept...) {
+			p := filepath.Join(root, fmt.Sprintf(dir, user, name))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := clearMacLaunchServicesCaches(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, user := range []string{"vb/user", "zz/root"} {
+		for _, name := range gone {
+			if _, err := os.Stat(filepath.Join(root, fmt.Sprintf(dir, user, name))); !os.IsNotExist(err) {
+				t.Errorf("%s of %s is still there: %v", name, user, err)
+			}
+		}
+		for _, name := range kept {
+			if _, err := os.Stat(filepath.Join(root, fmt.Sprintf(dir, user, name))); err != nil {
+				t.Errorf("%s of %s: %v", name, user, err)
+			}
+		}
+	}
+	if err := clearMacLaunchServicesCaches(t.TempDir()); err != nil {
+		t.Errorf("a Mac that never started: %v", err)
 	}
 }

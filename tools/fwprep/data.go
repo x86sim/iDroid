@@ -454,21 +454,28 @@ func clearLaunchServicesCaches(root string) error {
 			if !dir.IsDir() {
 				continue
 			}
-			cache := parent + "/" + dir.Name() + "/Library/Caches"
-			files, err := fs.ReadDir(tree, cache)
-			if err != nil && !os.IsNotExist(err) {
+			if err := removeLaunchIndexes(guest, parent+"/"+dir.Name()+"/Library/Caches"); err != nil {
 				return err
 			}
-			for _, file := range files {
-				name := strings.TrimPrefix(file.Name(), "SystemDataOnly-")
-				if !file.Type().IsRegular() || !strings.HasPrefix(name, "com.apple.LaunchServices-") ||
-					!strings.HasSuffix(name, ".csstore") {
-					continue
-				}
-				if err := guest.Remove(cache + "/" + file.Name()); err != nil && !os.IsNotExist(err) {
-					return err
-				}
-			}
+		}
+	}
+	return nil
+}
+
+// removeLaunchIndexes removes lsd's app databases from one folder; lsd makes them anew as it starts.
+func removeLaunchIndexes(guest *os.Root, cache string) error {
+	files, err := fs.ReadDir(guest.FS(), cache)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, file := range files {
+		name := strings.TrimPrefix(file.Name(), "SystemDataOnly-")
+		if !file.Type().IsRegular() || !strings.HasPrefix(name, "com.apple.LaunchServices-") ||
+			!strings.HasSuffix(name, ".csstore") {
+			continue
+		}
+		if err := guest.Remove(cache + "/" + file.Name()); err != nil && !os.IsNotExist(err) {
+			return err
 		}
 	}
 	return nil
