@@ -2873,11 +2873,12 @@ Sys do_getdirentries64(const uint64_t* a) {
       if (dlen) memcpy(g, dir, dlen);
       g[dlen] = '/';
       const size_t base_len = dlen + 1;
-      size_t at = 0;
+      size_t at = 0, items = 0;
       bsd_fd::Listed e;
       while (at < static_cast<size_t>(n)) {
         if (!bsd_fd::listed_at(stage, static_cast<size_t>(n), &at, &e)) break;
         if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
+        ++items;
         if (base_len + e.namlen < sizeof g) {
           memcpy(g + base_len, e.name, e.namlen);
           g[base_len + e.namlen] = '\0';
@@ -2890,6 +2891,7 @@ Sys do_getdirentries64(const uint64_t* a) {
           if (e.type == DT_DIR) record_dir_path(fsid, e.ino, kept);
         }
       }
+      note_big_folder(dir, items);
     }
   }
   return Sys::ok(static_cast<uint64_t>(n));

@@ -155,6 +155,7 @@ void init_boot_session();
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false);
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
 void record_dir_path(int32_t fsid, uint64_t ino, const char* guest_path);
+void note_big_folder(const char* guest_path, size_t items);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 // The real name of a file by volume and inode: fsgetpath's answer (path::g_path_of_id).

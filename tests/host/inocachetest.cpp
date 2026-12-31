@@ -855,6 +855,43 @@ int main() {
     check(!rename((root3_s + deep).c_str(), (root3_s + deep + ".old").c_str()) && touch(root3_s + deep) &&
               !trap::find_inode_path(kPreboot, prior.st_ino, out, sizeof out),
           "the Preboot index never returns a replacement under a stale name");
+    // Finder asks for each item of the folder it shows, links too: found in a big folder that was listed,
+    // though the listing itself has emptied the slots, and by the fsid of either joined volume.
+    const std::string link = "/System/Library/PrivateFrameworks/Web.framework";
+    struct stat linked{};
+    check(mkdir_p(root3_s + "/System/Library/PrivateFrameworks") &&
+              !symlink("../Frameworks/Web.framework", (root3_s + link).c_str()) &&
+              !lstat((root3_s + link).c_str(), &linked), "a link in a big folder");
+    check(!trap::find_inode_path(kData, linked.st_ino, out, sizeof out), "no walk finds it");
+    trap::note_big_folder("/System/Library/PrivateFrameworks", 39);
+    check(!trap::find_inode_path(kData, linked.st_ino, out, sizeof out), "a small folder is not remembered");
+    trap::note_big_folder("/System/Library/PrivateFrameworks", 40);
+    for (int32_t fsid : {kData, kSystem}) {
+      out[0] = 0;
+      check(trap::find_inode_path(fsid, linked.st_ino, out, sizeof out) && link == out, "a listed link by its number");
+    }
+    check(!trap::find_inode_path(kPreboot, linked.st_ino, out, sizeof out), "on its own volume only");
+    // The table that would answer the next question is emptied, other big folders are listed: it stays, as it was of use.
+    for (int i = 0; i < 40; ++i) {
+      trap::record_inode_path(kData, linked.st_ino + 2048 * (i + 1), "/Users/darwin/other", i % 2);
+      trap::note_big_folder(("/Users/darwin/" + std::to_string(i)).c_str(), 40);
+      out[0] = 0;
+      if (!trap::find_inode_path(kData, linked.st_ino, out, sizeof out) || link != out) {
+        check(false, "a big folder in use stays");
+        break;
+      }
+    }
+    // What another process lists doesn't push it out.
+    if (const pid_t other = fork(); other == 0) {
+      for (int i = 0; i < 40; ++i) trap::note_big_folder(("/Users/darwin/other" + std::to_string(i)).c_str(), 40);
+      _exit(0);
+    } else {
+      waitpid(other, nullptr, 0);
+    }
+    for (int i = 0; i < 40; ++i) trap::record_inode_path(kData, linked.st_ino + 2048 * (i + 1), "/Users/darwin/other", i % 2);
+    check(trap::find_inode_path(kData, linked.st_ino, out, sizeof out) && link == out, "nor do another process's listings");
+    check(!unlink((root3_s + link).c_str()) && !trap::find_inode_path(kData, linked.st_ino, out, sizeof out),
+          "and not when it is gone");
     // Use a fresh empty directory on hosts that support per-directory casefold.
     const std::string parent = "/Users/darwin/Documents", mount = parent + "/Games";
     const std::string folder = root3_s + mount, doc = mount + "/tracked";
