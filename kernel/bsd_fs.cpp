@@ -755,6 +755,18 @@ struct DirTable {
     return static_cast<size_t>((static_cast<uint32_t>(fsid) ^ ino) % kSets);
   }
 };
+// The folders with many items that this process listed last. A folder with more items than the tables above
+// hold empties them as it is listed, and Finder, which shows it, then asks for each item by number, again and
+// again (a Mac's volumes say that they find a path by number). Not shared: who asks is who listed, and the
+// listings of other processes would push the folder out.
+struct BigFolders {
+  // kItems: of one call of a listing. Finder's buffer (20 KB) takes 76 items with all it asks about them.
+  static constexpr size_t kMost = 16, kItems = 40, kMaxLen = 512;
+  shm::Lock lock;
+  uint32_t clock, used[kMost];
+  char path[kMost][kMaxLen];
+};
+BigFolders g_big_folders;
 struct PrebootIndex;
 struct InoCache {
   InoCacheStripe stripes[kInoCacheStripes];
@@ -2862,6 +2874,72 @@ void record_dir_path(int32_t fsid, uint64_t ino, const char* guest) {
   }
 }
 
+// A call of a listing gave out this many items of a folder.
+void note_big_folder(const char* guest, size_t items) {
+  if (items < BigFolders::kItems || !guest || guest[0] != '/') return;
+  const size_t len = strlen(guest);
+  if (len >= BigFolders::kMaxLen) return;
+  BigFolders& b = g_big_folders;
+  shm::Hold h(b.lock);
+  size_t to = 0;
+  for (size_t i = 0; i < BigFolders::kMost; ++i) {
+    if (!strcmp(b.path[i], guest)) {
+      to = i;
+      break;
+    }
+    if (b.used[i] < b.used[to]) to = i;
+  }
+  b.used[to] = ++b.clock;
+  memcpy(b.path[to], guest, len + 1);
+}
+
+// The item with this number in one of them: by the numbers the folder itself lists, no item is opened.
+[[gnu::noinline]] static bool find_in_big_folders(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  bool tried[BigFolders::kMost]{};
+  for (size_t n = 0; n < BigFolders::kMost; ++n) {
+    char guest[path::kMax], host[path::kMax];
+    BigFolders& b = g_big_folders;
+    size_t last = BigFolders::kMost;
+    {
+      shm::Hold h(b.lock);
+      for (size_t i = 0; i < BigFolders::kMost; ++i) {
+        if (!tried[i] && b.path[i][0] && (last == BigFolders::kMost || b.used[i] > b.used[last])) last = i;
+      }
+      if (last == BigFolders::kMost) return false;
+      tried[last] = true;
+      memcpy(guest, b.path[last], BigFolders::kMaxLen);
+    }
+    if (path::resolve_real(guest, true, host) != 0 || !identity_matches(fsid, host)) continue;
+    DIR* d = opendir(host);
+    if (!d) continue;
+    size_t hlen = strlen(host), glen = strlen(guest);
+    if (glen == 1) glen = 0;  // "/"
+    bool found = false;
+    while (dirent* de = readdir(d)) {
+      if (de->d_ino != ino) continue;
+      const size_t len = strlen(de->d_name);
+      if (hlen + len + 2 > sizeof host || glen + len + 2 > sizeof guest || glen + len + 2 > cap) break;
+      host[hlen] = guest[glen] = '/';
+      memcpy(host + hlen + 1, de->d_name, len + 1);
+      memcpy(guest + glen + 1, de->d_name, len + 1);
+      struct stat st;
+      if (lstat(host, &st) != 0 || static_cast<uint64_t>(st.st_ino) != ino || !identity_matches(fsid, host)) break;
+      const int32_t dev = volume_dev(host);  // under the device it reports
+      record_inode_path(dev, ino, guest);
+      if (S_ISDIR(st.st_mode)) record_dir_path(dev, ino, guest);
+      memcpy(out, guest, glen + len + 2);
+      found = true;
+      break;
+    }
+    closedir(d);
+    if (!found) continue;
+    shm::Hold h(b.lock);
+    b.used[last] = ++b.clock;  // it is in use: the next listings don't take its place
+    return true;
+  }
+  return false;
+}
+
 // The folder with this number, if it is still where it was seen last.
 template <class T>
 [[gnu::noinline]] static bool known_dir(T& table, int32_t fsid, uint64_t ino, char* out, size_t cap) {
@@ -2898,8 +2976,12 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
   if (!out || cap == 0 || ino <= 2) return false;
   const char* mount = mount_point(fsid);
   if (!mount) return false;
-  if (g_ino_cache && (known_dir(g_ino_cache->dirs, fsid, ino, out, cap) ||
-                      known_dir(g_ino_cache->long_dirs, fsid, ino, out, cap))) {
+  // Kept under the device the folder reports: a Mac's System and Data volumes report one, and a
+  // caller may name either (as lookup_inode_path).
+  const int32_t dev = joined_dev(fsid);
+  if (g_ino_cache && (known_dir(g_ino_cache->dirs, dev, ino, out, cap) ||
+                      known_dir(g_ino_cache->long_dirs, dev, ino, out, cap) ||
+                      find_in_big_folders(fsid, ino, out, cap))) {
     return true;
   }
 
@@ -4337,12 +4419,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         }
         lseek(dfd, pos, SEEK_SET);
         if (full) {
+          note_big_folder(dir_guest, count);
           // A zero count means end of directory. Keep an unreturned
           // entry pending so the caller can retry with a larger buffer.
           *out = count ? Sys::ok(count) : Sys::fail(d::ERANGE_);
           return true;
         }
       }
+      note_big_folder(dir_guest, count);
       *out = Sys::ok(count);
       return true;
     }
