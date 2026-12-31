@@ -1330,7 +1330,7 @@ void quiet_cache_notes(bool on) { g_quiet_cache = on; }
 
 // Guest mappings changed: their old translations go (by each thread before it next runs).
 void note_mapping(uint64_t addr, uint64_t len) {
-  if (!len || addr >= vm::guest_hi() || addr + len <= vm::kGuestLo) return;
+  if (!len || addr >= vm::guest_hi() || addr + len <= vm::reserved_lo()) return;
   // Quiet (a remap of the same cache as another variant): the cache's range is left out, the rest goes as before.
   // vm::reset's PROT_NONE over the whole guest range is one such mapping: taken whole, it dropped every block of the
   // shared image and unpatched every site into them, writing to all of the image's pages.
