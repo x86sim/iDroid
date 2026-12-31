@@ -61,6 +61,8 @@ constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18,
 // kStCpuWritten is nonzero once any CPU write lock or kernel CPU write has targeted the surface
 // (ordered seq_cst against kStOnGpu so a pre-existing writer never races with deferred zero-hole
 // GPU registration).
+// kStParent is a child surface's parent (Backing).
+constexpr uint64_t kStParent = kStatePage - 24;
 constexpr uint64_t kStCpuWritten = kStatePage - 16;
 constexpr uint64_t kStOnGpu = kStatePage - 8;
 
@@ -71,21 +73,36 @@ struct Registration {
   Registration* next;
 };
 
+// Where a surface's pixels are: behind its state page, in its own file or in the surface RAM from
+// `ram_at`. A child's (IOSurfaceCreateChildSurface: Espresso's buffers are parts of one surface) are
+// its parent's, from `parent_at` of them on; the child has a file with the state page only, and a
+// reference to the parent.
+struct Backing {
+  bool in_ram = false;
+  uint64_t ram_at = 0;
+  uint32_t parent = 0;
+  uint64_t parent_at = 0;  // whole pages
+};
+
 struct Surface {
   bool used;
   uint32_t id;
-  int32_t refs;  // client references in all processes (and one per port made for it)
+  int32_t refs;  // client references in all processes (one per port made for it, one per child)
   Props p;
   // In the surface RAM: its state page and pixels are the `ram_len` bytes from `ram_at`.
   bool in_ram;
   bool on_gpu;  // the GPU was asked to work on it in place
   uint64_t ram_at, ram_len;
+  uint32_t parent = 0;  // Backing's
+  uint64_t parent_at = 0;
   Registration* unconfirmed = nullptr;
   uint64_t poller = 0;  // host pid:tid, zero while unclaimed
   bool texture_token = false;  // gpu-host may have a texture named by this surface
   uint64_t event = 0;  // the host's name for a shared Metal event, reserved during export
   bool named = false;  // the host accepted the export
   bool crowded = false;  // it had a holder more than cells: a cell may not say all a process has
+
+  Backing backing() const { return {in_ram, ram_at, parent, parent_at}; }
 };
 
 constexpr size_t kKvLockStripes = 64;
@@ -777,14 +794,54 @@ bool layout_plane(Plane& pl, uint32_t pixel_format, uint32_t plane_index, uint64
   return true;
 }
 
-// Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
-// its part of the surface RAM from `ram_at`.
-bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
+// Maps the pixels of a child of `len` bytes from its parent's, at `addr`.
+bool map_parent(const Backing& b, uint64_t addr, uint64_t len) {
+  Backing of;
+  {
+    shm::Hold h(g->lock);
+    const Surface* s = find(b.parent);  // there while the child is
+    if (!s) return false;
+    of = s->backing();
+  }
+  int fd = -1;
+  if (of.in_ram) {
+    uint64_t ram_size = 0;
+    if (!gpu::surface_ram(&fd, &ram_size)) return false;
+  } else {
+    char f[path::kMax + 64];
+    file_of(b.parent, f, sizeof f);
+    if ((fd = open(f, O_RDWR | O_CLOEXEC)) < 0) return false;
+  }
+  void* r = mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
+                 static_cast<off_t>(of.ram_at + kStatePage + b.parent_at));
+  if (!of.in_ram) close(fd);
+  return r != MAP_FAILED;
+}
+
+// Takes the reference to its parent of a child of `len` bytes. False if they are not all in it.
+bool child_of(Backing& b, uint64_t len) {
+  shm::Hold h(g->lock);
+  Surface* s = find(b.parent);
+  if (!s || b.parent_at > s->p.alloc_size || len > s->p.alloc_size - b.parent_at) return false;
+  if (s->parent) {  // a child's child is its parent's, further on
+    b.parent_at += s->parent_at;
+    b.parent = s->parent;
+    s = find(b.parent);
+  }
+  ++s->refs;  // no holder's
+  return true;
+}
+
+// Maps surface id here (or adds a reference to its mapping).
+bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, const Backing& b) {
+  const bool in_ram = b.in_ram;
+  const uint64_t ram_at = b.ram_at;
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (auto& l : g_local)
     if (l.id == id) { l.refs++; *out = l; return true; }
   char f[path::kMax + 64];
-  uint64_t len = kStatePage + alloc_size;
+  const uint64_t len = kStatePage + alloc_size;
+  const uint64_t own = b.parent ? kStatePage : len;
   int fd = -1;
   uint64_t ram_size = 0;
   if (in_ram) {
@@ -797,18 +854,18 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (create) mkdir(path::shm_dir(), 0777);
     file_of(id, f, sizeof f);
     fd = open(f, create ? O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC : O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0 || (create && ftruncate(fd, static_cast<off_t>(len)) != 0)) {
+    if (fd < 0 || (create && ftruncate(fd, static_cast<off_t>(own)) != 0)) {
       logf("ikernel: IOSurface %u: %s: %s", id, f, strerror(errno));
       if (fd >= 0) close(fd);
       return false;
     }
   }
   uint64_t addr = vm::allocate(len, vm::kHeapRangeLo, vm::kPage, /*heap=*/true);
-  void* r = addr ? mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
+  void* r = addr ? mmap(reinterpret_cast<void*>(addr), own, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
                         static_cast<off_t>(in_ram ? ram_at : 0))
                  : MAP_FAILED;
   if (!in_ram) close(fd);  // (the surface RAM's file is the process's, kept)
-  if (r == MAP_FAILED) {
+  if (r == MAP_FAILED || (b.parent && !map_parent(b, addr + own, alloc_size))) {
     if (addr) vm::release(addr, len);
     return false;
   }
@@ -1002,7 +1059,7 @@ void drop_global(uint32_t id, bool counted = false) {
   shm::QuiesceGuard quiesce;
   bool gone = false, in_ram = false, texture = false;
   uint64_t uses = 0, ram_at = 0, event = 0;
-  uint32_t released_gpu = 0;
+  uint32_t released_gpu = 0, parent = 0;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
@@ -1021,6 +1078,7 @@ void drop_global(uint32_t id, bool counted = false) {
       if (s->crowded)  // cells that stayed for their uses, which go with the surface
         for (auto& h : g->holders[s - g->s]) h.store(0, std::memory_order_relaxed);
       in_ram = s->in_ram;
+      parent = s->parent;
       texture = s->texture_token;
       if (in_ram) {
         // Publish before trying to open the backing fd. The last port can
@@ -1050,6 +1108,7 @@ void drop_global(uint32_t id, bool counted = false) {
     char f[path::kMax + 64];
     file_of(id, f, sizeof f);
     unlink(f);
+    if (parent) drop_global(parent);
     return;
   }
   int fd = -1;
@@ -1204,8 +1263,7 @@ struct SurfacePin {
 
 int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
   Props p;
-  bool in_ram;
-  uint64_t ram_at;
+  Backing b;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
@@ -1213,10 +1271,10 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
     s->refs++;
     count_holder(*s, 1);
     p = s->p;
-    in_ram = s->in_ram, ram_at = s->ram_at;
+    b = s->backing();
   }
   Local l;
-  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id, true); return kIOReturnNoMemory; }
+  if (!attach(id, p.alloc_size, false, &l, b)) { drop_global(id, true); return kIOReturnNoMemory; }
   reply(p, id, l, out);
   return 0;
 }
@@ -1615,39 +1673,55 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
         return kIOReturnUnsupported;
       }
-      if (!layout(p)) {
+      // A child of the surface in[0]: its offset is one into the parent's pixels. Its own begin at
+      // the page that is in, and the rest stays its offset.
+      Backing b;
+      b.parent = in.empty() ? 0 : static_cast<uint32_t>(in[0]);
+      uint64_t into = 0;
+      if (b.parent) {
+        into = p.offset % vm::kPage;
+        b.parent_at = p.offset - into;
+        p.offset = into;
+        if (p.alloc_size) p.alloc_size += into;
+      }
+      if (!layout(p) || (b.parent && p.offset != into)) {
         create_failed("no layout", p, kIOReturnBadArgument);
+        return kIOReturnBadArgument;
+      }
+      if (b.parent && !child_of(b, p.alloc_size)) {
+        create_failed("not in its parent", p, kIOReturnBadArgument);
         return kIOReturnBadArgument;
       }
       uint32_t id = 0;
       // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
       int ram_fd = -1;
-      uint64_t ram_size = 0, ram_at = 0;
+      uint64_t ram_size = 0;
       const uint64_t ram_len = kStatePage + p.alloc_size;
       bool polling = false;
-      bool in_ram = gpu::surface_ram(&ram_fd, &ram_size, &polling);
-      if (in_ram && pending_retirement()) retire_surfaces(ram_fd, polling);
+      b.in_ram = !b.parent && gpu::surface_ram(&ram_fd, &ram_size, &polling);
+      if (b.in_ram && pending_retirement()) retire_surfaces(ram_fd, polling);
       {
         shm::Hold h(g->lock);
-        in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
+        b.in_ram = b.in_ram && ram_room(ram_len, ram_size, &b.ram_at);
         for (auto& s : g->s)
           if (!s.used) {
             // A poller may have died just after marking this slot free.
             if (retiring(s)) unlist(&s - g->s);
             id = g->next_id++;
             if (!id) id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, ram_at, ram_len};
+            s = {true, id, 1, p, b.in_ram, false, b.ram_at, ram_len, b.parent, b.parent_at};
             g->slots_used = std::max(g->slots_used, static_cast<uint32_t>(&s - g->s) + 1);
             count_holder(s, 1);
             break;
           }
       }
       if (!id) {
+        if (b.parent) drop_global(b.parent);
         create_failed("surface table full", p, kIOReturnNoMemory);
         return kIOReturnNoMemory;
       }
       Local l;
-      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
+      if (!attach(id, p.alloc_size, true, &l, b)) {
         drop_global(id, true);
         create_failed("cannot map its memory", p, kIOReturnNoMemory);
         return kIOReturnNoMemory;
@@ -1655,6 +1729,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       uint64_t rid = 0x100001000ull + id;
       memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
       *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
+      word(l, kStParent)->store(b.parent);
       // QuartzCore's HDRProcessorRun and other callers pass IOSurfaceCopyAllValues directly to
       // CFDictionaryGetValue without a NULL check; real XNU always returns a non-NULL dictionary
       // (at minimum an empty 8-byte OSSerializeBinary dict), whereas IOSurfaceClientCopyAllValues
@@ -1906,12 +1981,14 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
     case 2: case 3: {  // lock / unlock (id, options, seed*): writers change the seed
       if (p[2] && !vm::range_in_guest(p[2], 4)) return static_cast<uint32_t>(kIOReturnBadArgument);
       bool read_only = p[1] & 1;
+      uint32_t parent = 0;
       const Access access = read_only ? Access::Read : (index == 2 ? Access::LockWrite : Access::UnlockWrite);
       uint32_t seed = 0;
       {
         SurfacePin pin(id, access);
         const uint64_t addr = pin.state_addr;
         if (!addr) return static_cast<uint32_t>(kIOReturnNotFound);
+        parent = word(addr, kStParent)->load(std::memory_order_relaxed);
         // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
         // is given, and what a CPU writes under it the GPU reads at its next use.
         // Record kStCpuWritten seq_cst before reading kStOnGpu so pages_for_gpu either observes
@@ -1922,6 +1999,9 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
         }
         seed = (index == 3 && !read_only) ? word(addr, kStSeed)->fetch_add(1) + 1 : word(addr, kStSeed)->load();
       }
+      // (a child's pixels are the parent's, which the GPU may work on)
+      if (parent && index == 2) cpu_reads(parent);
+      if (parent && index == 3 && !read_only) cpu_writes(parent);
       if (p[2] && !trap::copy_out(p[2], &seed, 4)) {
         if (index == 2 && !read_only) undo_lock_write(id);
         return static_cast<uint32_t>(kIOReturnBadArgument);
@@ -1961,8 +2041,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
 
 bool hold(uint32_t id, Props* layout_out, void** base) {
   Props p;
-  bool in_ram;
-  uint64_t ram_at;
+  Backing b;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
@@ -1970,10 +2049,10 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
     p = s->p;
     s->refs++;
     count_holder(*s, 1);
-    in_ram = s->in_ram, ram_at = s->ram_at;
+    b = s->backing();
   }
   Local l;
-  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id, true); return false; }
+  if (!attach(id, p.alloc_size, false, &l, b)) { drop_global(id, true); return false; }
   {
     shm::Hold h(g->lock);  // change_bulk_attachments writes it
     p.matrix = *reinterpret_cast<const uint8_t*>(l.addr + kStMatrix);

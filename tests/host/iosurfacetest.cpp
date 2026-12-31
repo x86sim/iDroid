@@ -1398,6 +1398,46 @@ int main() {
       iosurface::trap(5, a);  // its last reference, and its files (ios-<id> and ios-<id>-kv)
     }
 
+    // A child surface is a part of its parent's pixels (Espresso's buffers), and keeps them.
+    {
+      auto make = [](uint64_t parent, uint64_t width, uint64_t offset, uint8_t** pixels) {
+        iosurface::Props p{};
+        p.width = width, p.height = 1, p.bytes_per_element = 1;
+        p.pixel_format = 0x4c303038;  // 'L008'
+        p.bytes_per_row = p.alloc_size = width;
+        p.offset = offset;
+        std::vector<uint64_t> none;
+        std::vector<uint8_t> got;
+        if (iosurface::method(0, {parent}, "", &p, none, got) || got.size() < 0x48) return uint32_t{0};
+        uint64_t base, at;
+        uint32_t id;
+        memcpy(&base, got.data(), 8), memcpy(&at, got.data() + 0x40, 8), memcpy(&id, got.data() + 0x18, 4);
+        *pixels = reinterpret_cast<uint8_t*>(base + at);
+        return id;
+      };
+      auto drop = [](uint32_t id) { const uint64_t a[6] = {id}; return iosurface::trap(5, a); };
+      constexpr uint64_t size = 16 * vm::kPage;
+      uint8_t *all = nullptr, *part = nullptr, *inner = nullptr, *none = nullptr;
+      const uint32_t parent = make(0, size, 0, &all);
+      const uint32_t child = make(parent, 6400, 10 * vm::kPage + 0x40, &part);
+      const uint32_t grandchild = make(child, 64, 0x80, &inner);
+      check(parent && child && grandchild, "a surface, its child and that one's");
+      if (parent && child && grandchild) {
+        all[10 * vm::kPage + 0x40] = 7;
+        inner[5] = 9;
+        check(part[0] == 7 && all[10 * vm::kPage + 0x80 + 5] == 9, "they share their pixels");
+        check(!make(parent, 2 * vm::kPage, 15 * vm::kPage, &none), "a child past its parent's end is refused");
+        check(!make(parent + 1000, 64, 0, &none), "a child of no surface is refused");
+        check(drop(parent) == 0 && part[0] == 7, "a child outlives its parent's last reference");
+        iosurface::Props looked;
+        void* base = nullptr;
+        check(iosurface::hold(parent, &looked, &base), "which the child holds");
+        iosurface::unhold(parent);
+        check(drop(child) == 0 && drop(grandchild) == 0 && !iosurface::hold(parent, &looked, &base),
+              "the parent goes with its last child");
+      }
+    }
+
     // The Metal bundle creates a 4 KiB surface with no dimensions as a shared event token.
     {
       iosurface::Props p{};
