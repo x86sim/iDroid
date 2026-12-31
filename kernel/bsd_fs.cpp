@@ -1278,6 +1278,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x2000: {
           const char* vn = (d::g_macos_ssv && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
           if (strcmp(mnt.on, "/System/Volumes/Hardware") == 0) vn = "Hardware";
+          // Preboot, also for the OS cryptex mounted from it, as on a Mac and in the registry
+          if (d::g_macos_ssv && strcmp(mnt.from, "/dev/disk1s3") == 0) vn = "Preboot";
           if (mnt.on == g_fold_mount) vn = strrchr(g_fold_mount, '/') + 1;
           if (const VolumeCopy* v = attached_volume(mnt)) vn = v->name;  // an image's volume: its own name
           o.ref(vn, static_cast<uint32_t>(strlen(vn) + 1));
@@ -1361,8 +1363,12 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x10000000: case 0x20000000: o.put64(0); break;  // QUOTA_SIZE, RESERVED_SIZE
         case 0x40000000: {
           // ATTRIBUTES: valid then native attribute sets (common, vol, dir, file, fork)
-          uint32_t sets[10] = {kCmnKnown, vol_known, kDirKnown, kFileKnown, 0,
-                               kCmnKnown, vol_known, kDirKnown, kFileKnown, 0};
+          // The fork sets name the ATTR_CMNEXT attributes the volume answers: the extended
+          // common attributes live in the fork group. Without them CoreServicesInternal never
+          // asks for ATTR_CMNEXT_REALDEVID, gives every item of the joined System/Data tree the
+          // System volume's device, and Finder refuses to change any.
+          uint32_t sets[10] = {kCmnKnown, vol_known, kDirKnown, kFileKnown, kCmnExtKnown,
+                               kCmnKnown, vol_known, kDirKnown, kFileKnown, kCmnExtKnown};
           o.put(sets, 40);
           break;
         }
