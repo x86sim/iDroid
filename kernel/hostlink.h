@@ -74,7 +74,7 @@
 //   a pointer event: u32 'IDPT', u32 buttons (1 left, 2 right, 4 middle, 8 back, 16 forward),
 //     u32 flags (bit 0: absolute 0..1 across panel, 0: relative panel pixels), f32 x, f32 y;
 //   a scroll: u32 'IDCR', f32 dy (positive scrolls up/down per device), f32 dx, u32 ScrollKind, u32 0:
-//     a wheel's turn in its units (0), or a touchpad's (a Mac): fingers moving, in points (1), and
+//     a wheel's turn in its units (0), or a touchpad's (a Mac, an iOS mouse): fingers moving, in points (1), and
 //     lifted (2);
 //   a motion sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of

@@ -6112,7 +6112,9 @@ void input_from_host(const hostlink::Input& in) {
       const uint64_t at = mach_time_of(d->input_time, 0);
       if (kind > hostlink::kTouchpadEnd) return;
       const float unit = kind == hostlink::kWheelTurn ? kWheelPoints : 1.0f;
-      if (scrolls_by_points(*d)) scroll_points(*d, in.x * unit, in.y * unit, kind, in.source, at);
+      // (a touchpad's scroll on an iPhone's or iPad's mouse too: iOS takes a wheel's turn for lines and speeds it up)
+      const bool gesture = kind != hostlink::kWheelTurn && g_nodes[d->node].mouse >= 0;
+      if (gesture || scrolls_by_points(*d)) scroll_points(*d, in.x * unit, in.y * unit, kind, in.source, at);
       else if (kind != hostlink::kTouchpadEnd)
         scroll_event(*d, in.x * unit / kWheelPoints, in.y * unit / kWheelPoints, at);
     }
