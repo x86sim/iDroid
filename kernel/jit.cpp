@@ -1176,6 +1176,7 @@ void idle_helper_check() {
               if (nap && !napped) {
                 napped = true;
                 if (g_shared) Dynarmic::A64::Jit::DropFastDispatch(*g_shared);
+                Dynarmic::A64::Jit::DropScratch();
                 path::drop_sys_cache();
                 trap::drop_local_ino_cache();
                 malloc_trim(0);
