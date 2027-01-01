@@ -64,6 +64,7 @@
 #include "open_guard.h"
 #include "path.h"
 #include "sandbox.h"
+#include "scratch.h"
 #include "shm.h"
 #include "signals.h"
 #include "start_order.h"
@@ -2297,7 +2298,7 @@ void on_exit(int status) {
     // regardless of generation or slot order. A live parent still owns
     // its child's wait status.
     struct Pending { int slot, task, pid; };
-    static thread_local Pending pending[kMaxProcs];
+    Pending pending[kMaxProcs];  // (6 KB: no thread_local, which every thread would hold)
     int count = 0;
     bool detached;
     int32_t lost_initial = 0;
@@ -3212,10 +3213,12 @@ void shed_under_pressure() {
     int64_t stamp_ns;  // held_since_ns (susp_apps), clean_at_ns (idle_cands), tracked_at_ns (swap)
     char path[256];
   };
-  static thread_local Victim victims[kMaxProcs];
-  static thread_local Victim susp_apps[kMaxProcs];
-  static thread_local Victim susp_helpers[kMaxProcs];
-  static thread_local Victim idle_cands[kMaxProcs];
+  const Scratch<Victim> room(4 * kMaxProcs);
+  Victim* const victims = room.get();
+  if (!victims) return;
+  Victim* const susp_apps = victims + kMaxProcs;
+  Victim* const susp_helpers = susp_apps + kMaxProcs;
+  Victim* const idle_cands = susp_helpers + kMaxProcs;
   int n = 0;
   int nsusp = 0;
   int nhelpers = 0;
@@ -3572,9 +3575,12 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
 // process has children that run.
 static bool poll_children(bool* exiting = nullptr) {
   struct Child { int slot; pid_t host; int32_t pid; bool detached, leaving; };
-  static thread_local Child kids[kMaxProcs];
+  const Scratch<Child> kids_room(kMaxProcs);
+  Child* const kids = kids_room.get();
   struct Retired { int slot, task; int32_t pid; };
-  static thread_local Retired retired[kMaxProcs];
+  const Scratch<Retired> retired_room(kMaxProcs);
+  Retired* const retired = retired_room.get();
+  if (!kids || !retired) return true;  // asked again later
   struct Stray { int idx; int32_t host; };
   Stray strays[kStrays];
   int n = 0, nretired = 0, nstrays = 0;
