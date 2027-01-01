@@ -66,6 +66,7 @@
 
 #include "avc.h"
 #include "block_list.h"
+#include "file_trim.h"
 #include "isa_compat.h"
 #include "loader.h"
 #include "jit.h"
@@ -1158,8 +1159,33 @@ bool drop_live(const Cpu* self = nullptr) {
 }
 }  // namespace
 
+// See file_trim.h: what the process read of the shared cache, of shared files and of the image. IDROID_IDLE_FILES=0: not.
+static void trim_files() {
+  static const bool on = !(getenv("IDROID_IDLE_FILES") && atoi(getenv("IDROID_IDLE_FILES")) == 0);
+  int pagemap = on && g_shared ? open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC) : -1;
+  if (pagemap < 0) return;
+  const auto drop = [](void* fd, uint64_t lo, uint64_t hi) { return file_trim::drop_unwritten(*static_cast<int*>(fd), lo, hi); };
+  vm::with_ro_cache(drop, &pagemap);
+  for (const file_trim::Mapping& m : file_trim::mappings()) {
+    if (m.shared) {
+      madvise(reinterpret_cast<void*>(m.a), m.b - m.a, MADV_DONTNEED);
+      continue;
+    }
+    // (in steps, so that a thread that translates waits for one at most; every write to the image holds the lock)
+    constexpr u64 kStep = 64 << 20;
+    bool go = true;
+    for (u64 a = m.a, b; go && a < m.b; a = b) {
+      b = std::min(m.b, (a | (kStep - 1)) + 1);
+      Dynarmic::A64::Jit::LockShared(*g_shared);
+      go = drop(&pagemap, a, b);
+      Dynarmic::A64::Jit::UnlockShared(*g_shared);
+    }
+  }
+  close(pagemap);
+}
+
 // Its last tick (coarse seconds); 0 before it starts. A process forked from one with a helper has none (fork keeps
-// only the forking thread) and the stale beat starts one.
+// only the forking thread), and starts one as it first runs.
 namespace {
 std::atomic<u64> g_idle_beat{0};
 
@@ -1226,6 +1252,7 @@ void idle_helper_check() {
                 path::drop_sys_cache();
                 trap::drop_local_ino_cache();
                 malloc_trim(0);
+                trim_files();
               }
               if (++idle < need || dropped) continue;
               if (g_cache_on && !g_image_loaded) {
@@ -1635,6 +1662,7 @@ extern "C" void idroid_jit_init() {
           t_cpu->dbg.tid = static_cast<int>(gettid());
           idroid::gdbstub::register_thread(&t_cpu->dbg);
         }
+        g_idle_beat.store(0);  // no helper here: with the parent's last beat none started in a process's first minute
         g_ring_lock.store(0);
         g_apply_lock.store(0);
         g_cpus_lock.store(0);

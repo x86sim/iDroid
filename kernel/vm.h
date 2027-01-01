@@ -115,7 +115,11 @@ void reset_keeping(const Range* kept, int nkept);
 // Registers the immutable read-only shared cache ranges so any subsequent write/unmap
 // overlapping them forces a full remap on the next exec.
 void set_ro_cache_ranges(const Range* ranges, int nranges);
+// (Before the write: it waits for a with_ro_cache meanwhile.)
 void note_ro_cache_write(uint64_t addr, uint64_t len);
+// Calls f(arg, lo, hi) for each of those ranges in steps, as long as nothing was noted: while it runs, no one can begin to
+// write there. f returning false ends it.
+void with_ro_cache(bool (*f)(void* arg, uint64_t lo, uint64_t hi), void* arg);
 // The shared cache's data, mapped writable whatever its initial protection. While a range is
 // as the loader mapped it, the guest turning it read-only or writable needs no host call.
 void set_cache_data(const Range* ranges, int nranges);
