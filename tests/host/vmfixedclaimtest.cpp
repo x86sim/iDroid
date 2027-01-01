@@ -23,6 +23,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
+#include <vector>
 
 #include "../../kernel/commpage.h"
 #include "../../kernel/identity.h"
@@ -428,6 +429,46 @@ static void test_exec_reservations() {
   }
 }
 
+// Ranges that fill whole chunks of the allocator's map (512 MB each) are kept without writing the map:
+// every question must be answered as by one flag a page, and such a reservation must cost no memory.
+static void test_whole_chunks() {
+  constexpr uint64_t kChunk = 0x20000000, lo = 0x880000000, pages = 6 * kChunk / vm::kPage;
+  const uint64_t before = vm::mapped_bytes();
+  std::vector<bool> used(pages);
+  uint64_t rng = 1, count = 0;
+  auto next = [&] { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+  auto fail = [&] { return vm::is_free(lo, pages * vm::kPage) != (count == 0) || vm::mapped_bytes() != before + count * vm::kPage; };
+  bool ok = true;
+  for (int i = 0; ok && i < 600; ++i) {
+    uint64_t a = next() % pages, b = next() % pages;
+    if (i % 3) a &= ~(kChunk / vm::kPage - 1), b &= ~(kChunk / vm::kPage - 1);  // often from a chunk's edge
+    if (a > b) std::swap(a, b);
+    const bool whole = a == b, take = next() & 1;
+    if (whole) a = 0, b = pages;
+    bool free = true;
+    for (uint64_t p = a; p < b; ++p) free = free && !used[p];
+    ok = vm::is_free(lo + a * vm::kPage, (b - a) * vm::kPage) == free;
+    if (take) {
+      ok = ok && vm::claim_if_free(lo + a * vm::kPage, (b - a) * vm::kPage) == free;
+      if (!free) continue;
+    } else {
+      vm::release(lo + a * vm::kPage, (b - a) * vm::kPage);
+    }
+    for (uint64_t p = a; p < b; ++p) {
+      count += take - used[p];
+      used[p] = take;
+    }
+    ok = ok && !fail();
+    for (int k = 0; ok && k < 200; ++k) {
+      const uint64_t p = k < 4 ? (k & 1 ? (k < 2 ? a : b) : (k < 2 ? a : b) - 1) : next() % pages;
+      if (p < pages) ok = vm::page_free_unlocked(lo + p * vm::kPage) == !used[p];
+    }
+  }
+  check(ok, "whole chunks answer as single pages do");
+  vm::release(lo, pages * vm::kPage);
+  check(vm::mapped_bytes() == before, "nothing is left of the chunks");
+}
+
 // The shared cache's data: turning it read-only or writable needs no host call while it is as
 // the loader mapped it, and anything else done to one range leaves only that one to the host.
 static void test_cache_data() {
@@ -565,6 +606,7 @@ int main() {
   test_exec_reservations();
   test_cache_data();
   test_claim_if_free_unit();
+  test_whole_chunks();
   test_fault_classification();
   test_deterministic_fixed_claim_toctou();
   test_concurrent_fixed_exclusivity();

@@ -682,7 +682,8 @@ void pool_watch_set_rpc_locked(gpulink::ShmRpcWatch* rpc) {
 
 void pool_watch_reset_locked(bool unmapped, bool after_fork = false) {
   gpulink::ShmRpcWatch* old = g_watch_rpc.exchange(nullptr, std::memory_order_acq_rel);
-  for (auto& b : g_watch_blocks) b.active.store(0, std::memory_order_release);
+  for (auto& b : g_watch_blocks)
+    if (b.active.load(std::memory_order_relaxed)) b.active.store(0, std::memory_order_release);
   g_pool_watch_active.store(0, std::memory_order_release);
   g_pool_watch_need_reprotect.store(false, std::memory_order_relaxed);
   if (after_fork) {

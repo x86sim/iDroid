@@ -1376,7 +1376,6 @@ void map_shared_cache(const char* guest_dir) {
       build_cache_index();
     }
   }
-  ::idroid::jit::cache_mapped(g_cache.base, g_cache.size);
   ILOG(kLoad, "shared cache base %#llx size %#llx dyld %#llx entry %#llx (ro %d ranges, wr %d maps/%d files)",
        (unsigned long long)g_cache.base, (unsigned long long)g_cache.size,
        (unsigned long long)g_cache.dyld_mh, (unsigned long long)g_cache.dyld_entry,
@@ -1770,24 +1769,45 @@ static const char* kept_dyld_path(const char* name, uint64_t& off) {
   return g_dyld_text.host_path.c_str();
 }
 
+// The file the text is kept in, as it was written. -1: there is none, or it is another's by now.
+static int open_kept_dyld_text() {
+  const DyldText& k = g_dyld_text;
+  if (k.path.empty()) return -1;
+  const int fd = open(k.path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  struct stat now;  // (not the change time: the rename that published the file set it)
+  if (fd >= 0 && (fstat(fd, &now) || now.st_dev != k.file.st_dev || now.st_ino != k.file.st_ino ||
+                  static_cast<uint64_t>(now.st_size) != k.mapped || now.st_mtim.tv_sec != k.file.st_mtim.tv_sec ||
+                  now.st_mtim.tv_nsec != k.file.st_mtim.tv_nsec)) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+const void* kept_dyld_text(uint64_t* size) {
+  *size = 0;
+  const int fd = open_kept_dyld_text();
+  if (fd < 0) return nullptr;
+  void* p = mmap(nullptr, g_dyld_text.mapped, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (p == MAP_FAILED) return nullptr;
+  *size = g_dyld_text.mapped;
+  return p;
+}
+
 // Maps the kept text at `at` and makes its trampolines, which name their sites, at `tramp`.
 static bool map_kept_dyld_text(const struct stat& of, uint64_t offset, uint64_t at, uint64_t mapped, uint64_t tramp) {
   const DyldText& k = g_dyld_text;
   if (k.path.empty() || k.mapped != mapped || k.offset != offset || !same_file(k.of, of)) return false;
-  const int fd = open(k.path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  const int fd = open_kept_dyld_text();
   if (fd < 0) return false;
-  struct stat now;  // (not the change time: the rename that published the file set it)
-  if (fstat(fd, &now) || now.st_dev != k.file.st_dev || now.st_ino != k.file.st_ino ||
-      static_cast<uint64_t>(now.st_size) != mapped || now.st_mtim.tv_sec != k.file.st_mtim.tv_sec ||
-      now.st_mtim.tv_nsec != k.file.st_mtim.tv_nsec) {
-    close(fd);
-    return false;
-  }
   std::vector<uint64_t> sites;
   for (uint32_t word : k.svc) sites.push_back(at + uint64_t{word} * 4);
-  const bool ok = emit_svc_trampoline(tramp, vm::kPage, sites) &&
-                  mmap(reinterpret_cast<void*>(at), mapped, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0) !=
-                      MAP_FAILED;
+  bool ok = IDROID_JIT || emit_svc_trampoline(tramp, vm::kPage, sites);  // (the translator needs none)
+  if (ok) {
+    ::idroid::jit::DyldTextMapping same(at, mapped);
+    ok = mmap(reinterpret_cast<void*>(at), mapped, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0) != MAP_FAILED;
+  }
   close(fd);
   return ok;
 }
@@ -1922,7 +1942,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       off += size;
     }
     uint64_t aligned_total = vm::round_up(total);
-    slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
+    slide = vm::allocate(aligned_total + vm::kPage, kDyldAt);
     if (!slide) { close(fd); return 12; }
     dyld_tramp = slide + aligned_total;
   }
@@ -1976,7 +1996,7 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           const bool whole_text = !fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr);
           const bool kept = sealed_dyld && whole_text && dyld_tramp &&
                             map_kept_dyld_text(st, base + fileoff, vmaddr, mapped, dyld_tramp);
-          if (kept) dyld_tramp = 0;  // made
+          if (kept && !IDROID_JIT) dyld_tramp = 0;  // made
           void* r = reinterpret_cast<void*>(vmaddr);
           if (!kept) r = mmap(r, mapped, prot | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd,
                               static_cast<off_t>(base + fileoff));
@@ -2031,6 +2051,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
               }
             }
           }
+          if (IDROID_JIT && !kept && sealed_dyld && whole_text && !same_file(g_dyld_text.of, st))
+            keep_dyld_text(st, host, base + fileoff, vmaddr, mapped, {});
           // write_code restores permissions a whole guest page at a time.
           // A short segment can end on a 4 KiB host boundary inside one.
           if ((initprot & 4) && whole_text)

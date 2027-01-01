@@ -7,6 +7,8 @@
 #include <dirent.h>
 #include <signal.h>
 #include <ucontext.h>
+#include <malloc.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -135,7 +137,28 @@ void probe_start_boost() {
 
 }  // namespace
 
+#if IDROID_JIT
+struct FrameBases {
+  void *text, *data, *function;
+};
+extern "C" const void* _Unwind_Find_FDE(void* pc, FrameBases* bases);
+#endif
+
 int main(int argc, char** argv) {
+#if IDROID_JIT
+  // Every process is forked from this one, and keeps both:
+  // No huge page but where one is asked for (the translations' image): where the host gives them always, a guest's or a
+  // stack's few KB took 2 MB, most of it zero. (Linux 6.18; an older one refuses, and nothing changes.)
+  prctl(PR_SET_THP_DISABLE, 1, 1 << 1 /*PR_THP_DISABLE_EXCEPT_ADVISED*/, 0, 0);
+  // glibc raises the size from which a block has a mapping of its own with each such block that is freed, and keeps twice as
+  // much free memory at the heap's end: what comes next frees one of 150 KB, and then buffers of that size went through the heap
+  // all processes share, which left them 50 MB more of their own. Given, the size stays.
+  mallopt(M_MMAP_THRESHOLD, 128 << 10);
+  // libgcc sorts this program's 18900 frame descriptions at their first use, 150 KB that each process made for itself when
+  // its first thread ended (pthread_exit unwinds).
+  FrameBases bases;
+  (void)_Unwind_Find_FDE(reinterpret_cast<void*>(&main), &bases);
+#endif
   {
     struct sigaction sa{};
     sa.sa_sigaction = host_rejects_syscall;

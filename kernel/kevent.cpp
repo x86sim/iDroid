@@ -2967,8 +2967,8 @@ static void reset_queues(bool exec) {
         epoll_ctl(g_epoll, EPOLL_CTL_DEL, (w << 6) + bit, nullptr);
         bits &= bits - 1;
       }
-      g_fd_in_epoll[w] = 0;
-      g_fd_disarmed_epoll[w] = 0;
+      if (g_fd_in_epoll[w]) g_fd_in_epoll[w] = 0;
+      if (g_fd_disarmed_epoll[w]) g_fd_disarmed_epoll[w] = 0;
     }
   } else {
     for (auto& w : g_fd_in_epoll)

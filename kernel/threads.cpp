@@ -173,8 +173,9 @@ struct Start {
 // Signals workqueue threads may leave open from one request to the next (bsdthread_ctl). Kept by a
 // forked child and across exec, as XNU's p_workq_allow_sigmask.
 std::atomic<uint32_t> g_worker_open_signals{0};
-void park_until_request(Worker* w);
+bool park_until_request(Worker* w);
 GuestRegs wq_idle_regs(const Worker* w);
+GuestRegs wq_exit_regs(const Worker* w, bool reuse);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void sync_worker_port(ThreadHost* th, Worker* w);
 
@@ -261,8 +262,12 @@ void* host_thread_main(void* arg) {
     // A new workqueue thread: build its upcall here, where waiting is allowed.
     bool first = true;
     while (!wq_start_regs(s.worker, s.kevent_flags, &s.regs)) {
-      park_until_request(s.worker);
+      const bool requested = park_until_request(s.worker);
       sync_worker_port(th, s.worker);
+      if (!requested) {
+        s.regs = wq_exit_regs(s.worker, false);
+        break;
+      }
       first = false;
       s.kevent_flags = 0;
     }
@@ -608,8 +613,30 @@ void sync_worker_port(ThreadHost* th, Worker* w) {
   }
 }
 
-// Blocks until start_worker hands this worker a request (w->req).
-void park_until_request(Worker* w) {
+// How long a worker waits for its next request before it ends: XNU's 5 s (wq_reduce_pool_window_usecs). Kept for
+// good, idle workers were three of five threads of a phone at rest. IDROID_WORKER_IDLE: seconds, 0: they stay.
+const timespec* worker_idle_limit() {
+  static const timespec limit = [] {
+    const char* e = getenv("IDROID_WORKER_IDLE");
+    return timespec{e && *e ? atol(e) : 5, 0};
+  }();
+  return limit.tv_sec > 0 ? &limit : nullptr;
+}
+
+// Takes a worker that waited long enough off the idle list. False: a request has just been handed to it.
+bool leave_idle(Worker* w) {
+  Hold h(g_wq_lock);
+  for (Worker** at = &g_idle; *at; at = &(*at)->next_idle) {
+    if (*at != w) continue;
+    *at = w->next_idle;
+    w->next_idle = nullptr;
+    return true;
+  }
+  return false;
+}
+
+// Blocks until start_worker hands this worker a request (w->req). False: none came for long, and none will: the worker ends.
+bool park_until_request(Worker* w) {
   t_constrained_worker = false;
   uint32_t park;
   {
@@ -630,7 +657,7 @@ void park_until_request(Worker* w) {
       w->constrained = c;
       w->blocked = false;
       t_constrained_worker = c;
-      return;
+      return true;
     }
     w->wake.store(0, std::memory_order_release);
     w->next_idle = g_idle;
@@ -644,13 +671,15 @@ void park_until_request(Worker* w) {
   while (!w->wake.load(std::memory_order_acquire)) {
     end_if_terminating();
     if (!shm::spin_for_change(shm::SpinSite::kWorker, 0, &w->wake, 0, nullptr, &g_parks, park)) {
-      futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+      const bool late = futex(&w->wake, FUTEX_WAIT_PRIVATE, 0, worker_idle_limit()) < 0 && errno == ETIMEDOUT;
 #if IDROID_JIT
       gdbstub::poll_request();
 #endif
+      if (late && leave_idle(w)) return false;
     }
   }
   t_constrained_worker = w->constrained;
+  return true;
 }
 
 void wake_pending_after_block() {
@@ -706,6 +735,15 @@ GuestRegs wq_idle_regs(const Worker* w) {
   return r;
 }
 
+// Enters _pthread_wqthread to end: libpthread runs the thread's destructors and terminates it, its stack with it.
+GuestRegs wq_exit_regs(const Worker* w, bool reuse) {
+  GuestRegs r = wq_idle_regs(w);
+  r.x[4] = 0x00200000 /*TSD_BASE_SET*/ | 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | 4 /*legacy, as XNU's cleanup*/ |
+           (reuse ? 0x00020000 /*REUSE*/ : 0);
+  r.x[5] = ~0ull;  // WORKQ_EXIT_THREAD_NKEVENT
+  return r;
+}
+
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
   t_constrained_worker = w->constrained;
   if (!flags) flags = w->req.upcall_flags;
@@ -747,9 +785,10 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     w->serving_wl = 0;
     w->is_manager = false;
     while (true) {
-      park_until_request(w);
+      const bool requested = park_until_request(w);
       sync_worker_port(c.th, w);
-      if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
+      if (!requested) r = wq_exit_regs(w, true);
+      if (!requested || wq_regs(*w, w->req.upcall_flags, true, &r)) break;
     }
     restart(c, r);
     return true;
@@ -764,9 +803,10 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
     wq_regs(*w, 0, true, &ignored, changes, nchanges);
   }
   while (true) {
-    park_until_request(w);
+    const bool requested = park_until_request(w);
     sync_worker_port(c.th, w);
-    if (wq_regs(*w, w->req.upcall_flags, true, &r)) break;
+    if (!requested) r = wq_exit_regs(w, true);
+    if (!requested || wq_regs(*w, w->req.upcall_flags, true, &r)) break;
   }
   restart(c, r);
   return true;

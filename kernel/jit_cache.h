@@ -19,10 +19,24 @@ namespace idroid::jit {
 inline void set_cache_dir(const char*) {}
 inline void set_block_list(const char*) {}
 inline int write_block_list(const char*, const char*) { return 1; }
-inline void cache_mapped(uint64_t, uint64_t) {}
+inline void cache_mapped(uint64_t, uint64_t, uint64_t, uint64_t) {}
 inline void quiet_cache_notes(bool) {}
 inline void cache_code_changed(uint64_t, uint64_t) {}
+inline void drop_old_program() {}
+struct DyldTextMapping {
+  DyldTextMapping(uint64_t, uint64_t) {}
+};
 #else
+// While one lives, a mapping at [at, at + size) is dyld's text, the same in every process (loader::kept_dyld_text). Where
+// that is loader::kDyldAt the image has its code, and drops none of it.
+struct DyldTextMapping {
+  DyldTextMapping(uint64_t at, uint64_t size);
+  ~DyldTextMapping();
+};
+// An exec, before the new program's first instruction: what the old one translated goes. Dropped later as
+// a changed mapping, every block was unlinked first, which wrote to each of its pages: every process launchd
+// started had 1 MB of launchd's and xpcproxy's dead code of its own.
+void drop_old_program();
 // While on, mappings within the shared cache's range drop no translations (a remap of the same cache at exec, whose
 // words that differ are named after it with cache_code_changed).
 void quiet_cache_notes(bool on);
@@ -32,7 +46,7 @@ void set_cache_dir(const char* dir);
 // The list of blocks a new device's first image is made from (block_list.h), and ikernel --jit-list, which writes one.
 void set_block_list(const char* path);
 int write_block_list(const char* image, const char* out);
-// The shared cache is mapped at [base, base + size): the first process loads the saved translations
-void cache_mapped(uint64_t base, uint64_t size);
+// The shared cache is mapped at [base, base + size) and dyld at `dyld`: the first process loads the saved translations
+void cache_mapped(uint64_t base, uint64_t size, uint64_t dyld, uint64_t dyld_entry);
 #endif
 }  // namespace idroid::jit

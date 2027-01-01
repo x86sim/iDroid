@@ -16,6 +16,12 @@ static ssize_t pread(int fd, void* dst, size_t size, off_t offset) {
 }
 #include "../../kernel/loader.cpp"
 
+#if IDROID_JIT
+// (kernel/jit.cpp's: no translations here)
+idroid::jit::DyldTextMapping::DyldTextMapping(uint64_t, uint64_t) {}
+idroid::jit::DyldTextMapping::~DyldTextMapping() {}
+#endif
+
 static bool test_mac;
 bool idroid::identity::mac() { return test_mac; }
 uint32_t idroid::g_log_mask;
@@ -119,6 +125,10 @@ static void check_kept_dyld_text() {
   keep_dyld_text(of, "/dyld", 64, ours, len, {ours + 8});
   assert(!g_dyld_text.path.empty());
   assert(map_kept_dyld_text(of, 64, at, len, tramp) && first(at) == 1);
+  uint64_t size;
+  const void* read = kept_dyld_text(&size);
+  assert(read && size == len && memcmp(read, reinterpret_cast<const void*>(at), len) == 0);
+  munmap(const_cast<void*>(read), size);
   uint64_t off = 4;
   assert(kept_dyld_path(g_dyld_text.path.c_str(), off) && off == 68);
   assert(kept_dyld_path((g_dyld_text.path + " (deleted)").c_str(), off));
@@ -132,6 +142,7 @@ static void check_kept_dyld_text() {
   g_dyld_text = known;
   const uint64_t untouched = page(3);
   assert(!map_kept_dyld_text(of, 64, untouched, len, page(0)) && first(untouched) == 3);
+  assert(!kept_dyld_text(&size) && !size);
   assert(first(at) == 1);  // a mapping made before stays as it was
   unlink(known.path.c_str());
   rmdir(idroid::path::shm_dir());
@@ -173,7 +184,7 @@ int main() {
   if (!mkdtemp(shm_path)) std::abort();
   check_macho_header();
   check_segment_bounds();
-  if (!IDROID_JIT) check_kept_dyld_text();  // (the translator needs no trampolines in dyld, so no text is kept)
+  check_kept_dyld_text();
   check_restore_failure();
   check_self_test_import();
 }

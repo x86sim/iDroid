@@ -61,11 +61,13 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "avc.h"
 #include "block_list.h"
 #include "isa_compat.h"
+#include "loader.h"
 #include "jit.h"
 #include "gdbstub.h"
 #include "prof.h"
@@ -337,6 +339,13 @@ char g_cache_dir[4096];
 u64 g_cache_lo = 0, g_cache_hi = 0;
 uint8_t g_cache_uuid[16];
 u64 g_cache_key = 0;
+// dyld's text, which the image covers as well: every program starts in it, always at the same address, and has unmapped it
+// some milliseconds later. Each process translated its 2000 blocks for itself (0.5 MB with their records). g_dyld_hi is 0
+// without an image; what is mapped there that holds no code, or dyld's text again, drops nothing (note_mapping).
+constexpr u64 kDyldLo = loader::kDyldAt;
+u64 g_dyld_hi = 0, g_dyld_entry = 0;
+bool g_dyld_mapping = false;  // now (DyldTextMapping)
+u64 image_lo() { return g_dyld_hi ? std::min(kDyldLo, g_cache_lo) : g_cache_lo; }
 thread_local u32 t_svcs __attribute__((tls_model("initial-exec"))) = 0;
 void cache_tick();
 void idle_helper_check();
@@ -914,8 +923,14 @@ T build_read(u64 a) {
   return v;
 }
 struct BuildCallbacks final : Dynarmic::A64::UserCallbacks {
+  const uint8_t* dyld = nullptr;  // its kept text: what is at its address now may be anything
   std::optional<u32> MemoryReadCode(u64 a) override {
     stack_trim::t_deep = true;  // only a translation reads code
+    if (const u64 at = (a & kTbi) - kDyldLo; at < g_dyld_hi - kDyldLo && g_dyld_hi) {
+      u32 w;
+      memcpy(&w, dyld + at, sizeof w);
+      return w;
+    }
     return code_word(a);
   }
   uint8_t MemoryRead8(u64 a) override { return build_read<uint8_t>(a); }
@@ -938,12 +953,27 @@ struct BuildCallbacks final : Dynarmic::A64::UserCallbacks {
 };
 
 // Translates `order`'s blocks in a translator of its own and puts them in place as the image: its size, 0 for none.
-size_t build_image(const std::vector<u64>& order, const char* image) {
+size_t build_image(std::vector<u64> order, const char* image) {
   Dynarmic::A64::UserConfig cfg = g_shared_cfg;
   // In ikernel's own memory: the prelude's thunks load this address, and a thread's heap (above 4 GB) takes a longer
   // instruction than a process's callbacks (the main heap) do; an image with a prelude of another size is refused.
   alignas(BuildCallbacks) static char callbacks[sizeof(BuildCallbacks)];
-  cfg.callbacks = new (callbacks) BuildCallbacks;
+  auto* read = new (callbacks) BuildCallbacks;
+  cfg.callbacks = read;
+  u64 dyld_size = 0;
+  const void* dyld = loader::kept_dyld_text(&dyld_size);
+  read->dyld = static_cast<const uint8_t*>(dyld);
+  struct Unmap {
+    const void* p;
+    u64 n;
+    ~Unmap() {
+      if (p) munmap(const_cast<void*>(p), n);
+    }
+  } unmap{dyld, dyld_size};
+  std::erase_if(order, [&](u64 d) {  // (an older image's blocks: with dyld's, which are found anew below)
+    const u64 pc = d & block_list::kPc;
+    return pc < g_cache_lo || pc >= g_cache_hi;
+  });
   cfg.only_translates = true;
   auto sc = Dynarmic::A64::Jit::MakeSharedCode(cfg);
   Dynarmic::A64::Jit jit(cfg, sc);
@@ -953,9 +983,24 @@ size_t build_image(const std::vector<u64>& order, const char* image) {
   std::vector<u64> next;
   for (u64 d : order)
     while (next.clear(), jit.PretranslateCollect(d, next) && !next.empty() && std::binary_search(wanted.begin(), wanted.end(), next.back())) d = next.back();
+  // dyld needs no list: from its entry and the start of each function (pacibsp) wherever branches and returns lead
+  if (dyld && g_dyld_hi == kDyldLo + dyld_size) {
+    std::vector<u64> todo{g_dyld_entry};
+    for (u64 at = 0; at < dyld_size; at += 4)
+      if (*read->MemoryReadCode(kDyldLo + at) == 0xd503237f) todo.push_back(kDyldLo + at);
+    std::unordered_set<u64> seen(todo.begin(), todo.end());
+    while (!todo.empty()) {
+      const u64 d = todo.back();
+      todo.pop_back();
+      next.clear();
+      jit.PretranslateCollect(d, next);
+      for (u64 n : next)
+        if (const u64 pc = n & block_list::kPc; pc >= kDyldLo && pc < g_dyld_hi && seen.insert(n).second) todo.push_back(n);
+    }
+  }
   char tmp[4300];
   snprintf(tmp, sizeof tmp, "%s.union.%d", image, getpid());
-  const size_t bytes = Dynarmic::A64::Jit::SavePersistentCache(*sc, tmp, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi);
+  const size_t bytes = Dynarmic::A64::Jit::SavePersistentCache(*sc, tmp, g_cache_uuid, g_cache_key, image_lo(), g_cache_hi);
   if (bytes && rename(tmp, image) == 0) return bytes;
   unlink(tmp);
   return 0;
@@ -1086,7 +1131,8 @@ void jit_stats() {
 // over. The trainer keeps its translations until its image is saved. Guest threads are held out of translated code
 // for the drop (g_hold); one inside it means not idle after all, and the drop waits for the next tick.
 namespace {
-bool drop_live() {
+// `self`: the calling thread's own, which has left translated code for good (drop_old_program)
+bool drop_live(const Cpu* self = nullptr) {
   if (!g_shared) return false;
   g_hold.store(1, std::memory_order_seq_cst);
   std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1094,7 +1140,7 @@ bool drop_live() {
   {
     SpinHold h(g_cpus_lock);
     for (Cpu* c : g_cpus)
-      if (c && c->in_run) busy = true;
+      if (c && c != self && c->in_run) busy = true;
   }
   size_t bytes = 0;
   if (!busy) bytes = Dynarmic::A64::Jit::DropLiveTranslations(*g_shared);
@@ -1332,7 +1378,7 @@ void drop_old_images() {
 }
 }  // namespace
 
-void cache_mapped(uint64_t base, uint64_t size) {
+void cache_mapped(uint64_t base, uint64_t size, uint64_t dyld, uint64_t dyld_entry) {
   // the first process only (a fork keeps what it loaded), before any guest code ran
   static bool once = false;
   if (!g_cache_on || once || !g_shared || !size) return;
@@ -1340,6 +1386,12 @@ void cache_mapped(uint64_t base, uint64_t size) {
   memcpy(g_cache_uuid, reinterpret_cast<const void*>(base + 0x58), 16);  // dyld_cache_header.uuid
   g_cache_lo = base;
   g_cache_hi = base + size;
+  u64 text = 0;
+  if (const void* kept = loader::kept_dyld_text(&text)) munmap(const_cast<void*>(kept), text);
+  if (text && dyld == kDyldLo && kDyldLo + text <= base) {
+    g_dyld_hi = kDyldLo + text;
+    g_dyld_entry = dyld_entry;
+  }
   if (getenv("IDROID_JIT_CACHE_LOAD") && atoi(getenv("IDROID_JIT_CACHE_LOAD")) == 0) return;
   char path[4200];
   cache_path(path, sizeof path, ".bin");
@@ -1356,7 +1408,7 @@ void cache_mapped(uint64_t base, uint64_t size) {
   // the mappings noted so far (the cache itself, the first program) precede every translation: none is to drop.
   // Applied later they would invalidate the loaded image's blocks (writing to its pages in every process).
   g_applied.store(g_gen.load(std::memory_order_acquire), std::memory_order_release);
-  const size_t n = Dynarmic::A64::Jit::LoadPersistentCache(*g_shared, path, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi, true);
+  const size_t n = Dynarmic::A64::Jit::LoadPersistentCache(*g_shared, path, g_cache_uuid, g_cache_key, image_lo(), g_cache_hi, true);
   g_image_loaded = n != 0;
   if (n) {
     // in use (drop_old_images); the time it was written is part of its .map's name
@@ -1364,8 +1416,10 @@ void cache_mapped(uint64_t base, uint64_t size) {
     utimensat(AT_FDCWD, path, used, 0);
     drop_old_images();
   }
+  if (!n) g_dyld_hi = 0;
+  const size_t fallbacks = n ? Dynarmic::A64::Jit::MakeImageFallbacks(*g_shared) : 0;  // every process is forked from this one
   clock_gettime(CLOCK_MONOTONIC, &t1);
-  logf("jit cache: loaded %zu blocks from %s (%.1f MB, %.0f ms)", n, path, st.st_size / 1048576.0,
+  logf("jit cache: loaded %zu blocks from %s (%.1f MB, %zu fallbacks, %.0f ms)", n, path, st.st_size / 1048576.0, fallbacks,
        (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
 }
 
@@ -1375,15 +1429,25 @@ bool g_quiet_cache = false;
 
 void quiet_cache_notes(bool on) { g_quiet_cache = on; }
 
-// Guest mappings changed: their old translations go (by each thread before it next runs).
-void note_mapping(uint64_t addr, uint64_t len) {
+DyldTextMapping::DyldTextMapping(uint64_t at, uint64_t size) {
+  g_dyld_mapping = g_image_loaded && at == kDyldLo && at + size == g_dyld_hi;
+}
+DyldTextMapping::~DyldTextMapping() { g_dyld_mapping = false; }
+
+// Guest mappings changed: their old translations go (by each thread before it next runs). `code`: what is there now may run.
+void note_mapping(uint64_t addr, uint64_t len, bool code) {
   if (!len || addr >= vm::guest_hi() || addr + len <= vm::reserved_lo()) return;
+  if (g_image_loaded && (!code || g_dyld_mapping) && addr < g_dyld_hi && addr + len > kDyldLo) {
+    if (addr < kDyldLo) note_mapping(addr, kDyldLo - addr, code);
+    if (addr + len > g_dyld_hi) note_mapping(g_dyld_hi, addr + len - g_dyld_hi, code);
+    return;
+  }
   // Quiet (a remap of the same cache as another variant): the cache's range is left out, the rest goes as before.
   // vm::reset's PROT_NONE over the whole guest range is one such mapping: taken whole, it dropped every block of the
   // shared image and unpatched every site into them, writing to all of the image's pages.
   if (g_quiet_cache && g_cache_hi && addr < g_cache_hi && addr + len > g_cache_lo) {
-    if (addr < g_cache_lo) note_mapping(addr, g_cache_lo - addr);
-    if (addr + len > g_cache_hi) note_mapping(g_cache_hi, addr + len - g_cache_hi);
+    if (addr < g_cache_lo) note_mapping(addr, g_cache_lo - addr, code);
+    if (addr + len > g_cache_hi) note_mapping(g_cache_hi, addr + len - g_cache_hi, code);
     return;
   }
   SpinHold h(g_ring_lock);
@@ -1392,10 +1456,17 @@ void note_mapping(uint64_t addr, uint64_t len) {
   g_gen.store(g + 1, std::memory_order_release);
 }
 
+void drop_old_program() {
+  // Without an image a fork's translations of the shared cache are all a new program has of it.
+  if (!g_image_loaded || drop_live(t_cpu)) return;
+  // Some other thread runs still: what the old program had where dyld is now (note_mapping left it) goes one by one.
+  if (g_dyld_hi) note_mapping(kDyldLo, g_dyld_hi - kDyldLo, true);
+}
+
 void cache_code_changed(uint64_t addr, uint64_t len) {
   const bool q = g_quiet_cache;
   g_quiet_cache = false;
-  note_mapping(addr, len);
+  note_mapping(addr, len, true);
   g_quiet_cache = q;
 }
 
@@ -1568,7 +1639,7 @@ extern "C" void idroid_jit_init() {
         g_apply_lock.store(0);
         g_cpus_lock.store(0);
         for (Cpu*& p : g_cpus)
-          if (p != t_cpu) p = nullptr;
+          if (p && p != t_cpu) p = nullptr;
       });
 }
 
@@ -1582,17 +1653,17 @@ void* __real_mremap(void* old, size_t old_len, size_t new_len, int flags, ...);
 
 void* __wrap_mmap(void* a, size_t len, int prot, int flags, int fd, off_t off) {
   void* r = __real_mmap(a, len, prot, flags, fd, off);
-  if (r != MAP_FAILED) idroid::jit::note_mapping(reinterpret_cast<uint64_t>(r), len);
+  if (r != MAP_FAILED) idroid::jit::note_mapping(reinterpret_cast<uint64_t>(r), len, prot & PROT_EXEC);
   return r;
 }
 int __wrap_munmap(void* a, size_t len) {
   int r = __real_munmap(a, len);
-  if (r == 0) idroid::jit::note_mapping(reinterpret_cast<uint64_t>(a), len);
+  if (r == 0) idroid::jit::note_mapping(reinterpret_cast<uint64_t>(a), len, false);
   return r;
 }
 int __wrap_mprotect(void* a, size_t len, int prot) {
   int r = __real_mprotect(a, len, prot);
-  if (r == 0 && (prot & PROT_EXEC)) idroid::jit::note_mapping(reinterpret_cast<uint64_t>(a), len);
+  if (r == 0 && (prot & PROT_EXEC)) idroid::jit::note_mapping(reinterpret_cast<uint64_t>(a), len, true);
   return r;
 }
 void* __wrap_mremap(void* old, size_t old_len, size_t new_len, int flags, ...) {
@@ -1605,8 +1676,8 @@ void* __wrap_mremap(void* old, size_t old_len, size_t new_len, int flags, ...) {
   }
   void* r = __real_mremap(old, old_len, new_len, flags, want);
   if (r != MAP_FAILED) {
-    idroid::jit::note_mapping(reinterpret_cast<uint64_t>(old), old_len);
-    idroid::jit::note_mapping(reinterpret_cast<uint64_t>(r), new_len);
+    idroid::jit::note_mapping(reinterpret_cast<uint64_t>(old), old_len, false);
+    idroid::jit::note_mapping(reinterpret_cast<uint64_t>(r), new_len, true);
   }
   return r;
 }

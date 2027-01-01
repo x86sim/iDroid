@@ -53,6 +53,7 @@
 #include "cpu_topo.h"
 #include "darwin.h"
 #include "ipc.h"
+#include "jit_cache.h"
 #include "jetsam.h"
 #include "kevent.h"
 #if IDROID_JIT
@@ -2110,6 +2111,8 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
     shm::futex_wake_all(&self().spawn_state);
     fatal("cannot load dyld: errno %d", e);
   }
+  // (the first process: its image has dyld's code too, which is kept now)
+  ::idroid::jit::cache_mapped(loader::g_cache.base, loader::g_cache.size, dyld.mh, dyld.entry);
   publish_dyld(dyld, notify_exec);
   if (home_cores::until && home_cores::needs_watcher(
           !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
@@ -2173,6 +2176,7 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
 #if IDROID_JIT
   gdbstub::init_from_env(envp_in);
 #endif
+  ::idroid::jit::drop_old_program();
   idroid_enter_guest_regs(&r.x[0]);
 }
 

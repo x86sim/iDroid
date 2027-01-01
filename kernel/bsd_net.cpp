@@ -63,6 +63,7 @@
 #include "tcp_endpoints.h"
 #include "trap.h"
 #include "vm.h"
+#include "zero_used.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
 
@@ -6169,7 +6170,7 @@ void necp_reset(NecpReset how) {
     // Both Fork and Spawn children inherit any parent-thread shared_ptr reference
     // count without that thread; force-close the inherited auxiliary fd immediately.
     reset_carplay_mdns(/*force_close=*/true);
-    for (auto& w : g_local_dgram_state) w.store(0, std::memory_order_relaxed);
+    zero_used(g_local_dgram_state);
   } else {
     // Guest exec replaces the image in the same Linux process (SOCK_CLOEXEC never fires).
     reset_carplay_mdns(/*force_close=*/false);

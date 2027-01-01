@@ -27,6 +27,7 @@
 #include "shm.h"
 #include "signals.h"
 #include "gen/trap_names.inc"
+#include "zero_used.h"
 
 namespace idroid::bsd_aio {
 namespace {
@@ -500,7 +501,7 @@ bool call(int num, const uint64_t* a, Sys* out, const Ops& ops, ThreadHost* th) 
 
 void reset() {
   g_lock.s_.store(0, std::memory_order_relaxed);
-  memset(g_entries, 0, sizeof g_entries);
+  zero_used(g_entries);
   g_entry_end = 0;
   g_next_gen = 1;
   g_seq.fetch_add(1, std::memory_order_relaxed);
