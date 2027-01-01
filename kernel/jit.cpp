@@ -61,7 +61,6 @@
 #include <optional>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
 #include "avc.h"
@@ -945,13 +944,15 @@ size_t build_image(const std::vector<u64>& order, const char* image) {
   // instruction than a process's callbacks (the main heap) do; an image with a prelude of another size is refused.
   alignas(BuildCallbacks) static char callbacks[sizeof(BuildCallbacks)];
   cfg.callbacks = new (callbacks) BuildCallbacks;
+  cfg.only_translates = true;
   auto sc = Dynarmic::A64::Jit::MakeSharedCode(cfg);
   Dynarmic::A64::Jit jit(cfg, sc);
   // After a block comes the one it goes on to (the last successor), which then starts where the jump to it was
-  const std::unordered_set<u64> wanted(order.begin(), order.end());
+  std::vector<u64> wanted = order;
+  std::sort(wanted.begin(), wanted.end());
   std::vector<u64> next;
   for (u64 d : order)
-    while (next.clear(), jit.PretranslateCollect(d, next) && !next.empty() && wanted.count(next.back())) d = next.back();
+    while (next.clear(), jit.PretranslateCollect(d, next) && !next.empty() && std::binary_search(wanted.begin(), wanted.end(), next.back())) d = next.back();
   char tmp[4300];
   snprintf(tmp, sizeof tmp, "%s.union.%d", image, getpid());
   const size_t bytes = Dynarmic::A64::Jit::SavePersistentCache(*sc, tmp, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi);
@@ -970,7 +971,6 @@ void union_build() {
   cache_path(image, sizeof image, ".bin");
   cache_path(dir, sizeof dir, ".live");
   std::vector<u64> order = Dynarmic::A64::Jit::ReadPersistentDescriptors(image, g_cache_uuid, g_cache_key);
-  std::unordered_set<u64> have(order.begin(), order.end());
   const size_t old = order.size();
   std::vector<std::string> read;
   if (DIR* d = opendir(dir)) {
@@ -980,13 +980,17 @@ void union_build() {
       FILE* f = fopen(p.c_str(), "rb");
       if (!f) continue;
       u64 v;
-      while (fread(&v, sizeof v, 1, f) == 1)
-        if (have.insert(v).second) order.push_back(v);
+      while (fread(&v, sizeof v, 1, f) == 1) order.push_back(v);
       fclose(f);
       read.push_back(p);
     }
     closedir(d);
   }
+  // In the guest's order: the processes' files list blocks as a hash table holds them, and code laid out so had a
+  // launch wait for code from memory 70 % of its cycles.
+  constexpr u64 kPc = (u64{1} << 56) - 1;
+  std::sort(order.begin(), order.end(), [](u64 a, u64 b) { return (a & kPc) != (b & kPc) ? (a & kPc) < (b & kPc) : a < b; });
+  order.erase(std::unique(order.begin(), order.end()), order.end());
   // a fiftieth of the image: made for less, a Mac's (3.9 million blocks) took a core for 23 s every 10 min of new apps
   const char* e = getenv("IDROID_JIT_UNION_MIN");
   const long min_new = e && *e ? atol(e) : std::max<long>(4000, static_cast<long>(old / 50));
@@ -995,16 +999,13 @@ void union_build() {
     g_union_busy.store(0);
     return;
   }
-  // In the guest's order: the processes' files list blocks as a hash table holds them, and code laid out so had a
-  // launch wait for code from memory 70 % of its cycles.
-  constexpr u64 kPc = (u64{1} << 56) - 1;
-  std::sort(order.begin(), order.end(), [](u64 a, u64 b) { return (a & kPc) != (b & kPc) ? (a & kPc) < (b & kPc) : a < b; });
   const size_t bytes = build_image(order, image);
   if (bytes)
     for (const std::string& p : read) unlink(p.c_str());
   clock_gettime(CLOCK_MONOTONIC, &t1);
   logf("jit cache: union image %s: %zu blocks (%zu from %zu processes' files), %.1f MB, %.1f s", bytes ? "saved" : "not saved",
        order.size(), added, read.size(), bytes / 1048576.0, (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+  malloc_trim(0);  // SpringBoard kept 240 MB of what this took
   g_union_busy.store(0);
 }
 
