@@ -71,8 +71,10 @@
 #include "prof.h"
 #include "jit_cache.h"
 #include "log.h"
+#include "path.h"
 #include "pthread_cancel.h"
 #include "signals.h"
+#include "stack_trim.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -466,7 +468,10 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
     return ok;
   }
 
-  std::optional<u32> MemoryReadCode(u64 a) override { return code_word(a); }
+  std::optional<u32> MemoryReadCode(u64 a) override {
+    stack_trim::t_deep = true;  // only a translation reads code
+    return code_word(a);
+  }
   uint8_t MemoryRead8(u64 a) override { return rd<uint8_t>(a); }
   uint16_t MemoryRead16(u64 a) override { return rd<uint16_t>(a); }
   u32 MemoryRead32(u64 a) override { return rd<u32>(a); }
@@ -658,7 +663,10 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
 // so they go on to the calling thread's Cpu.
 struct Forward final : Dynarmic::A64::UserCallbacks {
   static Cpu& T() { return *t_cpu; }
-  std::optional<u32> MemoryReadCode(u64 a) override { return code_word(a); }
+  std::optional<u32> MemoryReadCode(u64 a) override {
+    stack_trim::t_deep = true;  // only a translation reads code
+    return code_word(a);
+  }
   uint8_t MemoryRead8(u64 a) override { return T().MemoryRead8(a); }
   uint16_t MemoryRead16(u64 a) override { return T().MemoryRead16(a); }
   u32 MemoryRead32(u64 a) override { return T().MemoryRead32(a); }
@@ -905,7 +913,10 @@ T build_read(u64 a) {
   return v;
 }
 struct BuildCallbacks final : Dynarmic::A64::UserCallbacks {
-  std::optional<u32> MemoryReadCode(u64 a) override { return code_word(a); }
+  std::optional<u32> MemoryReadCode(u64 a) override {
+    stack_trim::t_deep = true;  // only a translation reads code
+    return code_word(a);
+  }
   uint8_t MemoryRead8(u64 a) override { return build_read<uint8_t>(a); }
   uint16_t MemoryRead16(u64 a) override { return build_read<uint16_t>(a); }
   u32 MemoryRead32(u64 a) override { return build_read<u32>(a); }
@@ -1141,7 +1152,7 @@ void idle_helper_check() {
             };
             u64 last = cpu();
             long idle = 0;
-            bool dropped = false;
+            bool dropped = false, napped = false;
             for (;;) {
               g_idle_beat.store(coarse_now_s(), std::memory_order_relaxed);
               timespec d{tick, 0};
@@ -1152,8 +1163,19 @@ void idle_helper_check() {
               last = now;
               if (!quiet) {
                 idle = 0;
-                dropped = false;
+                dropped = napped = false;
                 continue;
+              }
+              // First, after one quiet tick, what fills again by itself when the process wakes: the table of block
+              // lookups (1 MB), the caches of paths (1.1 MB) and what is free in the heap. Many daemons wake too often
+              // for the drop below. IDROID_IDLE_NAP=0: not.
+              static const bool nap = num("IDROID_IDLE_NAP", 1) != 0;
+              if (nap && !napped) {
+                napped = true;
+                if (g_shared) Dynarmic::A64::Jit::DropFastDispatch(*g_shared);
+                path::drop_sys_cache();
+                trap::drop_local_ino_cache();
+                malloc_trim(0);
               }
               if (++idle < need || dropped) continue;
               if (g_cache_on && !g_image_loaded) {

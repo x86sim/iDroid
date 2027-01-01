@@ -64,6 +64,7 @@
 #include "open_guard.h"
 #include "path.h"
 #include "sandbox.h"
+#include "heap_seal.h"
 #include "scratch.h"
 #include "shm.h"
 #include "signals.h"
@@ -105,6 +106,8 @@ std::atomic<uint32_t> g_reaper{kIdle};
 bool g_frame_thread_sent = false;
 
 pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
+  static std::atomic<bool> sealed{false};
+  if (::getpid() == 1 && !sealed.exchange(true)) heap_seal::fill_holes();
   start_boost::begin(start_boost::kForkNs);
   loader::stop_cache_prefetch();
   mig::before_fork();

@@ -214,6 +214,8 @@ int resolve_stat(const char* guest, bool follow_last, char* host_out, struct sta
 // For a resolved guest path, the inode of a directory the walker already saw on
 // the sealed macOS system volume. Zero for a miss, a link or a mutable path.
 uint64_t cached_sealed_directory_inode(const char* guest);
+// Gives back the memory of this process's cache of system paths (an idle process's: jit.cpp).
+void drop_sys_cache();
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS),
