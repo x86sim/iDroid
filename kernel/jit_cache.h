@@ -17,6 +17,8 @@
 namespace idroid::jit {
 #if defined(__aarch64__) || defined(__arm64__)
 inline void set_cache_dir(const char*) {}
+inline void set_block_list(const char*) {}
+inline int write_block_list(const char*, const char*) { return 1; }
 inline void cache_mapped(uint64_t, uint64_t) {}
 inline void quiet_cache_notes(bool) {}
 inline void cache_code_changed(uint64_t, uint64_t) {}
@@ -27,6 +29,9 @@ void quiet_cache_notes(bool on);
 // The shared cache's code at [addr, addr + len) changed: its translations go.
 void cache_code_changed(uint64_t addr, uint64_t len);
 void set_cache_dir(const char* dir);
+// The list of blocks a new device's first image is made from (block_list.h), and ikernel --jit-list, which writes one.
+void set_block_list(const char* path);
+int write_block_list(const char* image, const char* out);
 // The shared cache is mapped at [base, base + size): the first process loads the saved translations
 void cache_mapped(uint64_t base, uint64_t size);
 #endif

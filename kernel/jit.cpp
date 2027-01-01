@@ -65,6 +65,7 @@
 #include <vector>
 
 #include "avc.h"
+#include "block_list.h"
 #include "isa_compat.h"
 #include "jit.h"
 #include "gdbstub.h"
@@ -1202,6 +1203,24 @@ void idle_helper_check() {
 }
 }  // namespace
 
+static std::string g_block_list;  // (ikernel --jit-blocks)
+void set_block_list(const char* path) { g_block_list = path ? path : ""; }
+
+// ikernel --jit-list IMAGE OUT: the blocks of an image (<cache dir>/*.bin) as a list to ship
+int write_block_list(const char* image, const char* out) {
+  uint8_t head[24] = {};
+  FILE* f = fopen(image, "rbe");
+  const bool got = f && fread(head, sizeof head, 1, f) == 1;
+  if (f) fclose(f);
+  const std::vector<u64> blocks = got ? Dynarmic::A64::Jit::ReadPersistentDescriptors(image, head + 8, 0) : std::vector<u64>{};
+  const std::string list = block_list::encode(blocks, head + 8);
+  f = blocks.empty() ? nullptr : fopen(out, "wbe");
+  const bool ok = f && fwrite(list.data(), 1, list.size(), f) == list.size();
+  if (f && (fclose(f) != 0 || !ok)) f = nullptr;
+  fprintf(stderr, "%s: %zu blocks, %zu bytes\n", f ? out : "no list written", blocks.size(), list.size());
+  return f ? 0 : 1;
+}
+
 void set_cache_dir(const char* dir) {
   if (!dir || !*dir) return;
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", dir);
@@ -1261,6 +1280,8 @@ bool migrate_image(const char* image) {
     }
     closedir(d);
   }
+  const bool shipped = from.empty();  // a new device: from the list that came with ikernel, if one did
+  if (shipped) from = g_block_list;
   if (from.empty()) return false;
   timespec t0, t1;
   clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -1268,14 +1289,15 @@ bool migrate_image(const char* image) {
   if (pid == 0) {
     signal(SIGALRM, SIG_DFL);
     alarm(120);
-    const std::vector<u64> order = Dynarmic::A64::Jit::ReadPersistentDescriptors(from, g_cache_uuid, 0);
+    const std::vector<u64> order = shipped ? block_list::decode(block_list::read_file(from.c_str()), g_cache_uuid)
+                                           : Dynarmic::A64::Jit::ReadPersistentDescriptors(from, g_cache_uuid, 0);
     _exit(!order.empty() && build_image(order, image) ? 0 : 1);
   }
   int status = 1;
   while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {
   }
   clock_gettime(CLOCK_MONOTONIC, &t1);
-  logf("jit cache: %s from another build's %s in %.1f s", status == 0 ? "made" : "not made", from.c_str(),
+  logf("jit cache: %s from %s %s in %.1f s", status == 0 ? "made" : "not made", shipped ? "the list" : "another build's", from.c_str(),
        (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
   return status == 0;
 }
