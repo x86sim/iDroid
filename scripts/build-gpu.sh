@@ -258,7 +258,7 @@ build_bundle() {
     echo "built $B (wire $WIRE)"
     # The watch's: the same objects linked once more and marked as watchOS's. The watchOS SDK
     # has no Metal, IOKit or IOSurface to build against; the watch's firmware has all three
-    # under the same names, less two constants of Metal that compat/watch defines.
+    # under the same names, less a constant of Metal that compat/watch defines.
     local W=$GPU_OUT/bundle-watch/reims-graphics.bundle
     rm -rf "$W"; mkdir -p "$W"
     xcrun clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min="$MIN" -fobjc-arc -Os -Wall -Werror \
