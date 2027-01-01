@@ -154,6 +154,8 @@ bool set_casefold_volume(const char* guest);
 void init_boot_session();
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed = false);
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
+// Gives back the memory of this process's own cache of files' paths by number (an idle process's: jit.cpp).
+void drop_local_ino_cache();
 void record_dir_path(int32_t fsid, uint64_t ino, const char* guest_path);
 void note_big_folder(const char* guest_path, size_t items);
 void reset_big_folders_after_fork();

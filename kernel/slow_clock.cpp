@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "arch.h"
+#include "stack_trim.h"
 #include "slow_clock.h"
 
 #include "pthread_cancel.h"
@@ -238,7 +240,21 @@ long __wrap_syscall(long number, ...) {
   va_end(ap);
   const auto call = [&](long timeout) { return __real_syscall(number, a[0], a[1], a[2], timeout, a[4], a[5]); };
   const auto* ts = reinterpret_cast<const timespec*>(a[3]);
-  if (number != SYS_futex || (a[1] & FUTEX_CMD_MASK) != FUTEX_WAIT || !stretched(ts)) return call(a[3]);
+  if (number != SYS_futex || (a[1] & FUTEX_CMD_MASK) != FUTEX_WAIT) return call(a[3]);
+#if IDROID_JIT
+  // Nearly every thread sleeps here. One that translated code since and sleeps for a second gives back what that took of
+  // its stack (a wait that is shorter, or for a stretched time, goes as ever).
+  if (idroid::stack_trim::t_deep && (!ts || ts->tv_sec >= 2) && !stretched(ts)) {
+    const timespec second{1, 0};
+    const long r = call(reinterpret_cast<long>(&second));
+    if (r >= 0 || errno != ETIMEDOUT) return r;
+    idroid::stack_trim::trim();
+    if (!ts) return call(0);
+    const timespec rest{ts->tv_sec - 1, ts->tv_nsec};
+    return call(reinterpret_cast<long>(&rest));
+  }
+#endif
+  if (!stretched(ts)) return call(a[3]);
   long r = 0;
   wait(*ts, [&](const timespec* t) { return (r = call(reinterpret_cast<long>(t))) < 0 && errno == ETIMEDOUT; });
   return r;

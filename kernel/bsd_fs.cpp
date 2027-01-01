@@ -934,7 +934,9 @@ struct LocalInoSlot {
   std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
   InoPath object, listed;
 };
-LocalInoSlot g_local_ino_cache[kLocalInoCacheSize];
+alignas(4096) LocalInoSlot g_local_ino_cache[kLocalInoCacheSize];  // whole pages: drop_local_ino_cache
+static_assert(sizeof g_local_ino_cache % 4096 == 0);
+std::atomic<uint32_t> g_local_ino_drops{0};  // a drop starts every slot's seq over
 
 size_t local_ino_slot(int32_t fsid, uint64_t ino) {
   return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kLocalInoCacheSize);
@@ -2649,6 +2651,19 @@ void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
   record_inode_path(fsid, ino, guest_path, true);
 }
 
+void drop_local_ino_cache() {
+  // Every slot marked as being written, so that no writer is in one and no reader takes what it read.
+  for (size_t i = 0; i < kLocalInoCacheSize; ++i) {
+    uint32_t v = g_local_ino_cache[i].seq.load(std::memory_order_relaxed);
+    if (!(v & 1) && g_local_ino_cache[i].seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) continue;
+    while (i-- > 0) g_local_ino_cache[i].seq.fetch_sub(1, std::memory_order_release);
+    return;  // in use after all: the next time
+  }
+  g_local_ino_drops.fetch_add(1, std::memory_order_acq_rel);
+  if (madvise(g_local_ino_cache, sizeof g_local_ino_cache, MADV_DONTNEED) != 0)
+    for (LocalInoSlot& slot : g_local_ino_cache) slot.seq.fetch_add(1, std::memory_order_release);
+}
+
 // A last resort for fsgetpath: walk the volume's tree for the inode. The file it is asked
 // about is nearly always one an app is working in, so the walk starts at the containers and
 // the user's own folder rather than at the root of a volume that holds the whole system -
@@ -3120,13 +3135,14 @@ const char* firmlink_mount(const char* guest) {
 static bool lookup_local_exact(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   if (!g_ino_cache || !out || cap == 0 || ino <= 2) return false;
   const LocalInoSlot& s = g_local_ino_cache[local_ino_slot(fsid, ino)];
+  const uint32_t drops = g_local_ino_drops.load(std::memory_order_acquire);
   uint32_t v1 = s.seq.load(std::memory_order_acquire);
   if (v1 & 1) return false;
   InoPath obj, lst;
   memcpy(&obj, &s.object, sizeof obj);
   memcpy(&lst, &s.listed, sizeof lst);
   std::atomic_thread_fence(std::memory_order_acquire);
-  if (s.seq.load(std::memory_order_relaxed) != v1) return false;
+  if (s.seq.load(std::memory_order_relaxed) != v1 || g_local_ino_drops.load(std::memory_order_relaxed) != drops) return false;
   const InoPath& entry = obj.matches(fsid, ino) ? obj : lst;
   if (!entry.matches(fsid, ino)) return false;
   size_t len = strnlen(entry.path, sizeof entry.path - 1);

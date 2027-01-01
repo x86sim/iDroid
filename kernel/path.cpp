@@ -118,7 +118,8 @@ struct alignas(64) SysCacheSlot {
   char key[256];
   char target[256];
 };
-SysCacheSlot g_sys_cache[kSysCacheSlots];
+alignas(4096) SysCacheSlot g_sys_cache[kSysCacheSlots];  // whole pages: drop_sys_cache
+static_assert(sizeof g_sys_cache % 4096 == 0);
 std::atomic<uint32_t> g_local_sys_cache_gen{1};
 std::atomic<uint32_t>* g_sys_cache_gen = &g_local_sys_cache_gen;
 void* g_sys_cache_gen_map = nullptr;
@@ -210,6 +211,17 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint32_t gen, ui
 }
 
 }  // namespace
+
+void drop_sys_cache() {
+  // With every slot taken nobody is in one, and a page given back reads as free, empty slots.
+  for (size_t i = 0; i < kSysCacheSlots; ++i) {
+    if (!g_sys_cache[i].busy.test_and_set(std::memory_order_acquire)) continue;
+    while (i-- > 0) g_sys_cache[i].busy.clear(std::memory_order_release);
+    return;  // in use after all: the next time
+  }
+  if (madvise(g_sys_cache, sizeof g_sys_cache, MADV_DONTNEED) != 0)
+    for (SysCacheSlot& slot : g_sys_cache) slot.busy.clear(std::memory_order_release);
+}
 
 uint64_t cached_sealed_directory_inode(const char* guest) {
   if (!darwin::g_macos_ssv) return 0;
