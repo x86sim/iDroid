@@ -282,6 +282,8 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
     else if (!strcmp(argv[i], "--casefold-volume") && !fold_volume && i + 1 < argc) fold_volume = argv[++i];
     else if (!strcmp(argv[i], "--jit-cache") && i + 1 < argc) ::idroid::jit::set_cache_dir(argv[++i]);
+    else if (!strcmp(argv[i], "--jit-blocks") && i + 1 < argc) ::idroid::jit::set_block_list(argv[++i]);
+    else if (!strcmp(argv[i], "--jit-list") && i + 2 < argc) return ::idroid::jit::write_block_list(argv[i + 1], argv[i + 2]);
     else if (!strcmp(argv[i], "--packages")) packages_enabled = true;
     else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
     else if (!strcmp(argv[i], "--p-cores") && i + 1 < argc) proc::g_p_core_programs = argv[++i];
