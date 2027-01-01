@@ -61,6 +61,7 @@ Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 uint64_t g_ro_lo = 0, g_ro_hi = 0;
 std::atomic<bool> g_ro_dirty{false};
+Lock g_ro_lock;  // note_ro_cache_write, with_ro_cache
 
 constexpr int kMaxCacheData = 256;
 Range g_cache_data[kMaxCacheData];
@@ -378,8 +379,22 @@ bool cache_data_protect(uint64_t addr, uint64_t len, int prot) {
 
 void note_ro_cache_write(uint64_t addr, uint64_t len) {
   note_cache_data_change(addr, len);
-  if (overlaps_ro_cache(addr, len) && !g_ro_dirty.exchange(true, std::memory_order_relaxed))
+  if (!overlaps_ro_cache(addr, len) || g_ro_dirty.load(std::memory_order_relaxed)) return;
+  Hold h(g_ro_lock);
+  if (!g_ro_dirty.exchange(true, std::memory_order_relaxed))
     ILOG(kLoad, "shared cache written on at %#llx+%#llx", (unsigned long long)addr, (unsigned long long)len);
+}
+
+void with_ro_cache(bool (*f)(void* arg, uint64_t lo, uint64_t hi), void* arg) {
+  constexpr uint64_t kStep = 64 << 20;
+  for (int i = 0; i < g_nro_ranges; ++i) {
+    for (uint64_t lo = g_ro_ranges[i].lo, hi; lo < g_ro_ranges[i].hi; lo = hi) {
+      hi = (lo | (kStep - 1)) + 1;
+      if (hi > g_ro_ranges[i].hi) hi = g_ro_ranges[i].hi;
+      Hold h(g_ro_lock);
+      if (g_ro_dirty.load(std::memory_order_relaxed) || !f(arg, lo, hi)) return;
+    }
+  }
 }
 
 bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
@@ -1322,7 +1337,10 @@ void before_fork() { g_lock.lock(); }
 
 void after_fork() { g_lock.unlock(); }
 
-void reset_reclaim_lock_after_fork() { new (&g_reclaim_lock) Lock(); }
+void reset_reclaim_lock_after_fork() {
+  new (&g_reclaim_lock) Lock();
+  new (&g_ro_lock) Lock();
+}
 
 void share_before_fork() { g_share_lock.lock(); }
 
