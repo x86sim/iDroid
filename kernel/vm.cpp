@@ -41,7 +41,12 @@ Lock g_reclaim_lock;
 // Absolute page numbers keep both halves of a run crossing 4 GiB contiguous
 // and keep the read-only cache bits stable when exec changes the image floor.
 constexpr uint64_t kMaxPages = kGuestHiMax / kPage;
-uint64_t g_bits[kMaxPages / 64];  // 1 = used
+alignas(4096) uint64_t g_bits[kMaxPages / 64];  // 1 = used; read with used_word
+// The chunks of g_bits, 4 KB for 512 MB of addresses each, that are used from end to end. Their words
+// are not written: malloc reserves 16 GB in every process, which took 31 pages of ones in each.
+constexpr uint64_t kChunkWords = 4096 / sizeof(uint64_t);
+uint64_t g_full_chunks[(kMaxPages / 64 / kChunkWords + 63) / 64];
+static_assert(kMaxPages / 64 % kChunkWords == 0);
 // Upper bound on used addresses outside the permanent commpage nesting
 // reservation. Updated under the allocator lock, inherited at fork. Lower
 // it only on exec, when the surviving ranges are completely known.
@@ -77,6 +82,16 @@ bool overlaps_ro_cache(uint64_t addr, uint64_t len) {
   return lo < n && g_ro_ranges[lo].lo < end;
 }
 
+bool chunk_full(uint64_t chunk) {
+  return __atomic_load_n(&g_full_chunks[chunk >> 6], __ATOMIC_ACQUIRE) >> (chunk & 63) & 1;
+}
+
+// A word of the map. Also without the lock (page_free_unlocked): a chunk stops being full only after
+// its words say so themselves.
+uint64_t used_word(uint64_t w) {
+  return chunk_full(w / kChunkWords) ? ~0ull : __atomic_load_n(&g_bits[w], __ATOMIC_RELAXED);
+}
+
 bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
   if (hi_addr <= lo_addr) return false;
   uint64_t p = lo_addr / kPage;
@@ -84,16 +99,16 @@ bool any_used(uint64_t lo_addr, uint64_t hi_addr) {
   uint64_t w = p >> 6, w_end = end >> 6;
   if (w == w_end) {
     uint64_t mask = ((1ull << (end - p)) - 1) << (p & 63);
-    return (g_bits[w] & mask) != 0;
+    return (used_word(w) & mask) != 0;
   }
   if (p & 63) {
-    if (g_bits[w] & (~0ull << (p & 63))) return true;
+    if (used_word(w) & (~0ull << (p & 63))) return true;
     ++w;
   }
   for (; w < w_end; ++w)
-    if (g_bits[w]) return true;
+    if (used_word(w)) return true;
   if (end & 63) {
-    if (g_bits[w_end] & ((1ull << (end & 63)) - 1)) return true;
+    if (used_word(w_end) & ((1ull << (end & 63)) - 1)) return true;
   }
   return false;
 }
@@ -108,21 +123,21 @@ uint64_t first_used_in_range(uint64_t p, uint64_t n) {
   uint64_t w = p >> 6, w_end = end >> 6;
   if (w == w_end) {
     uint64_t mask = ((1ull << n) - 1) << (p & 63);
-    uint64_t v = g_bits[w] & mask;
+    uint64_t v = used_word(w) & mask;
     return v ? (w << 6) + static_cast<uint64_t>(__builtin_ctzll(v)) : UINT64_MAX;
   }
   if (p & 63) {
     uint64_t mask = ~0ull << (p & 63);
-    uint64_t v = g_bits[w] & mask;
+    uint64_t v = used_word(w) & mask;
     if (v) return (w << 6) + static_cast<uint64_t>(__builtin_ctzll(v));
     ++w;
   }
   for (; w < w_end; ++w) {
-    if (g_bits[w]) return (w << 6) + static_cast<uint64_t>(__builtin_ctzll(g_bits[w]));
+    if (used_word(w)) return (w << 6) + static_cast<uint64_t>(__builtin_ctzll(used_word(w)));
   }
   if (end & 63) {
     uint64_t mask = (1ull << (end & 63)) - 1;
-    uint64_t v = g_bits[w_end] & mask;
+    uint64_t v = used_word(w_end) & mask;
     if (v) return (w_end << 6) + static_cast<uint64_t>(__builtin_ctzll(v));
   }
   return UINT64_MAX;
@@ -135,18 +150,18 @@ uint64_t last_used_in_range(uint64_t p, uint64_t n) {
   uint64_t w_lo = p >> 6, w_hi = last >> 6;
   if (w_lo == w_hi) {
     uint64_t mask = (n == 64 ? ~0ull : ((1ull << n) - 1)) << (p & 63);
-    uint64_t v = g_bits[w_hi] & mask;
+    uint64_t v = used_word(w_hi) & mask;
     return v ? (w_hi << 6) + (63u - static_cast<uint64_t>(__builtin_clzll(v))) : UINT64_MAX;
   }
   uint64_t hi_cnt = (last & 63) + 1;
   uint64_t hi_mask = hi_cnt == 64 ? ~0ull : ((1ull << hi_cnt) - 1);
-  if (uint64_t v = g_bits[w_hi] & hi_mask)
+  if (uint64_t v = used_word(w_hi) & hi_mask)
     return (w_hi << 6) + (63u - static_cast<uint64_t>(__builtin_clzll(v)));
   for (uint64_t w = w_hi; w-- > w_lo + 1;) {
-    if (g_bits[w]) return (w << 6) + (63u - static_cast<uint64_t>(__builtin_clzll(g_bits[w])));
+    if (used_word(w)) return (w << 6) + (63u - static_cast<uint64_t>(__builtin_clzll(used_word(w))));
   }
   uint64_t lo_mask = ~0ull << (p & 63);
-  if (uint64_t v = g_bits[w_lo] & lo_mask)
+  if (uint64_t v = used_word(w_lo) & lo_mask)
     return (w_lo << 6) + (63u - static_cast<uint64_t>(__builtin_clzll(v)));
   return UINT64_MAX;
 }
@@ -154,41 +169,41 @@ uint64_t last_used_in_range(uint64_t p, uint64_t n) {
 // Under the lock; each word stored whole (atomically), for page_free_unlocked.
 void set_range_bits(uint64_t p, uint64_t n, bool v) {
   if (!n) return;
-  uint64_t end = p + n;
-  uint64_t w = p >> 6, w_end = end >> 6;
+  const uint64_t end = p + n, last = (end - 1) >> 6;
   uint64_t delta = 0;
-  auto apply = [&](uint64_t idx, uint64_t mask) {
-    uint64_t old = g_bits[idx];
-    if (v) {
-      uint64_t added = mask & ~old;
-      if (added) {
-        __atomic_store_n(&g_bits[idx], old | mask, __ATOMIC_RELAXED);
-        delta += static_cast<uint64_t>(__builtin_popcountll(added));
-      }
-    } else {
-      uint64_t removed = mask & old;
-      if (removed) {
-        __atomic_store_n(&g_bits[idx], old & ~mask, __ATOMIC_RELAXED);
-        delta += static_cast<uint64_t>(__builtin_popcountll(removed));
-      }
+  for (uint64_t w = p >> 6; w <= last;) {
+    const uint64_t chunk = w / kChunkWords, first = chunk * kChunkWords;
+    uint64_t& full = g_full_chunks[chunk >> 6];
+    const uint64_t bit = 1ull << (chunk & 63);
+    const bool was_full = full & bit;
+    if (v && was_full) {
+      w = first + kChunkWords;
+      continue;
     }
-  };
-  if (w == w_end) {
-    apply(w, ((1ull << (end - p)) - 1) << (p & 63));
-  } else {
-    if (p & 63) {
-      apply(w, ~0ull << (p & 63));
-      ++w;
-    }
-    const uint64_t fill = v ? ~0ull : 0ull;
-    for (; w < w_end; ++w) {
-      uint64_t old = g_bits[w];
-      if (old != fill) {
-        __atomic_store_n(&g_bits[w], fill, __ATOMIC_RELAXED);
-        delta += static_cast<uint64_t>(__builtin_popcountll(v ? ~old : old));
+    const bool whole = p <= first << 6 && end >= (first + kChunkWords) << 6;
+    if (whole && (v || was_full)) {
+      for (; w < first + kChunkWords; ++w) {
+        if (v) delta += static_cast<uint64_t>(__builtin_popcountll(~g_bits[w]));
+        else if (g_bits[w]) __atomic_store_n(&g_bits[w], 0, __ATOMIC_RELAXED);
       }
+      if (!v) delta += kChunkWords * 64;
+      __atomic_store_n(&full, full ^ bit, __ATOMIC_RELEASE);
+      continue;
     }
-    if (end & 63) apply(w_end, (1ull << (end & 63)) - 1);
+    if (was_full) {
+      for (uint64_t i = first; i < first + kChunkWords; ++i)
+        if (g_bits[i] != ~0ull) __atomic_store_n(&g_bits[i], ~0ull, __ATOMIC_RELAXED);
+      __atomic_store_n(&full, full & ~bit, __ATOMIC_RELEASE);
+    }
+    for (; w <= last && w < first + kChunkWords; ++w) {
+      uint64_t mask = ~0ull;
+      if (w == p >> 6) mask <<= p & 63;
+      if (w == last) mask &= ~0ull >> (63 - ((end - 1) & 63));
+      const uint64_t old = g_bits[w], now = v ? old | mask : old & ~mask;
+      if (now == old) continue;
+      __atomic_store_n(&g_bits[w], now, __ATOMIC_RELAXED);
+      delta += static_cast<uint64_t>(__builtin_popcountll(now ^ old));
+    }
   }
   if (delta) {
     if (v) g_used_pages.fetch_add(delta, std::memory_order_relaxed);
@@ -390,7 +405,7 @@ bool is_free(uint64_t addr, uint64_t len) {
 bool page_free_unlocked(uint64_t addr) {
   if (!in_guest(addr)) return false;
   uint64_t p = addr / kPage;
-  return (__atomic_load_n(&g_bits[p >> 6], __ATOMIC_RELAXED) & (1ull << (p & 63))) == 0;
+  return (used_word(p >> 6) & (1ull << (p & 63))) == 0;
 }
 
 bool fault_is_protection(int si_code, uint64_t addr) {
@@ -426,10 +441,10 @@ uint64_t find_free_run_locked(uint64_t from, uint64_t to, uint64_t n, uint64_t s
   while (p <= to && n <= to - p) {
     uint64_t w = p >> 6;
     uint64_t bit = p & 63;
-    uint64_t rem = g_bits[w] >> bit;
+    uint64_t rem = used_word(w) >> bit;
     if (rem == (~0ull >> bit)) {
       uint64_t next_p = (w + 1) << 6;
-      while (next_p <= to && n <= to - next_p && g_bits[next_p >> 6] == ~0ull) next_p += 64;
+      while (next_p <= to && n <= to - next_p && used_word(next_p >> 6) == ~0ull) next_p += 64;
       p = align_up(next_p);
       continue;
     }
@@ -466,10 +481,10 @@ uint64_t find_free_run_high_locked(uint64_t from, uint64_t to, uint64_t n, uint6
     }
     uint64_t top_used = hit;
     uint64_t w = hit >> 6;
-    if (g_bits[w] == ~0ull) {
+    if (used_word(w) == ~0ull) {
       uint64_t from_w = from >> 6;
-      while (w > from_w && g_bits[w] == ~0ull) --w;
-      if (g_bits[w] == ~0ull) return UINT64_MAX;
+      while (w > from_w && used_word(w) == ~0ull) --w;
+      if (used_word(w) == ~0ull) return UINT64_MAX;
       top_used = (w + 1) << 6;
     }
     if (top_used < n) return UINT64_MAX;
@@ -1106,7 +1121,7 @@ bool all_used(uint64_t addr, uint64_t len) {
   Guard g;
   uint64_t p = addr / kPage, n = round_up(len) / kPage;
   for (uint64_t i = p; i < p + n; ++i) {
-    if (!(g_bits[i >> 6] & (1ull << (i & 63)))) return false;
+    if (!(used_word(i >> 6) & (1ull << (i & 63)))) return false;
   }
   return true;
 }

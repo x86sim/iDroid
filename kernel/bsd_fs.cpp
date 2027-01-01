@@ -47,6 +47,7 @@
 #include "proc.h"
 #include "sem.h"
 #include "shm.h"
+#include "slot_pool.h"
 #include "signals.h"
 #include "sysctl_reply.h"
 #include "threads.h"
@@ -930,16 +931,73 @@ size_t ino_slot(int32_t fsid, uint64_t ino) {
 // split, so unrelated processes evicting shm slots cannot drop this process's
 // active bookmarks or directory-listed hints.
 constexpr size_t kLocalInoCacheSize = 512;
+template <size_t kPath>
 struct LocalInoSlot {
   std::atomic<uint32_t> seq{0};  // even = stable, odd = writing
-  InoPath object, listed;
+  int32_t fsid = 0;
+  uint64_t ino = 0;
+  char path[kPath]{};
+  bool matches(int32_t f, uint64_t i) const { return ino == i && fsid == f; }
 };
-alignas(4096) LocalInoSlot g_local_ino_cache[kLocalInoCacheSize];  // whole pages: drop_local_ino_cache
-static_assert(sizeof g_local_ino_cache % 4096 == 0);
-std::atomic<uint32_t> g_local_ino_drops{0};  // a drop starts every slot's seq over
+// Nearly every path is short: with room for 512 bytes each, a process's entries took 140 KB.
+using ShortIno = LocalInoSlot<112>;
+using LongIno = LocalInoSlot<sizeof(InoPath::path)>;
+SlotPool<ShortIno, 2 * kLocalInoCacheSize> g_local_inos;  // object and listed in turn
+SlotPool<LongIno, 2 * kLocalInoCacheSize> g_local_long_inos;
 
-size_t local_ino_slot(int32_t fsid, uint64_t ino) {
-  return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kLocalInoCacheSize);
+size_t local_ino_slot(int32_t fsid, uint64_t ino, bool listed) {
+  return static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(fsid)) ^ ino) % kLocalInoCacheSize) * 2 + listed;
+}
+
+// Writes a slot of a local cache unless another thread does: `write` changes the entry.
+template <class Entry, class Write>
+void write_local_ino(Entry* s, Write&& write) {
+  uint32_t v = s->seq.load(std::memory_order_relaxed);
+  if ((v & 1) || !s->seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
+  write(*s);
+  s->seq.store(v + 2, std::memory_order_release);
+}
+
+// Forgets what a slot says of this file; whether it did.
+template <class Pool>
+bool forget_local_ino(Pool& pool, size_t slot, int32_t fsid, uint64_t ino) {
+  auto* s = pool.find(slot);
+  if (!s || !s->matches(fsid, ino)) return false;
+  write_local_ino(s, [&](auto& e) {
+    if (e.matches(fsid, ino)) e.ino = 0;
+  });
+  return true;
+}
+
+template <class Pool>
+void store_local_ino(Pool& pool, size_t slot, int32_t fsid, uint64_t ino, const char* path, size_t len) {
+  if (auto* s = pool.claim(slot))
+    write_local_ino(s, [&](auto& e) {
+      e.ino = ino;
+      e.fsid = fsid;
+      memcpy(e.path, path, len + 1);
+    });
+}
+
+// A slot of a local cache, read whole. kBusy: it was being written or dropped meanwhile.
+enum class LocalIno { kNone, kBusy, kFound };
+template <class Pool>
+LocalIno read_local_ino(Pool& pool, size_t slot, int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  const uint32_t drops = pool.drops();
+  const auto* s = pool.find(slot);
+  if (!s) return LocalIno::kNone;
+  const uint32_t v = s->seq.load(std::memory_order_acquire);
+  if (v & 1) return LocalIno::kBusy;
+  char path[sizeof s->path];
+  const bool same = s->matches(fsid, ino);
+  if (same) memcpy(path, s->path, sizeof path);
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (s->seq.load(std::memory_order_relaxed) != v || pool.drops() != drops) return LocalIno::kBusy;
+  const size_t len = same ? strnlen(path, sizeof path - 1) : 0;
+  if (!len || len + 1 > cap) return LocalIno::kNone;
+  memcpy(out, path, len);
+  out[len] = 0;
+  return LocalIno::kFound;
 }
 
 constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptCmnExtended = 0x20, kFsoptReturnRealDev = 0x200,
@@ -2629,17 +2687,13 @@ void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool 
     if (!listed || s.object.matches(fsid, ino)) remember(s.object);
     if (listed || s.listed.matches(fsid, ino)) remember(s.listed);
   }
-  LocalInoSlot& ls = g_local_ino_cache[local_ino_slot(fsid, ino)];
-  uint32_t v = ls.seq.load(std::memory_order_relaxed);
-  if (!(v & 1) && ls.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) {
-    auto remember_local = [&](InoPath& entry) {
-      entry.ino = ino;
-      entry.fsid = fsid;
-      memcpy(entry.path, guest_path, len + 1);
-    };
-    if (!listed || ls.object.matches(fsid, ino)) remember_local(ls.object);
-    if (listed || ls.listed.matches(fsid, ino)) remember_local(ls.listed);
-    ls.seq.store(v + 2, std::memory_order_release);
+  // As above: the kind it was learned as, and the other one where that knows the file too.
+  for (bool as_listed : {false, true}) {
+    const size_t slot = local_ino_slot(fsid, ino, as_listed);
+    const bool knew = forget_local_ino(g_local_inos, slot, fsid, ino) | forget_local_ino(g_local_long_inos, slot, fsid, ino);
+    if (as_listed != listed && !knew) continue;
+    if (len < sizeof(ShortIno::path)) store_local_ino(g_local_inos, slot, fsid, ino, guest_path, len);
+    else store_local_ino(g_local_long_inos, slot, fsid, ino, guest_path, len);
   }
 }
 
@@ -2652,16 +2706,14 @@ void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
 }
 
 void drop_local_ino_cache() {
-  // Every slot marked as being written, so that no writer is in one and no reader takes what it read.
-  for (size_t i = 0; i < kLocalInoCacheSize; ++i) {
-    uint32_t v = g_local_ino_cache[i].seq.load(std::memory_order_relaxed);
-    if (!(v & 1) && g_local_ino_cache[i].seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) continue;
-    while (i-- > 0) g_local_ino_cache[i].seq.fetch_sub(1, std::memory_order_release);
-    return;  // in use after all: the next time
-  }
-  g_local_ino_drops.fetch_add(1, std::memory_order_acq_rel);
-  if (madvise(g_local_ino_cache, sizeof g_local_ino_cache, MADV_DONTNEED) != 0)
-    for (LocalInoSlot& slot : g_local_ino_cache) slot.seq.fetch_add(1, std::memory_order_release);
+  // Locked is marked as being written: no writer is in one then and no reader takes what it read.
+  const auto lock = [](auto& s) {
+    uint32_t v = s.seq.load(std::memory_order_relaxed);
+    return !(v & 1) && s.seq.compare_exchange_strong(v, v + 1, std::memory_order_acquire);
+  };
+  const auto unlock = [](auto& s) { s.seq.fetch_sub(1, std::memory_order_release); };
+  g_local_inos.drop(lock, unlock);
+  g_local_long_inos.drop(lock, unlock);
 }
 
 // A last resort for fsgetpath: walk the volume's tree for the inode. The file it is asked
@@ -3134,21 +3186,13 @@ const char* firmlink_mount(const char* guest) {
 
 static bool lookup_local_exact(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   if (!g_ino_cache || !out || cap == 0 || ino <= 2) return false;
-  const LocalInoSlot& s = g_local_ino_cache[local_ino_slot(fsid, ino)];
-  const uint32_t drops = g_local_ino_drops.load(std::memory_order_acquire);
-  uint32_t v1 = s.seq.load(std::memory_order_acquire);
-  if (v1 & 1) return false;
-  InoPath obj, lst;
-  memcpy(&obj, &s.object, sizeof obj);
-  memcpy(&lst, &s.listed, sizeof lst);
-  std::atomic_thread_fence(std::memory_order_acquire);
-  if (s.seq.load(std::memory_order_relaxed) != v1 || g_local_ino_drops.load(std::memory_order_relaxed) != drops) return false;
-  const InoPath& entry = obj.matches(fsid, ino) ? obj : lst;
-  if (!entry.matches(fsid, ino)) return false;
-  size_t len = strnlen(entry.path, sizeof entry.path - 1);
-  if (len == 0 || len + 1 > cap) return false;
-  memcpy(out, entry.path, len + 1);
-  return true;
+  for (bool listed : {false, true}) {  // the file's own entry before a listing's hint
+    const size_t slot = local_ino_slot(fsid, ino, listed);
+    LocalIno got = read_local_ino(g_local_inos, slot, fsid, ino, out, cap);
+    if (got == LocalIno::kNone) got = read_local_ino(g_local_long_inos, slot, fsid, ino, out, cap);
+    if (got != LocalIno::kNone) return got == LocalIno::kFound;
+  }
+  return false;
 }
 
 bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {

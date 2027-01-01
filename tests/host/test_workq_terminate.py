@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verify workqueue worker teardown in kernel/threads.cpp::bsdthread_terminate()."""
+"""Verify workqueue worker teardown in kernel/threads.cpp::bsdthread_terminate(), and that an idle one ends."""
 
 import re
 import shutil
@@ -39,7 +39,7 @@ def find_cxx() -> str:
     raise unittest.SkipTest("No C++ compiler available")
 
 
-def build_harness(worker_def: str, wake_batch_def: str, finish_def: str) -> str:
+def build_harness(worker_def: str, wake_batch_def: str, finish_def: str, leave_def: str) -> str:
     return f"""// SPDX-License-Identifier: GPL-3.0-or-later
 #include <atomic>
 #include <cassert>
@@ -115,6 +115,9 @@ static void wake_pending_after_block() {{
 }}
 
 {finish_def}
+
+static Worker* g_idle = nullptr;
+{leave_def}
 
 static void reset_state() {{
   g_nworkers = 0;
@@ -222,6 +225,36 @@ int main() {{
     assert(g_nworkers == 0);
   }}
   assert(g_futex_wakes.load() == 400);
+
+  // 7. A worker that waited long enough leaves the idle list from any place in it, once.
+  Worker ws[4];
+  for (Worker& w : ws) w.next_idle = g_idle, g_idle = &w;  // 3 2 1 0
+  assert(leave_idle(&ws[2]) && leave_idle(&ws[0]) && leave_idle(&ws[3]));
+  assert(!leave_idle(&ws[2]) && g_idle == &ws[1] && !ws[1].next_idle);
+  assert(leave_idle(&ws[1]) && !g_idle);
+
+  // 8. One that leaves as it is handed a request does one of the two, never both or neither.
+  for (int i = 0; i < 400; ++i) {{
+    Worker w, below;
+    below.next_idle = nullptr;
+    w.next_idle = &below;
+    g_idle = &w;
+    std::atomic<bool> start{{false}};
+    bool left = false;
+    Worker* handed = nullptr;
+    std::thread leaver([&]() {{
+      while (!start.load(std::memory_order_acquire)) sched_yield();
+      left = leave_idle(&w);
+    }});
+    start.store(true, std::memory_order_release);
+    {{
+      Hold h(g_wq_lock);
+      handed = g_idle;
+      g_idle = handed->next_idle;
+    }}
+    leaver.join();
+    assert(left ? handed == &below && !g_idle : handed == &w && g_idle == &below);
+  }}
   puts("ok workq_terminate");
   return 0;
 }}
@@ -234,10 +267,11 @@ class WorkqTerminateTest(unittest.TestCase):
         self.worker_def = extract_brace_block(self.src, r"struct Worker\s*\{")
         self.wake_batch_def = extract_brace_block(self.src, r"struct WakeBatch\s*\{")
         self.finish_def = extract_brace_block(self.src, r"void finish_exiting_worker\(")
+        self.leave_def = extract_brace_block(self.src, r"bool leave_idle\(")
         self.cxx = find_cxx()
 
     def compile_and_run(self, finish_def: str):
-        code = build_harness(self.worker_def, self.wake_batch_def, finish_def)
+        code = build_harness(self.worker_def, self.wake_batch_def, finish_def, self.leave_def)
         with tempfile.TemporaryDirectory() as tmp:
             src_path = Path(tmp) / "test.cpp"
             bin_path = Path(tmp) / "test"
@@ -250,6 +284,13 @@ class WorkqTerminateTest(unittest.TestCase):
         proc = self.compile_and_run(self.finish_def)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("ok workq_terminate", proc.stdout)
+
+    def test_every_park_ends_an_idle_worker(self):
+        # park_until_request: false means the worker is off the list, so each caller must send it to its end.
+        calls = re.findall(r"const bool requested = park_until_request\(", self.src)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(re.findall(r"[^\w]park_until_request\(", self.src)), 3 + 2)  # declared, defined
+        self.assertEqual(len(re.findall(r"= wq_exit_regs\(", self.src)), 3)
 
     def test_bsdthread_terminate_delegates_to_helper(self):
         body = extract_brace_block(self.src, r"trap::Sys bsdthread_terminate\(")

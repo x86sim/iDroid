@@ -29,6 +29,7 @@
 #include "darwin.h"
 #include "log.h"
 #include "open_guard.h"
+#include "slot_pool.h"
 #include "unicode_name.h"
 
 namespace idroid::path {
@@ -115,11 +116,9 @@ struct alignas(64) SysCacheSlot {
   uint32_t gen{0};
   uint64_t hash{0};
   uint64_t dir_ino{0};
-  char key[256];
-  char target[256];
+  char text[288];  // the path, and behind its NUL a link's target
 };
-alignas(4096) SysCacheSlot g_sys_cache[kSysCacheSlots];  // whole pages: drop_sys_cache
-static_assert(sizeof g_sys_cache % 4096 == 0);
+SlotPool<SysCacheSlot, kSysCacheSlots> g_sys_cache;
 std::atomic<uint32_t> g_local_sys_cache_gen{1};
 std::atomic<uint32_t>* g_sys_cache_gen = &g_local_sys_cache_gen;
 void* g_sys_cache_gen_map = nullptr;
@@ -168,11 +167,13 @@ bool is_cacheable_system_path(const char* guest, size_t len) {
 
 bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint32_t gen, uint8_t* kind_out,
                       char* target_out, size_t* tlen_out, uint64_t* dir_ino = nullptr) {
-  SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
+  SysCacheSlot* found = g_sys_cache.find(h & (kSysCacheSlots - 1));
+  if (!found) return false;
+  SysCacheSlot& slot = *found;
   if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
   bool hit = false;
   if (slot.valid && slot.gen == gen && slot.hash == h && slot.klen == klen &&
-      memcmp(slot.key, key, klen) == 0) {
+      memcmp(slot.text, key, klen) == 0) {
     if (slot.kind == 1 || slot.kind == 3) {
       *kind_out = slot.kind;
       if (dir_ino && slot.kind == 1) *dir_ino = slot.dir_ino;
@@ -180,7 +181,7 @@ bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint32_t gen, ui
     } else if (slot.kind == 2 && target_out && slot.tlen < 256) {
       *kind_out = 2;
       if (tlen_out) *tlen_out = slot.tlen;
-      memcpy(target_out, slot.target, slot.tlen + 1);
+      memcpy(target_out, slot.text + klen + 1, slot.tlen + 1);
       hit = true;
     }
   }
@@ -190,8 +191,11 @@ bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint32_t gen, ui
 
 void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint32_t gen, uint8_t kind,
                       const char* target, size_t tlen, uint64_t dir_ino = 0) {
-  if (klen >= 256 || (kind == 2 && tlen >= 256)) return;
-  SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
+  if (kind != 2) tlen = 0;
+  if (klen >= 256 || tlen >= 256 || klen + 1 + tlen + 1 > sizeof(SysCacheSlot::text)) return;
+  SysCacheSlot* taken = g_sys_cache.claim(h & (kSysCacheSlots - 1));
+  if (!taken) return;
+  SysCacheSlot& slot = *taken;
   if (slot.busy.test_and_set(std::memory_order_acquire)) return;
   slot.valid = false;
   slot.gen = gen;
@@ -199,13 +203,10 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint32_t gen, ui
   slot.klen = static_cast<uint16_t>(klen);
   slot.kind = kind;
   slot.dir_ino = dir_ino;
-  memcpy(slot.key, key, klen + 1);
-  if (kind == 2) {
-    slot.tlen = static_cast<uint16_t>(tlen);
-    memcpy(slot.target, target, tlen + 1);
-  } else {
-    slot.tlen = 0;
-  }
+  memcpy(slot.text, key, klen + 1);
+  slot.tlen = static_cast<uint16_t>(tlen);
+  if (tlen) memcpy(slot.text + klen + 1, target, tlen);
+  slot.text[klen + 1 + tlen] = 0;
   slot.valid = true;
   slot.busy.clear(std::memory_order_release);
 }
@@ -213,14 +214,8 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint32_t gen, ui
 }  // namespace
 
 void drop_sys_cache() {
-  // With every slot taken nobody is in one, and a page given back reads as free, empty slots.
-  for (size_t i = 0; i < kSysCacheSlots; ++i) {
-    if (!g_sys_cache[i].busy.test_and_set(std::memory_order_acquire)) continue;
-    while (i-- > 0) g_sys_cache[i].busy.clear(std::memory_order_release);
-    return;  // in use after all: the next time
-  }
-  if (madvise(g_sys_cache, sizeof g_sys_cache, MADV_DONTNEED) != 0)
-    for (SysCacheSlot& slot : g_sys_cache) slot.busy.clear(std::memory_order_release);
+  g_sys_cache.drop([](SysCacheSlot& s) { return !s.busy.test_and_set(std::memory_order_acquire); },
+                   [](SysCacheSlot& s) { s.busy.clear(std::memory_order_release); });
 }
 
 uint64_t cached_sealed_directory_inode(const char* guest) {
@@ -247,7 +242,7 @@ void set_root(const char* r_in) {
     munmap(g_sys_cache_gen_map, 4096);
     g_sys_cache_gen_map = nullptr;
   }
-  for (SysCacheSlot& slot : g_sys_cache) slot.valid = false;
+  drop_sys_cache();
   invalidate_sys_cache();
 }
 

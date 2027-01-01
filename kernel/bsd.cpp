@@ -89,6 +89,7 @@
 #include "vm.h"
 #include "waiting_call.h"
 #include "gen/trap_names.inc"
+#include "zero_used.h"
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -3598,14 +3599,10 @@ void reset_sync_after_fork(bool exec) {
   vm::reset_reclaim_lock_after_fork();
   reset_volume_uuid_cache_after_fork();
   reset_big_folders_after_fork();
-  for (auto& s : g_ulock_stripes) {
-    new (&s.lock) Lock();
-    s.total.store(0, std::memory_order_relaxed);
-    for (auto& w : s.slots) w = {0, 0};
-  }
+  zero_used(g_ulock_stripes);
   new (&g_ulock_overflow_lock) Lock();
   g_ulock_overflow_total.store(0, std::memory_order_relaxed);
-  for (auto& w : g_ulock_overflow) w = {0, 0};
+  zero_used(g_ulock_overflow);
   // A fork's child has none of the threads that waited. One may have been changing a list, so
   // the child leaves the entries alone. An exec has seen every other thread out of its call:
   // the lists are whole, no lock is held, and the entries serve the new image.
@@ -3617,7 +3614,8 @@ void reset_sync_after_fork(bool exec) {
       mutex_release(b, g);
     }
   }
-  for (auto& q : g_rw_queues) q = RwQueue{};
+  for (auto& q : g_rw_queues)
+    if (q.addr) q = RwQueue{};  // (one never used has none, and keeps its page shared with the parent)
   new (&g_rw_lock) Lock();
 }
 
