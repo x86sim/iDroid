@@ -24,6 +24,7 @@
 
 #include "gpu.h"
 #include "gpu_link.h"
+#include "identity.h"
 #include "ipc.h"
 #include "log.h"
 #include "memobj.h"
@@ -54,8 +55,14 @@ constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestam
 // IOSurface.framework's accessors).
 constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18,
                    kStAttachSeed = 0x20, kStAttachSize = 0x28, kStDisplayable = 0x2d,
-                   kStBulk = 0x34,  // the bulk attachments: kBulkAttachments bytes
-                   kStMatrix = kStBulk + 58;  // of them, the Y'CbCr matrix (1 byte)
+                   kBulkMatrix = 58;  // of the bulk attachments, the Y'CbCr matrix (1 byte)
+// Where the bulk attachments are in the state page and how many bytes they have, and the request
+// that changes them: its size, and in it how many bytes the caller has, which changed, the surface.
+struct BulkLayout { uint64_t state, size, request, have, changed, id; };
+constexpr BulkLayout kBulk27 = {0x34, kBulkAttachments, 0xa0, 0x88, 0x90, 0x98};
+// iOS 18 has all but the last of the fields (IOSurfaceClientSetBulkAttachments of 22G100).
+constexpr BulkLayout kBulk18 = {0x30, 0x74, 0x90, 0x78, 0x80, 0x88};
+static const BulkLayout& bulk() { return identity::older() ? kBulk18 : kBulk27; }
 // ikernel's own words at the state page's end, which no client reads: kStOnGpu is nonzero once
 // the GPU was asked to work on the surface in place (so its CPU locks go to the GPU's host), and
 // kStCpuWritten is nonzero once any CPU write lock or kernel CPU write has targeted the surface
@@ -1660,8 +1667,8 @@ void set_bulk_attachments(uint8_t* at, const uint8_t* from, uint64_t have, uint6
 
 // The same in the state page of surface id, where every client reads them.
 static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_t have, uint64_t changed) {
-  if (have > kBulkAttachments) return kIOReturnBadArgument;
-  const bool seed_empty_dict = from && changed && have >= kBulkAttachments;
+  if (have > bulk().size) return kIOReturnBadArgument;
+  const bool seed_empty_dict = from && changed && have >= bulk().size;
   // Pin both the global surface and the local state mapping before taking kv_lock_for(id)
   // so a concurrent detach or final trap(5) cannot unmap or recycle its backing RAM while
   // waiting for the stripe or mutating metadata, and so unpin_local/drop_global never run
@@ -1671,7 +1678,7 @@ static int32_t change_bulk_attachments(uint32_t id, const uint8_t* from, uint64_
   std::optional<shm::Hold> kh;
   if (seed_empty_dict) kh.emplace(kv_lock_for(id));
   shm::Hold h(g->lock);  // two processes changing different ones
-  set_bulk_attachments(reinterpret_cast<uint8_t*>(pin.state_addr + kStBulk), from, have, changed);
+  set_bulk_attachments(reinterpret_cast<uint8_t*>(pin.state_addr + bulk().state), from, have, changed);
   // QuartzCore calls IOSurfaceCopyAllValues on surfaces with bulk attachments and passes the
   // result directly to CFDictionaryGetValue; IOSurfaceClientCopyAllValues returns NULL if
   // kStAttachSize is 0. Expose an empty dict (8B OSSerializeBinary) until KV entries exist.
@@ -1946,14 +1953,15 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     }
     case 27: {  // set bulk attachments
       // IOSurface.framework's argument (IOSurfaceClientSetBulkAttachments): the attachments, how
-      // many of their bytes the caller has at 0x88, which of them changed at 0x90, the surface at
-      // 0x98. There is no call to read them: every client does so in the state page.
-      if (struct_in.size() < 0xa0) return kIOReturnBadArgument;
+      // many of their bytes the caller has, which of them changed, the surface. There is no call
+      // to read them: every client does so in the state page.
+      const BulkLayout& at = bulk();
+      if (struct_in.size() < at.request) return kIOReturnBadArgument;
       uint64_t have, changed;
       uint32_t id;
-      memcpy(&have, struct_in.data() + 0x88, 8);
-      memcpy(&changed, struct_in.data() + 0x90, 8);
-      memcpy(&id, struct_in.data() + 0x98, 4);
+      memcpy(&have, struct_in.data() + at.have, 8);
+      memcpy(&changed, struct_in.data() + at.changed, 8);
+      memcpy(&id, struct_in.data() + at.id, 4);
       return change_bulk_attachments(id, reinterpret_cast<const uint8_t*>(struct_in.data()), have, changed);
     }
     // IOSurfaceClientQueryTransactionList on iOS 24B156.
@@ -2060,9 +2068,9 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // (kCMSampleBufferError_InvalidMediaFormat). Clearing bytes 58..60 lets CoreVideo
       // repopulate the decoded frame's colorimetry while keeping bytes 56, 61..63, 92..99,
       // 100 (non-premultiplied alpha), and KV attachments intact.
-      return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, kBulkAttachments, 0xe0));
+      return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, bulk().size, 0xe0));
     case 9:  // remove bulk attachments (id, which: the mask of method 27)
-      return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, kBulkAttachments, p[1]));
+      return static_cast<uint32_t>(change_bulk_attachments(id, nullptr, bulk().size, p[1]));
     default:
       ILOG(kMissing, "IOSurface trap %u", index);
       return static_cast<uint32_t>(kIOReturnUnsupported);
@@ -2085,7 +2093,7 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
   if (!attach(id, p.alloc_size, false, &l, b)) { drop_global(id, true); return false; }
   {
     shm::Hold h(g->lock);  // change_bulk_attachments writes it
-    p.matrix = *reinterpret_cast<const uint8_t*>(l.addr + kStMatrix);
+    p.matrix = *reinterpret_cast<const uint8_t*>(l.addr + bulk().state + kBulkMatrix);
   }
   *layout_out = p;
   *base = reinterpret_cast<void*>(l.addr + kStatePage);

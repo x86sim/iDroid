@@ -925,6 +925,15 @@ var watchCodePatches = []codePatch{
 	{addr: 0x1C3C03CFC, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
 }
 
+// iOS 18.6.2 (22G100, iPhone14,7): the window server's two, for a boot without a GPU, as the
+// watch's above. None of codePatches' others has been looked for in this cache.
+const phone18CacheUUID = "e8c275c2b8ac307592b611fa15d0b5c3"
+
+var phone18CodePatches = []codePatch{
+	{addr: 0x18476B7C4, expect: []uint32{0xD503237F}, words: []uint32{branch(0x18476B7C4, 0x1849CF1A0)}},
+	{addr: 0x18488CFE4, words: []uint32{0xD2800000, 0xD65F03C0}},
+}
+
 // macOS 27.2.1 (26B131, MacBookAir10,1).
 const macCacheUUID = "c208f2eb29b03d9eba5645fd90e37b16"
 const macNativeGlyphAddr = 0x18F2F57EC
@@ -1024,12 +1033,14 @@ var patchesByCache = map[string][]codePatch{
 	"ea61f97a47773ae1b13f1679d66c1aba": nil, // AppleTV14,1 24K312
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
 	macCacheUUID:                       macCodePatches,
+	phone18CacheUUID:                   phone18CodePatches,
 }
 
 // Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
 // present (via idroid-restore / idroid-restore-apps).
 var restoreForGPUByCache = map[string]bool{
 	"5d2c3c24243038ad87c8de1e45cab89c": true,
+	phone18CacheUUID:                   true,
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
@@ -2207,6 +2218,19 @@ func cloneCache(src, dir string) error {
 	return nil
 }
 
+// optionFlags are the device features the cache's code is rewritten for, as flags whose
+// defaults are this machine's (HostOptions): to prepare a cache for another device, such as
+// the CPU an emulator gives the guest.
+func optionFlags(fl *flag.FlagSet) *Options {
+	o := HostOptions()
+	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
+	fl.BoolVar(&o.SoftPacga, "softpacga", o.SoftPacga, "have ikernel compute PACGA, for a device whose cores do not agree on it (the default on such a device)")
+	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
+	fl.BoolVar(&o.NoLse2, "nolse2", o.NoLse2, "make objc_msgSend check for a method cache's entry read in halves, for a device without LSE2 (the default on such a device)")
+	fl.BoolVar(&o.NoLse, "nolse", o.NoLse, "give the atomics LL/SC loops, for a device without LSE (the default on such a device); also with -patch-only")
+	return &o
+}
+
 func cacheCmd(args []string) error {
 	fl := flag.NewFlagSet("cache", flag.ExitOnError)
 	from := fl.String("from", "", "the firmware's cache directory, copied into DIR first (DIR is otherwise prepared in place)")
@@ -2215,12 +2239,7 @@ func cacheCmd(args []string) error {
 	// shared root while none of them runs: `job` on a device's overlay then finds the patches done, where it would
 	// copy the whole cache (some 6 GB) up into that device's overlay to patch it there.
 	root := fl.String("root", "", "a prepared root: its cache's code patches brought up to date and stamped, as `fwprep job` does before a boot")
-	o := HostOptions()
-	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
-	fl.BoolVar(&o.SoftPacga, "softpacga", o.SoftPacga, "have ikernel compute PACGA, for a device whose cores do not agree on it (the default on such a device)")
-	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
-	fl.BoolVar(&o.NoLse2, "nolse2", o.NoLse2, "make objc_msgSend check for a method cache's entry read in halves, for a device without LSE2 (the default on such a device)")
-	fl.BoolVar(&o.NoLse, "nolse", o.NoLse, "give the atomics LL/SC loops, for a device without LSE (the default on such a device); also with -patch-only")
+	o := optionFlags(fl)
 	fl.Parse(args)
 	if *root != "" {
 		if fl.NArg() != 0 || *from != "" || *patchOnly {
@@ -2246,5 +2265,5 @@ func cacheCmd(args []string) error {
 			return err
 		}
 	}
-	return prepareCache(dir, o, func(done, total int) { fmt.Printf("progress %d %d\n", done, total) })
+	return prepareCache(dir, *o, func(done, total int) { fmt.Printf("progress %d %d\n", done, total) })
 }

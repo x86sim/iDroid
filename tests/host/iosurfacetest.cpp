@@ -35,6 +35,7 @@
 
 #include "../../kernel/gpu.h"
 #include "../../kernel/gpu_link.h"
+#include "../../kernel/identity.h"
 #include "../../kernel/iosurface.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/path.h"
@@ -59,6 +60,10 @@ void logf(const char* fmt, ...) {
   fputc(10, stderr);
   abort();
 }
+namespace identity {
+static bool g_older = false;  // an iOS before 27
+bool older() { return g_older; }
+}  // namespace identity
 namespace path {
 static char g_shm_dir[256];  // of this run alone (main)
 const char* shm_dir() { return g_shm_dir; }
@@ -1276,6 +1281,28 @@ int main() {
       check(matrix() == 0 && set(6, 0x20) == 0 && matrix() == 6 && take(id, 0x20) == 0 && matrix() == 0,
             "hold() tells the Y'CbCr matrix the surface names");
       check(take(id + 1, 0x4000) != 0, "there is none to take from a surface that does not exist");
+
+      // iOS 18's clients: 0x74 bytes at 0x30 of the state page, in a request of 0x90.
+      {
+        identity::g_older = true;
+        const auto* at18 = reinterpret_cast<const uint8_t*>(state + 0x30);
+        auto set18 = [&](uint8_t value, uint64_t changed, uint64_t have = 0x74, size_t size = 0x90) {
+          std::string arg(size, '\0');
+          memset(arg.data(), value, 0x74);
+          memcpy(arg.data() + 0x78, &have, 8);
+          memcpy(arg.data() + 0x80, &changed, 8);
+          memcpy(arg.data() + 0x88, &id, 4);
+          return iosurface::method(27, {}, arg, nullptr, out, none);
+        };
+        check(set18(1, 0x4000 | 0x8) == 0 && at18[100] == 1 && at18[56] == 1,
+              "iOS 18: attachments set on a surface are where its clients read them");
+        check(take(id, 0x4000) == 0 && at18[100] == 0 && at18[56] == 1, "iOS 18: one taken away is zero again");
+        check(set18(6, 0x20) == 0 && matrix() == 6, "iOS 18: hold() tells the Y'CbCr matrix");
+        check(set18(7, 0x3fffff) == 0 && read_st_word(0x30 + 0x74) == 0, "iOS 18: nothing is written past its attachments");
+        check(set18(1, 0x8, 0x75) != 0 && set18(1, 0x8, 0x74, 0x8c) != 0, "iOS 18: too many bytes or a short request is refused");
+        check(take(id, 0x3fffff) == 0 && at18[56] == 0 && at18[58] == 0, "iOS 18: all of them taken away");
+        identity::g_older = false;
+      }
 
       // Trap 8 (remove bridged values) clears the CoreVideo color tags (bytes 58..60, mask 0xe0)
       // while leaving neighboring bulk fields (56, 61..63, 92..99, 100) intact.

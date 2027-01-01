@@ -373,6 +373,44 @@ func TestPlainLdapr(t *testing.T) {
 	}
 }
 
+// An OTA's cache is prepared for the device the options name, not for this machine.
+func TestOTACacheTakesTheOptions(t *testing.T) {
+	le := binary.LittleEndian
+	for _, o := range []Options{{}, {Ldar: true}} {
+		b, m := pauthImage("/usr/lib/libexample.dylib")
+		copy(b, "dyld_v1  arm64e")
+		le.PutUint32(b[0x10:], 0x200)
+		le.PutUint32(b[0x14:], 1)
+		le.PutUint64(b[0x200:], m.addr)
+		le.PutUint64(b[0x208:], m.size)
+		le.PutUint64(b[0x210:], m.foff)
+		le.PutUint32(b[0x21c:], m.initp)
+		le.PutUint32(b[m.foff+0x1004:], 0xF8BFC020) // ldapr x0, [x1]
+		root := t.TempDir()
+		path := filepath.Join(root, iosCacheDir, "dyld_shared_cache_arm64e")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := otaInstallOptions(root, o).afterWrite(path); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := uint32(0xF8BFC020)
+		if o.Ldar {
+			want = 0xC8DFFC20
+		}
+		if w := le.Uint32(got[m.foff+0x1004:]); w != want {
+			t.Fatalf("%+v: %#x, want %#x", o, w, want)
+		}
+	}
+}
+
 // LDAPR becomes LDAR only with Options.Ldar.
 func TestRewriteCodeLdar(t *testing.T) {
 	for _, o := range []Options{{}, {Ldar: true}} {

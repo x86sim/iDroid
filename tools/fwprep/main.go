@@ -5,7 +5,7 @@
 // step is done, on the device and on a computer alike:
 //
 //	fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]   all of it (what the app runs)
-//	fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR      the shared cache (cache.go)
+//	fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] [-nolse] DIR      the shared cache (cache.go)
 //	fwprep cache -root DIR      a prepared root's code patches up to date, as before a boot (cache.go)
 //	fwprep registry DEVICETREE OUT.bin                       the IOKit registry (registry.go)
 //	fwprep registry -root DIR [DEVICETREE]                   the root's, again if an older fwprep
@@ -98,7 +98,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL]
+	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL] [-version V] [-ldar] [-nopauth] [-nolse2] [-nolse]
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep ota OTA.aea DEST [DEVICETREE]
@@ -109,7 +109,7 @@ func usage() {
        fwprep mac-apps HOME NAME.dmg
        fwprep mac-password -root DIR
        fwprep decrypt IMAGE.aea OUT
-       fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] DIR
+       fwprep cache [-from SRC | -patch-only] [-ldar] [-nopauth] [-nolse2] [-nolse] DIR
        fwprep cache -root DIR
        fwprep camera ROOT PROVIDER CAPABILITIES.json [-microphone]
        fwprep registry DEVICETREE OUT.bin

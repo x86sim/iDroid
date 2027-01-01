@@ -77,6 +77,9 @@ static Identity g_test_identity{};
 const Identity& get() { return g_test_identity; }
 bool phone() { return true; }
 bool ios() { return true; }
+static bool g_test_older = false;
+bool older() { return g_test_older; }
+const char* os_release() { return "27.2.0"; }
 bool watch() { return false; }
 bool tv() { return false; }
 bool homeview() { return false; }
@@ -544,6 +547,20 @@ static void test_grade_cputype() {
                     reinterpret_cast<uint64_t>(pair), sizeof pair);
       check(!r.err && len == sizeof grade && grade == tc.want, tag("expected grade"));
     }
+
+    // An older iOS is answered too, and has no arm64e_x1.
+    identity::g_test_identity.cpu_subtype = 2;
+    identity::g_test_older = true;
+    for (int32_t subtype : {2, 12}) {
+      int32_t slice[2] = {0x0100000C, subtype};
+      int32_t answer = -1;
+      uint64_t size = sizeof answer;
+      auto q = call(by_name, reinterpret_cast<uint64_t>(&answer), reinterpret_cast<uint64_t>(&size),
+                    reinterpret_cast<uint64_t>(slice), sizeof slice);
+      check(!q.err && answer == (subtype == 2 ? 2 : 0), tag("older iOS's grade"));
+    }
+    identity::g_test_older = false;
+    identity::g_test_identity.cpu_subtype = 12;
 
     int32_t pair[2] = {0x0100000C, 12};
     int32_t grade = -1;

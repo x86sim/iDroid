@@ -966,7 +966,11 @@ func backlightService(node *regNode, id *ids) *regNode {
 			{"BrightnessMicroAmps", level(0, milli(fixed("calibratedMaxCurrent")), milli(fixed("calibratedMidCurrent")))}}},
 		{"backlight-calibration-parameters", vDict{{"lMaxProduct", vNum(most)}, {"lMidProduct", vNum(mid)},
 			{"lMinProduct", vNum(least)}, {"lMaxPanel", vNum(most)}, {"lMidPanel", vNum(mid)},
-			{"lMinPanel", vNum(least)}, {"milliAmps2NitsScaleFactor", vNum(1 << 16)}}}}, id)
+			{"lMinPanel", vNum(least)}, {"milliAmps2NitsScaleFactor", vNum(1 << 16)},
+			// iOS 18's CoreBrightness takes these three without looking whether they are there.
+			{"current-for-max-backlight", vNum(fixed("calibratedMaxCurrent"))},
+			{"current-for-mid-backlight", vNum(fixed("calibratedMidCurrent"))},
+			{"hardware-max-current-limit", vNum(fixed("calibratedMaxCurrent"))}}}}, id)
 }
 
 func batteryService(id *ids) *regNode {
