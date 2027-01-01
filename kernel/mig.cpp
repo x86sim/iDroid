@@ -33,6 +33,7 @@
 #include "memobj.h"
 #include "iokit.h"
 #include "isa_compat.h"
+#include "scratch.h"
 #include "signals.h"
 #include "trap.h"
 #include "gen/mig_names.inc"
@@ -45,6 +46,7 @@ namespace {
 
 constexpr int32_t KERN_SUCCESS = 0;
 constexpr int32_t KERN_INVALID_ARGUMENT = 4;
+constexpr int32_t KERN_RESOURCE_SHORTAGE = 6;
 constexpr int32_t KERN_FAILURE = 5;
 constexpr int32_t KERN_NOT_SUPPORTED = 46;
 constexpr int32_t MIG_BAD_ID = -303;
@@ -1237,8 +1239,14 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         return 0;
       }
       constexpr uint32_t kMaxThreads = 1024;
-      static thread_local uint32_t names[kMaxThreads];
-      static thread_local LiveThread live[kMaxThreads];
+      const Scratch<uint32_t> names_room(kMaxThreads);
+      const Scratch<LiveThread> live_room(kMaxThreads);
+      uint32_t* const names = names_room.get();
+      LiveThread* const live = live_room.get();
+      if (!names || !live) {
+        n = r.simple(KERN_RESOURCE_SHORTAGE);
+        return 0;
+      }
       uint32_t count = 0;
       uint32_t found = live_threads(live, kMaxThreads);
       for (uint32_t i = 0; i < found; ++i) {

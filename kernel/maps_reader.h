@@ -13,6 +13,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "scratch.h"
+
 #ifndef PROCMAP_QUERY
 #define PROCFS_IOCTL_MAGIC 'f'
 #define PROCMAP_QUERY _IOWR(PROCFS_IOCTL_MAGIC, 17, struct procmap_query)
@@ -112,8 +114,9 @@ inline std::atomic<bool>& procmap_query_enabled() {
   return enabled;
 }
 
-// Single thread-local scratch block shared across all template specializations of
-// try_procmap_query / scan_maps_text / scan_maps_fd and host_region().
+// Single scratch block of a thread, shared across all template specializations of
+// try_procmap_query / scan_maps_text / scan_maps_fd and host_region(): made at its first use (most threads
+// never read a map: scratch.h says what a plain thread_local one costs).
 struct MapsScratch {
   char chunk[32 << 10];
   char line_buf[4160];
@@ -121,8 +124,8 @@ struct MapsScratch {
 };
 
 inline MapsScratch& maps_scratch() {
-  static thread_local MapsScratch s;
-  return s;
+  static thread_local const Scratch<MapsScratch> s(1);
+  return *s.get();
 }
 
 // Streams VMAs on an open `/proc/*/maps` fd starting at the VMA covering or following `addr`.

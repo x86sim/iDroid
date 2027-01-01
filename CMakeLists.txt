@@ -102,6 +102,11 @@ add_executable(ikernel
 )
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
+if(CMAKE_READELF)
+  add_custom_command(TARGET ikernel POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -DREADELF=${CMAKE_READELF} -DBINARY=$<TARGET_FILE:ikernel>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-tls.cmake VERBATIM)
+endif()
 # The phone's clock (kernel/slow_clock.h): every clock read and timed wait of ikernel's
 foreach(call clock_gettime gettimeofday time setitimer nanosleep usleep ppoll poll pthread_cond_timedwait pthread_cond_clockwait syscall)
   target_link_options(ikernel PRIVATE -Wl,--wrap=${call})

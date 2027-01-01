@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstring>
 
+#include "scratch.h"
+
 namespace idroid::memobj {
 
 // A mapping rules out a backing immediately. An unseen backing needs EOF
@@ -16,7 +18,9 @@ bool exclude_mapped_entries(bool (&cand)[N], size_t& remaining, Read read) {
   constexpr char prefix[] = "/.ikernel-shm/mem-";
   constexpr size_t overlap = sizeof prefix - 1 + 10;  // file_of prints an int in decimal
   constexpr size_t block = 64 << 10;
-  static thread_local char chunk[block + overlap + 1];
+  const Scratch<char> room(block + overlap + 1);
+  char* const chunk = room.get();
+  if (!chunk) return false;
   size_t kept = 0;
   for (;;) {
     const auto got = read(chunk + kept, block);
