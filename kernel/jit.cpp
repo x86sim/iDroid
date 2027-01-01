@@ -710,11 +710,12 @@ std::shared_ptr<Dynarmic::A64::Jit::SharedCode> shared_code(const Dynarmic::A64:
     c.tpidrro_el0 = nullptr;
     // Reserved address space; what is translated is what is used.
     c.code_cache_size = static_cast<size_t>(1536) << 20;
-    // 64K entries (1 MB) instead of dynarmic's 256K: every process writes its own copy of the table (a fork's pages
-    // are copied as it runs), ~200 processes in a phone (IDROID_JIT_FD_ENTRIES overrides)
+    // 16K entries (256 KB) instead of dynarmic's 256K: its hash spreads the lookups over the whole table, so a daemon that
+    // runs a few thousand blocks has every page of it, ~100 processes in a phone. Opening eight apps took the same CPU
+    // with 64K entries (IDROID_JIT_FD_ENTRIES overrides)
     {
       const char* e = getenv("IDROID_JIT_FD_ENTRIES");
-      Dynarmic::A64::Jit::SetFastDispatchEntries(e ? strtoul(e, nullptr, 0) : 0x10000);
+      Dynarmic::A64::Jit::SetFastDispatchEntries(e ? strtoul(e, nullptr, 0) : 0x4000);
     }
     auto sc = Dynarmic::A64::Jit::MakeSharedCode(c);
     g_shared = sc.get();
