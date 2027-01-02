@@ -221,6 +221,18 @@ uint64_t take_retired() {
   return 0;
 }
 
+// Unmaps the blocks whose threads are gone. Under RetiredHold.
+void free_retired() {
+  for (int i = 0; i < g_nretired;) {
+    if (thread_gone(g_retired[i].tid)) {
+      munmap(reinterpret_cast<void*>(g_retired[i].base), ThreadHost::kStackSize);
+      g_retired[i] = g_retired[--g_nretired];
+    } else {
+      ++i;
+    }
+  }
+}
+
 // The threads that can run guest code, for thread_suspend_port to find by their ports.
 constexpr int kMaxLive = 1024;
 std::atomic<ThreadHost*> g_live[kMaxLive];
@@ -1445,18 +1457,13 @@ void thread_retire() {
   RetiredHold h;
   live_remove(th);
   futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
-  if (g_nretired == kMaxRetired) {
-    // Full: give back the ones whose threads are gone.
-    for (int i = 0; i < g_nretired;) {
-      if (thread_gone(g_retired[i].tid)) {
-        munmap(reinterpret_cast<void*>(g_retired[i].base), ThreadHost::kStackSize);
-        g_retired[i] = g_retired[--g_nretired];
-      } else {
-        ++i;
-      }
-    }
-  }
+  if (g_nretired == kMaxRetired) free_retired();
   if (g_nretired < kMaxRetired) g_retired[g_nretired++] = {reinterpret_cast<uint64_t>(th), static_cast<int32_t>(gettid())};
+}
+
+void threads_retired_free() {
+  RetiredHold h;
+  free_retired();
 }
 
 void threads_retired_reset() {
