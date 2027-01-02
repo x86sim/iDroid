@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -886,13 +887,16 @@ int guest_env(const char* gpath, const char** out) {
   if (own && !overridden) insert[ninsert++] = own;
   if (ninsert) {
     // (a library whose path does not fit is left out whole: a cut one would be another file)
-    static thread_local char joined[1024];
+    constexpr size_t kJoined = 1024;
+    static thread_local std::unique_ptr<char[]> text;
+    if (!text) text = std::make_unique<char[]>(kJoined);
+    char* const joined = text.get();
     size_t len = strlen(strcpy(joined, "DYLD_INSERT_LIBRARIES="));
     for (int i = 0; i < ninsert; ++i) {
       const bool sep = joined[len - 1] != '=';
       const size_t add = sep + strlen(insert[i]);
-      if (len + add >= sizeof joined) continue;
-      snprintf(joined + len, sizeof joined - len, "%s%s", sep ? ":" : "", insert[i]);
+      if (len + add >= kJoined) continue;
+      snprintf(joined + len, kJoined - len, "%s%s", sep ? ":" : "", insert[i]);
       len += add;
     }
     out[n++] = joined;

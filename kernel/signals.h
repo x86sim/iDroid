@@ -112,7 +112,11 @@ static_assert(__builtin_offsetof(ThreadHost, guest_sigmask) == 84);
 static_assert(__builtin_offsetof(ThreadHost, suspend_count) == 88);
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 96);
 static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 608);
+#if !IDROID_JIT
 static_assert(__builtin_offsetof(ThreadHost, fast_fpsr) == 5264);
+#else
+static_assert(sizeof(ThreadHost) <= 4096);  // every thread holds it
+#endif
 static_assert(__builtin_offsetof(guest_ucontext_t, uc_mcontext) == 176);
 static_assert(__builtin_offsetof(guest_mcontext_t, regs) == 8);
 static_assert(__builtin_offsetof(guest_mcontext_t, sp) == 256);

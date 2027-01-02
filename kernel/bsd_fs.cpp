@@ -4,6 +4,7 @@
 // links, ownership and modes, times, extended attributes (host user.* attributes),
 // getattrlist, pipes, process groups and credentials.
 #include <climits>
+#include <memory>
 #include <vector>
 #include <poll.h>
 #include <dirent.h>
@@ -175,7 +176,7 @@ struct VolumeCopy {
 };
 constexpr int kMaxMounts = 8 + kMaxVolumes;
 thread_local Mount t_mounts[kMaxMounts];
-thread_local VolumeCopy t_volumes[kMaxVolumes];
+thread_local std::unique_ptr<VolumeCopy[]> t_volumes;  // (5 KB, which only a thread that meets a volume needs)
 thread_local int t_nmounts = -1, t_nvolumes = 0;
 thread_local uint32_t t_mounts_gen;
 thread_local bool t_mounts_ssv;
@@ -196,6 +197,7 @@ const Mount* active_mounts(int* count) {
   if (t_nmounts < 0 || t_mounts_gen != gen || t_mounts_ssv != d::g_macos_ssv) {
     int n = 0, nv = 0;
     for (; n < nfixed; ++n) t_mounts[n] = fixed[n];
+    if (!t_volumes) t_volumes = std::make_unique<VolumeCopy[]>(kMaxVolumes);
     shm::Hold h(g_volumes->lock);
     for (const Volume& v : g_volumes->v) {
       if (!v.used || v.pending || n >= kMaxMounts || nv >= kMaxVolumes) continue;
