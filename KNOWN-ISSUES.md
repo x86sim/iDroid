@@ -3,7 +3,7 @@
 Read this before reporting. Please don't open a new issue for what is listed here; if you have
 something new about one, add it with your logs to the issue named.
 
-This page describes v0.15.1 (2026-12-31). Install the
+This page describes v0.15.2 (2027-01-01). Install the
 [latest release](https://github.com/tiann/iDroid/releases/latest) first: it installs over any
 release from v0.2 on and keeps the iOS system. What each release fixed is in
 [its notes](https://github.com/tiann/iDroid/releases).
@@ -17,7 +17,7 @@ with its logs.
 | Requirement | Notes |
 | --- | --- |
 | LSE atomics | Older cores such as Cortex-A73/A53 (the Snapdragon 685's) lack them and are refused (#17). iDroid can replace these instructions since v0.15.0 (#6232), but iOS also needs FP16, which those cores lack too, and no phone without LSE has run it yet. |
-| Linux 5.13 or later, or a 5.10 kernel with the PAC key-control prctl backported (e.g. Android 5.10 GKI). Linux 4.19+ where the processor has no PAuth | Only a system update from the maker can bring a newer kernel; an app cannot (#33). |
+| Linux 5.13 or later, or a 5.10 kernel with the PAC key-control prctl backported (e.g. Android 5.10 GKI). Linux 4.14+ where the processor has no PAuth | Only a system update from the maker can bring a newer kernel; an app cannot (#33). |
 | 6 GB of memory (8 GB recommended) | Devices with 4 GB or less are not supported: iOS runs ~100 processes whose unswappable kernel page tables, DMA-BUFs and GPU memory trigger Android's low-memory killer on 4 GB devices even with swap or memory expansion enabled. On 6 GB devices, turning on memory expansion if available can still help. |
 | 50 GB of free storage | For the iPhone. Less with an IPSW file already on the phone, and 24 to 65 GB for the [other systems](README.md#supported-systems). |
 | Android 11 or later, and a supported GPU | See below. |
@@ -46,10 +46,10 @@ GPU is not there, rather than opening an issue.
 
 What is known to draw wrong, crash or run slowly:
 
-- **Adreno 650 and 660** (Snapdragon 865, 870 and 888): icons are torn or flicker since v0.13.0.
-  #6308 fixes it, tested on a 650 only. It came after v0.15.1, so it is in the
-  [beta](https://github.com/tiann/iDroid/releases/tag/beta) until the next release. On v0.15.1,
-  **Safe (No UBWC)** or the other GPU driver (see below) has helped some people.
+- **Adreno 650 and 660** (Snapdragon 865, 870 and 888): icons were torn or flickered from v0.13.0
+  to v0.15.1. v0.15.2 fixes it on a Snapdragon 870 (#6308); the 865 and the 888 have not been tried.
+  If it stays there, **Safe (No UBWC)** or the other GPU driver (see below) has helped some people,
+  and a report with the logs helps.
 - **Adreno 710**: black flicker, damaged icons and a low frame rate (#5873, #3862).
 - **Other Adreno with flicker or black blocks**: try the other choice in **Settings → Display and
   graphics → GPU Driver**, and with Turnip, **Turnip GPU Mode → Safe (No UBWC)**. If it stays,
@@ -94,6 +94,17 @@ Reported on phones with a Snapdragon 8 Elite or 8 Elite Gen 5
 (#5853) and v0.15.0 two more (#5574, #5622), but whether they are the cause there is not known. If
 it still happens, share the logs before you restart iOS, and say what you were doing.
 
+## iOS 18.6.2
+
+It is newer here than iOS 27.2.1 and less complete:
+
+- Bluetooth, CarPlay, the Apple Watch link, AirDrop to Quick Share, the Dynamic Island and
+  other screen sizes than the iPhone 14's are made for iOS 27.2.1 and not offered.
+- The Weather widget can stay at "Weather Unavailable".
+- iOS restarted itself once, minutes into a first boot, for a reason not found.
+- It is not faster everywhere: a phone that holds its full frame rate with 27.2.1 shows no
+  difference.
+
 ## Apple Account sign-in fails
 
 Signing in to an Apple Account can stop with a "Verification Failed" alert, before the password is
@@ -103,6 +114,9 @@ sign-in gets past the two-factor code and then ends with `ICLOUD_UNSUPPORTED_DEV
 [#5670](https://github.com/tiann/iDroid/issues/5670). `akd`, the daemon behind the alert, writes
 its reason to iOS's unified log, which the shared logs do not carry; to capture that log, see
 [Capturing a system daemon's unified log](docs/development.md#capturing-a-system-daemons-unified-log-akd-authkit).
+Ref-key creation is refused for any key type other than `0` (`kernel/aks.h:672`), and that refusal
+is a limit of this environment rather than the whole of the failure; see
+[this capture](https://github.com/tiann/iDroid/issues/2377#issuecomment-8274933278).
 Add findings to those issues rather than opening a new one, and remove your Apple Account's email,
 tokens and serials from anything you post.
 

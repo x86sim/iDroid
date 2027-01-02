@@ -58,7 +58,7 @@ class SettingsActivity : ScreenActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        model = Device.current(this).model
+        model = Device.current(this).key()
         val wanted = intent.getStringExtra(EXTRA_PAGE)
         entry = Pages.entries.find { it.name == wanted } ?: Pages.MAIN
         page = entry.make(this)
@@ -90,7 +90,7 @@ class SettingsActivity : ScreenActivity() {
         // Each page has a window of its own, and the brightness is the window's.
         WindowBrightness.apply(this)
         // Another device than the one whose settings these are.
-        if (Device.current(this).model != model) return if (entry == Pages.MAIN) recreate() else finish()
+        if (Device.current(this).key() != model) return if (entry == Pages.MAIN) recreate() else finish()
         inFront = true
         page.shown()
     }

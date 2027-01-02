@@ -41,6 +41,7 @@
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys resolve6(const uint64_t* a);
 Sys dns4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
 Sys vfs_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp, uint64_t newp);
@@ -314,6 +315,8 @@ const Entry kEntries[] = {
     {"kern.idroid.tweaks", {0}, [] { return i32(proc::g_tweaks_enabled && !proc::safe_mode_active()); }},
     {"kern.idroid.bluetooth", {0}, [] { return i32(bluetooth::socket_path != nullptr); }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
+    // getdomainname(3) reads KERN_NISDOMAINNAME. No NIS domain is configured.
+    {"kern.nisdomainname", {1, 22}, [] { return str(""); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
@@ -424,12 +427,22 @@ Sys read_value(const Entry& e, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
+Sys access_entry(const Entry& e, const uint64_t* a) {
+  if (!a[4]) return read_value(e, a[2], a[3]);
+  // The NIS domain is fixed. Never report that a change to it succeeded.
+  if (!strcmp(e.name, "kern.nisdomainname")) return Sys::fail(d::EPERM_);
+  return Sys::ok();  // Other static entries accept and ignore writes.
+}
+
 // Values the guest sets for names this table does not know (hw.mempath, ...): kept so
 // that a later read returns them.
 struct Dyn { char name[96]; uint8_t val[256]; uint32_t len; bool set; };
 constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
+constexpr int kPanelVisibleWaitOid = 0x1ff4;  // kern.idroid.panel_visible.wait (futex wait, bypassing g_dyn)
+constexpr int kPanelVisibleOid = 0x1ff5;      // kern.idroid.panel_visible (bypassing g_dyn)
+constexpr int kResolve6Oid = 0x1ff6;  // net.idroid.resolve6 (bypassing g_dyn)
 constexpr int kLocationDemandOid = 0x1ff7;  // net.idroid.location.demand (bypassing g_dyn)
 constexpr int kCellularOid = 0x1ff8;      // net.idroid.cellular (bypassing g_dyn)
 constexpr int kLocationWaitOid = 0x1ff9;  // net.idroid.location.wait (futex wait, bypassing g_dyn)
@@ -439,6 +452,7 @@ constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followe
 constexpr char kCellularName[] = "net.idroid.cellular";
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+constexpr char kResolve6Name[] = "net.idroid.resolve6";
 constexpr char kGradeCpuTypeName[] = "kern.grade_cputype";
 constexpr int kGradeCpuType = 0x1ffc;  // its OID (sysctl.name2oid), as libc's sysctlbyname asks
 
@@ -494,7 +508,7 @@ constexpr int kMotionOid = 0x1ffb;
 constexpr bool distinct_oids() {
   constexpr int oids[] = {kCellularOid, kLocationDemandOid, kLocationWaitOid, kLocationOid,
                           kResolve4Oid, kProcCpuType,       kGradeCpuType,    kDns4Oid,
-                          kMotionOid};
+                          kMotionOid,   kResolve6Oid,       kPanelVisibleOid, kPanelVisibleWaitOid};
   for (size_t i = 0; i < sizeof(oids) / sizeof(oids[0]); ++i)
     for (size_t j = i + 1; j < sizeof(oids) / sizeof(oids[0]); ++j)
       if (oids[i] == oids[j]) return false;
@@ -549,6 +563,78 @@ Sys cellular_value(const uint64_t* a) {
   if (size != sizeof v) return Sys::fail(d::EINVAL_);
   if (!cellular::wait(seen, 60000, &v.report, &v.generation)) return Sys::fail(d::EAGAIN_);
   return copy_out(a[2], &v, sizeof v) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
+constexpr char kPanelVisibleName[] = "kern.idroid.panel_visible";
+constexpr char kPanelVisibleWaitName[] = "kern.idroid.panel_visible.wait";
+
+// kern.idroid.panel_visible: u32 (1 visible, 0 hidden), read-only.
+// kern.idroid.panel_visible.wait: takes u32[2] = {seen_gen, timeout_ms} (or u32 seen_gen) in newp
+// and returns struct { u32 generation; u32 visible; } once generation changes, or EAGAIN on timeout.
+Sys panel_visible_value(const uint64_t* a, bool blocking_wait, ThreadHost* th) {
+  if (!blocking_wait) {
+    if (a[4]) return Sys::fail(d::EPERM_);
+    const uint32_t v = proc::panel_visible() ? 1u : 0u;
+    if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
+    if (!a[2]) {
+      uint64_t sz = sizeof v;
+      return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    }
+    uint64_t cap = 0;
+    if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+    if (cap < sizeof v) {
+      uint64_t sz = sizeof v;
+      if (!copy_out(a[3], &sz, sizeof sz)) return Sys::fail(d::EFAULT_);
+      return Sys::fail(d::ENOMEM_);
+    }
+    if (!copy_out(a[2], &v, sizeof v)) return Sys::fail(d::EFAULT_);
+    uint64_t sz = sizeof v;
+    return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  }
+  struct State {
+    uint32_t generation;
+    uint32_t visible;
+  } st{};
+  static_assert(sizeof st == 8);
+  uint32_t seen_gen = 0;
+  int32_t timeout_ms = -1;
+  if (a[4]) {
+    if (a[5] == 4) {
+      if (!copy_in(&seen_gen, a[4], 4)) return Sys::fail(d::EFAULT_);
+    } else if (a[5] == 8) {
+      uint32_t req[2] = {};
+      if (!copy_in(req, a[4], 8)) return Sys::fail(d::EFAULT_);
+      seen_gen = req[0];
+      timeout_ms = static_cast<int32_t>(req[1]);
+      if (timeout_ms < -1) return Sys::fail(d::EINVAL_);
+    } else {
+      return Sys::fail(d::EINVAL_);
+    }
+  }
+  bool vis = true;
+  uint32_t gen = 0;
+  auto has_sig = [](void* p) { return guest_signal_has_pending(static_cast<ThreadHost*>(p)); };
+  if (!proc::wait_panel_visible(seen_gen, timeout_ms, &vis, &gen,
+                                th ? &th->location_wait : nullptr,
+                                th ? +has_sig : nullptr, th))
+    return Sys::fail(d::EAGAIN_);
+  st.generation = gen;
+  st.visible = vis ? 1u : 0u;
+  if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
+  if (!a[2]) {
+    uint64_t sz = sizeof st;
+    return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
+  }
+  uint64_t cap = 0;
+  if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+  if (cap < sizeof st) {
+    uint64_t sz = sizeof st;
+    if (!copy_out(a[3], &sz, sizeof sz)) return Sys::fail(d::EFAULT_);
+    return Sys::fail(d::ENOMEM_);
+  }
+  if (!copy_out(a[2], &st, sizeof st)) return Sys::fail(d::EFAULT_);
+  uint64_t sz = sizeof st;
+  return copy_out(a[3], &sz, sizeof sz) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
 
 constexpr char kLocationName[] = "net.idroid.location";
@@ -942,6 +1028,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       int oid = kResolve4Oid;
       return reply_oid(&oid, sizeof oid);
     }
+    if (nl == sizeof(kResolve6Name) - 1 && !memcmp(nm, kResolve6Name, nl))
+      return reply_oid(&kResolve6Oid, sizeof kResolve6Oid);
     if (nl == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, nl)) {
       int oid = kDns4Oid;
       return reply_oid(&oid, sizeof oid);
@@ -950,6 +1038,10 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       return reply_oid(&kMotionOid, sizeof kMotionOid);
     if (nl == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, nl))
       return reply_oid(&kCellularOid, sizeof kCellularOid);
+    if (nl == sizeof(kPanelVisibleName) - 1 && !memcmp(nm, kPanelVisibleName, nl))
+      return reply_oid(&kPanelVisibleOid, sizeof kPanelVisibleOid);
+    if (nl == sizeof(kPanelVisibleWaitName) - 1 && !memcmp(nm, kPanelVisibleWaitName, nl))
+      return reply_oid(&kPanelVisibleWaitOid, sizeof kPanelVisibleWaitOid);
     if (nl == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, nl)) {
       int oid = kLocationOid;
       return reply_oid(&oid, sizeof oid);
@@ -994,12 +1086,15 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
   if (n >= 3 && name[0] == 0 && (name[1] == 1 || name[1] == 4))
     return oid_meta(name[1], name + 2, n - 2, a[2], a[3]);
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
+  if (n == 1 && name[0] == kResolve6Oid) return resolve6(a);
   if (n == 1 && name[0] == kDns4Oid) return dns4(a);
   if (n == 1 && name[0] == kGradeCpuType && grades_cputype()) return grade_cputype(a[2], a[3], a[4], a[5]);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] == kMotionOid) return motion_value(a);
   if (n == 1 && name[0] == kCellularOid) return cellular_value(a);
+  if (n == 1 && name[0] == kPanelVisibleOid) return panel_visible_value(a, false, c.th);
+  if (n == 1 && name[0] == kPanelVisibleWaitOid) return panel_visible_value(a, true, c.th);
   if (n == 1 && name[0] == kLocationOid) return location_value(a, false, c.th);
   if (n == 1 && name[0] == kLocationWaitOid) return location_value(a, true, c.th);
   if (n == 1 && name[0] == kLocationDemandOid) return location_demand(a);
@@ -1037,8 +1132,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "sysctl oid %d.%d (%u)", n > 0 ? name[0] : -1, n > 1 ? name[1] : -1, n);
     return Sys::fail(d::ENOENT_);
   }
-  if (a[4]) return Sys::ok();  // writes are accepted and ignored
-  return read_value(*e, a[2], a[3]);
+  return access_entry(*e, a);
 }
 
 // sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
@@ -1051,11 +1145,16 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
+  if (a[1] == sizeof(kResolve6Name) - 1 && !memcmp(nm, kResolve6Name, a[1])) return resolve6(a);
   if (a[1] == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, a[1])) return dns4(a);
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);
   if (a[1] == sizeof(kCellularName) - 1 && !memcmp(nm, kCellularName, a[1])) return cellular_value(a);
+  if (a[1] == sizeof(kPanelVisibleName) - 1 && !memcmp(nm, kPanelVisibleName, a[1]))
+    return panel_visible_value(a, false, c.th);
+  if (a[1] == sizeof(kPanelVisibleWaitName) - 1 && !memcmp(nm, kPanelVisibleWaitName, a[1]))
+    return panel_visible_value(a, true, c.th);
   if (a[1] == sizeof(kLocationName) - 1 && !memcmp(nm, kLocationName, a[1]))
     return location_value(a, false, c.th);
   if (a[1] == sizeof(kLocationWaitName) - 1 && !memcmp(nm, kLocationWaitName, a[1]))
@@ -1092,8 +1191,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(a[1]), nm);
     return Sys::fail(d::ENOENT_);
   }
-  if (a[4]) return Sys::ok();
-  return read_value(*e, a[2], a[3]);
+  return access_entry(*e, a);
 }
 
 void init_boot_session() {

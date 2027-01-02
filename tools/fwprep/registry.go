@@ -769,12 +769,23 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		}
 	}
 	if node := find(tree, "backlight"); node != nil {
+		// No Apple Exclaves or hardware Secure Indicator Light exist on Android.
+		node.props.del("sil-enabled")
 		clampBacklightEDRHeadroom(&node.props)
 		// On the OLED phone the same interface is a virtual control, not a claim
 		// about the physical panel. Without it CoreBrightness ignores slider changes.
 		// Only where the tree's backlight node has its marketing table (backlightTable).
 		if lcd(dt) || strings.HasPrefix(cstr(m), "iPhone") && backlightTable(dt) {
 			node.children = append(node.children, backlightService(node, id))
+		}
+	}
+	// No Apple Exclaves or hardware Secure Indicator Light exist on Android
+	// (kernel/bsd_sysctl.cpp reports kern.exclaves_status = 0xFF).
+	if prod := find(tree, "product"); prod != nil {
+		prod.props.del("has-exclaves")
+		prod.props.del("exclaves-enabled")
+		if audio := find(prod, "audio"); audio != nil {
+			audio.props.del("supports-secure-microphone")
 		}
 	}
 	// The platform expert is named after the board and carries the device tree root's model
@@ -1247,7 +1258,7 @@ const watchRegistryVersion = "3.9\n"
 const macRegistryVersion = "mac-16\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "pad-13\n"
+const padRegistryVersion = "pad-14\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {

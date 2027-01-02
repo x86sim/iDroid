@@ -3887,40 +3887,162 @@ void swap_end(Swap swap) {
 extern std::mutex g_hid_lock;  // (input, below)
 }  // namespace
 
-// Most cursor swaps change only the position. Compare the visible rows in
-// their native layout: an IOSurface can be reused and redrawn in place, and
-// a different surface can contain the very same cursor.
+// Most cursor swaps change only the position. Skip pixel inspection in O(1) when
+// a CPU-written surface's ID and seed are unchanged, and crop transparent padding
+// when the destination rectangle is 1:1 with the surface so large hardware cursor
+// surfaces (e.g. 512x512 for magnified macOS cursors) only transmit the visible
+// glyph and avoid resending images when QuartzCore shifts the glyph inside an
+// edge-clamped surface.
 struct CursorImage {
+  struct Rect {
+    uint32_t x, y, w, h;
+  };
+
   std::mutex lock;
   std::vector<uint8_t> pixels;
+  std::vector<uint8_t> rgba;
   uint32_t width = 0, height = 0;
   bool bgra = false;
+  uint32_t cached_sid = 0;
+  uint32_t cached_seed = 0;
+  uint32_t cached_src_w = 0, cached_src_h = 0;
+  bool cached_bgra = false;
+  bool cached_cropped = false;
+  Rect cached_rect{0, 0, 0, 0};
 
-  void update(const uint8_t* src, size_t stride, uint32_t w, uint32_t h, bool is_bgra) {
-    const size_t row = size_t{w} * 4;
-    const size_t bytes = row * h;
-    std::lock_guard<std::mutex> hold(lock);
-    if (w == width && h == height && is_bgra == bgra) {
-      if (stride == row) {
-        if (!memcmp(pixels.data(), src, bytes)) return;
-      } else {
-        uint32_t y = 0;
-        while (y < h && !memcmp(pixels.data() + y * row, src + y * stride, row)) ++y;
-        if (y == h) return;
+  static Rect tight_bounds(const uint8_t* src, size_t stride, uint32_t w, uint32_t h) {
+    uint32_t min_x = w, max_x = 0, min_y = h, max_y = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+      const uint8_t* row = src + size_t{y} * stride;
+      uint32_t x = 0;
+      while (x + 2 <= w) {
+        uint64_t pair;
+        memcpy(&pair, row + size_t{x} * 4, 8);
+        if (pair) break;
+        x += 2;
       }
+      while (x < w) {
+        uint32_t px;
+        memcpy(&px, row + size_t{x} * 4, 4);
+        if (px) break;
+        ++x;
+      }
+      if (x == w) continue;
+      if (y < min_y) min_y = y;
+      max_y = y;
+      if (x < min_x) min_x = x;
+      uint32_t rx = w - 1;
+      while (rx > max_x + 1) {
+        uint64_t pair;
+        memcpy(&pair, row + size_t{rx - 1} * 4, 8);
+        if (pair) break;
+        rx -= 2;
+      }
+      while (rx > max_x) {
+        uint32_t px;
+        memcpy(&px, row + size_t{rx} * 4, 4);
+        if (px) {
+          max_x = rx;
+          break;
+        }
+        --rx;
+      }
+      if (x > max_x) max_x = x;
     }
-    width = w;
-    height = h;
-    bgra = is_bgra;
-    pixels.resize(bytes);
-    for (uint32_t y = 0; y < h; ++y) memcpy(pixels.data() + y * row, src + y * stride, row);
-    if (!bgra) {
-      hostlink::cursor_image(w, h, pixels.data());
+    if (min_y == h) return {0, 0, 0, 0};
+    return {min_x, min_y, max_x - min_x + 1, max_y - min_y + 1};
+  }
+
+  static int32_t offset_coord(int32_t base, uint32_t delta) {
+    int64_t sum = int64_t{base} + int64_t{delta};
+    if (sum < -32768) sum = -32768;
+    if (sum > 32767) sum = 32767;
+    return static_cast<int32_t>(sum);
+  }
+
+  void hide(uint32_t panel_w, uint32_t panel_h) {
+    std::lock_guard<std::mutex> hold(lock);
+    hostlink::cursor_pos(0, 0, 0, 0, panel_w, panel_h, false);
+  }
+
+  void present(uint32_t sid, uint32_t seed, bool on_gpu, const uint8_t* src, size_t stride,
+               uint32_t w, uint32_t h, bool is_bgra, const int32_t dst[4], uint32_t panel_w,
+               uint32_t panel_h) {
+    const bool crop = dst[2] == static_cast<int32_t>(w) && dst[3] == static_cast<int32_t>(h);
+    auto emit_pos = [&](const Rect& r) {
+      if (!r.w || !r.h) {
+        hostlink::cursor_pos(0, 0, 0, 0, panel_w, panel_h, false);
+      } else if (crop) {
+        hostlink::cursor_pos(offset_coord(dst[0], r.x), offset_coord(dst[1], r.y), r.w, r.h,
+                             panel_w, panel_h, true);
+      } else {
+        hostlink::cursor_pos(dst[0], dst[1], static_cast<uint32_t>(dst[2]),
+                             static_cast<uint32_t>(dst[3]), panel_w, panel_h, true);
+      }
+    };
+
+    std::lock_guard<std::mutex> hold(lock);
+    const bool seed_valid = seed != 0 && !on_gpu;
+    if (seed_valid && sid == cached_sid && seed == cached_seed && w == cached_src_w &&
+        h == cached_src_h && is_bgra == cached_bgra && crop == cached_cropped) {
+      emit_pos(cached_rect);
       return;
     }
-    auto rgba = pixels;
-    for (size_t i = 0; i < bytes; i += 4) std::swap(rgba[i], rgba[i + 2]);
-    hostlink::cursor_image(w, h, rgba.data());
+
+    const Rect r = crop ? tight_bounds(src, stride, w, h) : Rect{0, 0, w, h};
+    cached_sid = seed_valid ? sid : 0;
+    cached_seed = seed_valid ? seed : 0;
+    cached_src_w = w;
+    cached_src_h = h;
+    cached_bgra = is_bgra;
+    cached_cropped = crop;
+    cached_rect = r;
+    if (!r.w || !r.h) {
+      hostlink::cursor_pos(0, 0, 0, 0, panel_w, panel_h, false);
+      return;
+    }
+
+    const uint8_t* sub = src + size_t{r.y} * stride + size_t{r.x} * 4;
+    const size_t row = size_t{r.w} * 4;
+    const size_t bytes = row * r.h;
+    if (r.w == width && r.h == height && is_bgra == bgra) {
+      if (stride == row) {
+        if (!memcmp(pixels.data(), sub, bytes)) {
+          emit_pos(r);
+          return;
+        }
+      } else {
+        uint32_t y = 0;
+        while (y < r.h && !memcmp(pixels.data() + y * row, sub + y * stride, row)) ++y;
+        if (y == r.h) {
+          emit_pos(r);
+          return;
+        }
+      }
+    }
+    width = r.w;
+    height = r.h;
+    bgra = is_bgra;
+    pixels.resize(bytes);
+    for (uint32_t y = 0; y < r.h; ++y) memcpy(pixels.data() + y * row, sub + y * stride, row);
+    const int32_t out_x = crop ? offset_coord(dst[0], r.x) : dst[0];
+    const int32_t out_y = crop ? offset_coord(dst[1], r.y) : dst[1];
+    const uint32_t out_w = crop ? r.w : static_cast<uint32_t>(dst[2]);
+    const uint32_t out_h = crop ? r.h : static_cast<uint32_t>(dst[3]);
+    if (!bgra) {
+      hostlink::cursor_update(r.w, r.h, pixels.data(), out_x, out_y, out_w, out_h, panel_w, panel_h,
+                              true);
+      return;
+    }
+    rgba.resize(bytes);
+    for (size_t i = 0; i < bytes; i += 4) {
+      rgba[i] = pixels[i + 2];
+      rgba[i + 1] = pixels[i + 1];
+      rgba[i + 2] = pixels[i];
+      rgba[i + 3] = pixels[i + 3];
+    }
+    hostlink::cursor_update(r.w, r.h, rgba.data(), out_x, out_y, out_w, out_h, panel_w, panel_h,
+                            true);
   }
 };
 CursorImage g_cursor_image;
@@ -3934,7 +4056,7 @@ void update_cursor_layer(const std::string& inband, uint32_t sid, size_t delta) 
   if (inband.size() >= 0x11c + delta + sizeof dst)
     memcpy(dst, inband.data() + 0x11c + delta, sizeof dst);
   if (!sid || dst[2] <= 0 || dst[3] <= 0) {
-    hostlink::cursor_pos(0, 0, 0, 0, panel_w, panel_h, false);
+    g_cursor_image.hide(panel_w, panel_h);
     return;
   }
   iosurface::Props lay{};
@@ -3948,11 +4070,10 @@ void update_cursor_layer(const std::string& inband, uint32_t sid, size_t delta) 
       !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail) &&
       lay.offset <= lay.alloc_size && tail <= lay.alloc_size - lay.offset &&
       row <= lay.alloc_size - lay.offset - tail) {
-    iosurface::cpu_reads(sid);
+    if (lay.on_gpu) iosurface::cpu_reads(sid);
     const uint8_t* pixels = static_cast<const uint8_t*>(base) + lay.offset;
-    g_cursor_image.update(pixels, lay.bytes_per_row, w, h, lay.pixel_format != 0x52474241u);
-    hostlink::cursor_pos(dst[0], dst[1], static_cast<uint32_t>(dst[2]), static_cast<uint32_t>(dst[3]),
-                         panel_w, panel_h, true);
+    g_cursor_image.present(sid, lay.seed, lay.on_gpu, pixels, lay.bytes_per_row, w, h,
+                           lay.pixel_format != 0x52474241u, dst, panel_w, panel_h);
   }
   iosurface::unhold(sid);
 }
@@ -4995,9 +5116,16 @@ static_assert(sizeof(HidCompassMotionEvent) == 164);
 
 // The latest device motion, for the FastPath clients of every process (shared memory, made
 // before the first fork). time_ns: when ikernel received the sample on CLOCK_MONOTONIC.
+// Idle ReportInterval threshold (us) matching MotionAxes.IDLE_US: only idle-rate
+// DeviceMotion subscriptions allow stationary FastPath retention.
+constexpr uint32_t kDeviceMotionIdleUs = 200000u;
+
 struct LatestMotion {
   shm::Lock lock;
   uint64_t time_ns;
+  uint64_t timestamp_floor;
+  bool stationary;
+  uint32_t stationary_source;
   HidDeviceMotionEvent event;
 };
 struct LatestCompassMotion {
@@ -5012,10 +5140,10 @@ struct LatestCompassMotion {
 LatestMotion* g_latest_motion;
 LatestCompassMotion* g_latest_compass_motion;
 
-void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
-  static uint64_t floor;  // its queue's, and the FastPath clients': one service reports device motion
+void device_motion_from_host(int node, const float* m, uint64_t time_ns, bool stationary, int source) {
+  static uint64_t floor;  // fallback when shared LatestMotion is absent
   HidDeviceMotionEvent e{};
-  e.h = {mach_time_of(floor, time_ns), g_nodes[node].id, 1, 0, 1};
+  e.h = {0, g_nodes[node].id, 1, 0, 1};
   e.size = sizeof e - sizeof e.h;
   e.type = 1;  // kIOHIDEventTypeVendorDefined
   e.options = 1;
@@ -5030,10 +5158,16 @@ void device_motion_from_host(int node, const float* m, uint64_t time_ns) {
   if (g_latest_motion) {
     const uint64_t recv_ns = now_ns();
     shm::Hold hold(g_latest_motion->lock);
+    // Keep Mach timestamps monotonic across live samples and stationary FastPath refreshes.
+    e.h.timestamp = mach_time_of(g_latest_motion->timestamp_floor, time_ns);
     // Use the host monotonic sample timestamp for freshness when valid (falling back to receipt
     // time when absent or ahead of CLOCK_MONOTONIC) so delayed deliveries expire accurately.
     g_latest_motion->time_ns = (time_ns > 0 && time_ns <= recv_ns) ? time_ns : recv_ns;
+    g_latest_motion->stationary = stationary;
+    g_latest_motion->stationary_source = stationary ? static_cast<uint32_t>(source) : 0u;
     g_latest_motion->event = e;
+  } else {
+    e.h.timestamp = mach_time_of(floor, time_ns);
   }
   for (auto& h : g_hid)
     if (h.node == node) hid_enqueue(h, &e, sizeof e);
@@ -5329,6 +5463,15 @@ void service_properties(int node, uint32_t generation, const Request& rq) {
     // can never overwrite a newer start on the other usage with a stale 0.
     hostlink::sensor_interval(m->sensor, effective_us);
   } else {
+    if (m->sensor == hostlink::kDeviceMotion && g_latest_motion) {
+      uint32_t prev_us = 0;
+      const bool had_prev = hostlink::sensor_interval_of(m->sensor, &prev_us);
+      if (effective_us == 0 || effective_us < kDeviceMotionIdleUs ||
+          !had_prev || prev_us != effective_us) {
+        shm::Hold hold(g_latest_motion->lock);
+        g_latest_motion->stationary = false;
+      }
+    }
     hostlink::sensor_interval(m->sensor, effective_us);
   }
   ILOG(kMissing, "motion sensor %d (usage %#x): every %u us (effective %u us)",
@@ -5953,6 +6096,12 @@ void input_from_host(const hostlink::Input& in) {
     return submit_report(g_mice[in.slot], in);
   }
   if (in.kind == hostlink::Input::kDisconnected) {
+    if (g_latest_motion) {
+      shm::Hold hold(g_latest_motion->lock);
+      if (g_latest_motion->stationary &&
+          g_latest_motion->stationary_source == static_cast<uint32_t>(in.source))
+        g_latest_motion->stationary = false;
+    }
     for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
       it->second.erase(in.source);
       if (it->second.empty()) {
@@ -6297,7 +6446,9 @@ void input_from_host(const hostlink::Input& in) {
       motion_cached_nodes = g_nodes.size();
       motion_node = hid_node_of(kUsagePageAppleVendorMotion, kUsageDeviceMotion);
     }
-    if (motion_node >= 0) device_motion_from_host(motion_node, in.motion, in.time_ns);
+    if (motion_node >= 0)
+      device_motion_from_host(motion_node, in.motion, in.time_ns,
+                              (in.b & hostlink::kDeviceMotionStationary) != 0, in.source);
   } else if (in.kind == hostlink::Input::kCompassMotion) {
     // Cache both node indices keyed on g_nodes.size() so an absent 0x08 node on older
     // registries never triggers a repeated hid_node_of scan under g_hid_lock.
@@ -7084,6 +7235,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint64_t> found = match_all(m);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
       if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(found.empty() ? 0 : ipc::io_object_port(found[0]));
+      // No iterator where nothing matches, as XNU: clients take one as "the device is there".
+      else if (found.empty()) out.ports.push_back(0);
       else out.ports.push_back(ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(found))));
       return true;
     }
@@ -8086,30 +8239,85 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
         memcpy(obytes.data(), &kRoles[idx], 2);
-      } else if (cls == "AppleAPFSContainer" && selector == 19 && inband.size() >= 4 && inband_out >= 2) {
-        // APFSVolumeGetVEKState (APFS.framework -> FileProvider FPVolumeFPFSSupported):
-        // 4-byte 0-based volume index -> 2-byte VEK state (0 = unencrypted / no VEK).
-        uint32_t idx;
-        memcpy(&idx, inband.data(), 4);
-        const Node& cont = g_nodes[cn.node];
-        uint32_t vol_idx = 0;
-        bool found = false;
-        for (int child : cont.children) {
-          if (child < 0 || static_cast<size_t>(child) >= g_nodes.size()) continue;
-          if (g_nodes[child].cls != "AppleAPFSVolume") continue;
-          if (vol_idx == idx) {
-            found = true;
-            break;
+      } else if (cls == "AppleAPFSContainer" &&
+                 (selector == 19 || selector == 55 || selector == 14 || selector == 13)) {
+        // Verify that a 0-based volume index refers to an AppleAPFSVolume child.
+        auto has_volume = [&](uint32_t idx) {
+          const Node& cont = g_nodes[cn.node];
+          uint32_t vol_idx = 0;
+          for (int child : cont.children) {
+            if (child < 0 || static_cast<size_t>(child) >= g_nodes.size()) continue;
+            if (g_nodes[child].cls != "AppleAPFSVolume") continue;
+            if (vol_idx == idx) return true;
+            ++vol_idx;
           }
-          ++vol_idx;
-        }
-        if (!found) {
-          out.ret = kIOReturnNotFound;
+          return false;
+        };
+        if (selector == 19) {
+          // APFSVolumeGetVEKState (APFS.framework -> FileProvider FPVolumeFPFSSupported):
+          // 4-byte 0-based volume index -> 2-byte VEK state (0 = unencrypted / no VEK).
+          if (inband.size() < 4 || inband_out < 2) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          uint32_t idx;
+          memcpy(&idx, inband.data(), 4);
+          if (!has_volume(idx)) {
+            out.ret = kIOReturnNotFound;
+            return true;
+          }
+          uint16_t state = 0;
+          memcpy(obytes.data(), &state, 2);
+          inband_out = 2;
+        } else if (selector == 55) {
+          // APFSVolumeListUUIDsOfUnlockRecords count query (APFS.framework):
+          // 4-byte 0-based volume index -> 8-byte uint64_t count (0 on unencrypted volumes).
+          if (inband.size() < 4 || inband_out < 8) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          uint32_t idx;
+          memcpy(&idx, inband.data(), 4);
+          if (!has_volume(idx)) {
+            out.ret = kIOReturnNotFound;
+            return true;
+          }
+          uint64_t count = 0;
+          memcpy(obytes.data(), &count, 8);
+          inband_out = 8;
+        } else if (selector == 14) {
+          // APFSVolumeListUUIDsOfUnlockRecords UUID list query (APFS.framework):
+          // 8-byte header (u32 vol_index, u32 cap) -> 8-byte uint64_t count (0 unlock records).
+          if (inband.size() < 8 || inband_out < 8) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          uint32_t idx;
+          memcpy(&idx, inband.data(), 4);
+          if (!has_volume(idx)) {
+            out.ret = kIOReturnNotFound;
+            return true;
+          }
+          uint64_t count = 0;
+          memcpy(obytes.data(), &count, 8);
+          inband_out = 8;
+        } else {
+          // APFSVolumeGetUnlockRecord (selector 13, APFS.framework):
+          // 24-byte header (u32 vol_index, 16-byte UUID, u16 type, pad) -> unix_err(ENOENT)
+          // (0x0000c002), which APFS.framework's _rc_to_errno maps to ENOENT (2).
+          if (inband.size() < 24) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          uint32_t idx;
+          memcpy(&idx, inband.data(), 4);
+          if (!has_volume(idx)) {
+            out.ret = kIOReturnNotFound;
+            return true;
+          }
+          out.ret = 0x0000c002;
           return true;
         }
-        uint16_t state = 0;
-        memcpy(obytes.data(), &state, 2);
-        inband_out = 2;
       } else if (cls == "AppleAPFSContainer" && selector == 44) {
         // APFS volume-group membership lookup (APFS.framework -> DiskManagement / StorageKit):
         // 17-byte input is a 16-byte raw VolGroupUUID + u8 max_count (capped at 100);
@@ -8182,9 +8390,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
             shm::Hold hold(slot->lock);
             const uint64_t now = now_ns();
-            if (slot->time_ns && now >= slot->time_ns && now - slot->time_ns < max_age_ns) {
-              memcpy(cn.fast_path + 1, &slot->event, sizeof slot->event);
-              __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof slot->event),
+            const bool fresh = slot->time_ns && now >= slot->time_ns && now - slot->time_ns < max_age_ns;
+            if (fresh || (slot->time_ns && slot->stationary && rate_us >= kDeviceMotionIdleUs)) {
+              auto ev = slot->event;
+              if (!fresh) {
+                const uint64_t cur_mach = std::max(commpage::absolute_time(), slot->timestamp_floor);
+                if (cur_mach > ev.h.timestamp) ev.h.timestamp = cur_mach;
+                slot->timestamp_floor = ev.h.timestamp;
+              } else if (ev.h.timestamp < slot->timestamp_floor) {
+                ev.h.timestamp = slot->timestamp_floor;
+              }
+              memcpy(cn.fast_path + 1, &ev, sizeof ev);
+              __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof ev),
                                __ATOMIC_RELEASE);
             } else {
               __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
