@@ -20,7 +20,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v45\n"
+const launchdPruneVersion = "p1-2-v46\n"
 
 const callServicesLabel = "com.apple.telephonyutilities.callservicesd"
 
@@ -837,6 +837,27 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 	pruneSystemJobs(doc, watch, appCryptex, tv, false)
 }
 
+// Health can wait for the first cloud restore after sign-in (#5875). In 24B156
+// healthd registers handlers for two FastPass tasks. Its launchd job supplies
+// the requests, with the initial restore depending on the post-install update.
+// Keep the pair with the firmware's conditions, without enabling periodic sync.
+func keepHealthRestoreTasks(job map[string]any) {
+	const systemTasks = "com.apple.bg.system.task"
+	events, _ := job["LaunchEvents"].(map[string]any)
+	tasks, _ := events[systemTasks].(map[string]any)
+	delete(job, "LaunchEvents")
+	keep := map[string]any{}
+	for _, id := range []string{"com.apple.healthd.post-install-update.fastpass", "com.apple.healthd.sync.cloud.initial-restore.fastpass"} {
+		task, _ := tasks[id].(map[string]any)
+		once, _ := task["NonRepeatingTask"].(map[string]any)
+		if _, ok := once["FastPassTask"].(map[string]any); !ok || task["RepeatingTask"] != nil {
+			return
+		}
+		keep[id] = task
+	}
+	job["LaunchEvents"] = map[string]any{systemTasks: keep}
+}
+
 func pruneSystemJobs(doc map[string]any, watch, appCryptex, tv, vision bool) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
@@ -873,7 +894,9 @@ func pruneSystemJobs(doc map[string]any, watch, appCryptex, tv, vision bool) {
 			// On iOS, weatherd and osanalyticshelper rely on their LaunchEvents XPC
 			// activity declarations (osanalyticshelper asserts on its XPC activities
 			// when LaunchEvents is stripped).
-			if watch || (label != "com.apple.weatherd" && label != "com.apple.osanalytics.osanalyticshelper") {
+			if !watch && !tv && !vision && label == "com.apple.healthd" {
+				keepHealthRestoreTasks(job)
+			} else if watch || (label != "com.apple.weatherd" && label != "com.apple.osanalytics.osanalyticshelper") {
 				delete(job, "LaunchEvents")
 			}
 			// registry.go strips filesystems:e-apfs so usermanagerd boots on the single Data

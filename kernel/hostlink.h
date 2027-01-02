@@ -86,7 +86,8 @@
 //   a device motion sample, 48 bytes: u32 'IDDM', f32 attitude (a quaternion x, y, z, w, from
 //     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
-//     gravity, as the accelerometer's), u32 0;
+//     gravity, as the accelerometer's), u32 flags (bit 0: kDeviceMotionStationary, host motion
+//     fusion is asleep while the device is still);
 //   a 9-axis compass device motion sample, 80 bytes on the wire (expanding to the 108-byte
 //     kernel CompassMotionReport v2 / 164-byte HidCompassMotionEvent): u32 'IDCM',
 //     f32 attitude[4] (NWU quaternion x, y, z, w), f32 rotation rate[3] (rad/s),
@@ -158,6 +159,9 @@ extern const char* g_panel_socket;  // --panel-socket: the panel's Unix socket, 
 extern const char* g_panel_ring;    // --panel-ring: the file frames go into (x86Sim's frame ring), or nullptr: the socket
 extern const char* g_audio_socket;  // --audio-socket: the speaker's Unix socket, or nullptr
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
+
+// Flags carried in Input::b for kDeviceMotion ('IDDM' trailing u32).
+inline constexpr uint32_t kDeviceMotionStationary = 1u << 0;
 
 // The host's sensors, by their number in 'IDSR' and 'IDSN'. The ambient light sensor's samples
 // are the light's CIE XYZ, Y in lux.
@@ -339,6 +343,11 @@ void cursor_image(uint32_t width, uint32_t height, const uint8_t* rgba);
 void color_matrix(const float m[9]);
 void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, uint32_t panel_h,
                 bool visible);
+// Publishes a new cursor bitmap together with its matching destination rectangle under one lock
+// so clients receive IDCB followed by its committing IDCP even when the geometry is unchanged.
+void cursor_update(uint32_t img_w, uint32_t img_h, const uint8_t* rgba, int32_t x, int32_t y,
+                   uint32_t dst_w, uint32_t dst_h, uint32_t panel_w, uint32_t panel_h,
+                   bool visible);
 
 // Opens the speaker (kAudioDevice in devfs): the descriptor the guest writes to, with
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.
