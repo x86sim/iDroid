@@ -566,6 +566,14 @@ int main() {
       bool hint_claimed = false;
       if (hi == vm::kGuestHiMac) {
         const uint64_t hole_lo = 0x2c00000000ull;
+        // (x86-64's Mac has 512 GiB, where both fit: what is above 320 GiB is taken meanwhile)
+        std::vector<uint64_t> above;
+        for (uint64_t a = 320 * kGiB; a + kGiB <= hi; a += kGiB) {
+          if (vm::is_free(a, kGiB)) {
+            vm::mark(a, kGiB, true);
+            above.push_back(a);
+          }
+        }
         std::vector<uint64_t> held;
         for (uint64_t a = vm::kGuestLo; a + kGiB <= hole_lo; a += kGiB) {
           if (vm::is_free(a, kGiB)) {
@@ -634,6 +642,7 @@ int main() {
         feishu_other_ok = kr_writable == 0 && kr_heap_big == 0;
         if (kr_heap_big == 0) vm::deallocate(heap_big, 128 * kGiB);
         for (uint64_t a : held) vm::mark(a, kGiB, false);
+        for (uint64_t a : above) vm::mark(a, kGiB, false);
         ok = ok && feishu_ok && feishu_hint_ok && feishu_low_ok && feishu_other_ok;
       }
 
