@@ -590,6 +590,18 @@ if [ "$TARGET" = local ] && [ ! -x build/host/batterytest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/batterytest.cpp kernel/battery.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/batterytest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/blocklisttest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/blocklisttest.cpp -o build/host/blocklisttest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/slotpooltest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/slotpooltest.cpp -o build/host/slotpooltest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/filetrimtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/filetrimtest.cpp -o build/host/filetrimtest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/cellulartest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/cellulartest.cpp kernel/cellular.cpp kernel/shm.cpp kernel/counter.cpp kernel/log.cpp -o build/host/cellulartest

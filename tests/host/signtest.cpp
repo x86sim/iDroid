@@ -362,7 +362,7 @@ static void test_bundle_files_are_covered() {
   static const char plist[] = "<plist>info</plist>", list[] = "<plist>files2</plist>";
   uint8_t *xml = nullptr, *der = nullptr;
   size_t xml_len = 0, der_len = 0;
-  check(adhoc_app_entitlements("IDROIDAPPS", "com.example.app", &xml, &xml_len, &der, &der_len), "bundle: entitlements");
+  check(adhoc_app_entitlements("IDROIDAPPS", "com.example.app", false, &xml, &xml_len, &der, &der_len), "bundle: entitlements");
   // (the last: an app that came signed, whose entitlements the installer replaces)
   for (int round = 0; round < 3; ++round) {
     const bool ents = round > 0, replace = round == 2;
