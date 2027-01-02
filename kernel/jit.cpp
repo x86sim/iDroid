@@ -1201,7 +1201,7 @@ void idle_helper_check() {
   u64 beat = g_idle_beat.load(std::memory_order_relaxed);
   if (beat && now < beat + 3 * static_cast<u64>(tick_s)) return;
   if (!g_idle_beat.compare_exchange_strong(beat, now)) return;  // one starter
-  // create_host_thread: a stack of at least 4 MiB of address space (ikernel's static TLS alone is ~284 KiB)
+  // create_host_thread: a stack of at least 4 MiB of address space (a translation takes up to 900 KB of it)
   pthread_t t;
   const int err = create_host_thread(
           &t, nullptr,
@@ -1252,6 +1252,7 @@ void idle_helper_check() {
                 Dynarmic::A64::Jit::DropScratch();
                 path::drop_sys_cache();
                 trap::drop_local_ino_cache();
+                threads_retired_free();
                 malloc_trim(0);
                 trim_files();
               }

@@ -112,7 +112,11 @@ static_assert(__builtin_offsetof(ThreadHost, guest_sigmask) == 84);
 static_assert(__builtin_offsetof(ThreadHost, suspend_count) == 88);
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 96);
 static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 608);
+#if !IDROID_JIT
 static_assert(__builtin_offsetof(ThreadHost, fast_fpsr) == 5264);
+#else
+static_assert(sizeof(ThreadHost) <= 4096);  // every thread holds it
+#endif
 static_assert(__builtin_offsetof(guest_ucontext_t, uc_mcontext) == 176);
 static_assert(__builtin_offsetof(guest_mcontext_t, regs) == 8);
 static_assert(__builtin_offsetof(guest_mcontext_t, sp) == 256);
@@ -143,6 +147,8 @@ bool live_thread_named(uint32_t port);
 // it is gone.
 void thread_retire();
 void threads_retired_reset();  // in a forked child
+// Gives back the blocks of threads that are gone, which wait for new threads (an idle process's: jit.cpp).
+void threads_retired_free();
 ThreadHost* current_thread();  // valid inside the signal handler
 ThreadHost* self_thread();     // valid on any host thread after thread_prepare
 // Invokes `fn` on the live thread of this task named by `port` (holding retired-thread
