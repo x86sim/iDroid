@@ -242,9 +242,9 @@ long __wrap_syscall(long number, ...) {
   const auto* ts = reinterpret_cast<const timespec*>(a[3]);
   if (number != SYS_futex || (a[1] & FUTEX_CMD_MASK) != FUTEX_WAIT) return call(a[3]);
 #if IDROID_JIT
-  // Nearly every thread sleeps here. One that translated code since and sleeps for a second gives back what that took of
-  // its stack (a wait that is shorter, or for a stretched time, goes as ever).
-  if (idroid::stack_trim::t_deep && (!ts || ts->tv_sec >= 2) && !stretched(ts)) {
+  // Nearly every thread sleeps here. One that ran for a while since and sleeps for a second gives back what that took
+  // (stack_trim.h; a wait that is shorter, or for a stretched time, goes as ever).
+  if (idroid::stack_trim::t_used && (!ts || ts->tv_sec >= 2) && !stretched(ts)) {
     const timespec second{1, 0};
     const long r = call(reinterpret_cast<long>(&second));
     if (r >= 0 || errno != ETIMEDOUT) return r;

@@ -479,7 +479,7 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
   }
 
   std::optional<u32> MemoryReadCode(u64 a) override {
-    stack_trim::t_deep = true;  // only a translation reads code
+    stack_trim::t_used = true;  // only a translation reads code
     return code_word(a);
   }
   uint8_t MemoryRead8(u64 a) override { return rd<uint8_t>(a); }
@@ -647,6 +647,7 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
             continue;
           }
           if (__builtin_expect(++t_svcs % 512 == 0, 0)) {
+            stack_trim::t_used = true;
             idle_helper_check();
             if (g_cache_on) {
               cache_tick();
@@ -674,7 +675,7 @@ struct Cpu final : Dynarmic::A64::UserCallbacks {
 struct Forward final : Dynarmic::A64::UserCallbacks {
   static Cpu& T() { return *t_cpu; }
   std::optional<u32> MemoryReadCode(u64 a) override {
-    stack_trim::t_deep = true;  // only a translation reads code
+    stack_trim::t_used = true;  // only a translation reads code
     return code_word(a);
   }
   uint8_t MemoryRead8(u64 a) override { return T().MemoryRead8(a); }
@@ -926,7 +927,7 @@ T build_read(u64 a) {
 struct BuildCallbacks final : Dynarmic::A64::UserCallbacks {
   const uint8_t* dyld = nullptr;  // its kept text: what is at its address now may be anything
   std::optional<u32> MemoryReadCode(u64 a) override {
-    stack_trim::t_deep = true;  // only a translation reads code
+    stack_trim::t_used = true;  // only a translation reads code
     if (const u64 at = (a & kTbi) - kDyldLo; at < g_dyld_hi - kDyldLo && g_dyld_hi) {
       u32 w;
       memcpy(&w, dyld + at, sizeof w);
@@ -1549,6 +1550,7 @@ extern "C" void idroid_signal_entry(int sig, siginfo_t* si, void* ctx) {
   auto* hc = static_cast<ucontext_t*>(ctx);
   const uint64_t rip = static_cast<uint64_t>(hc->uc_mcontext.gregs[REG_RIP]);
   const int saved_errno = errno;
+  idroid::stack_trim::t_used = true;
   if (Dynarmic::A64::HandleNaNTrap(sig, si, ctx)) return;
   Cpu* c = t_cpu;
   if ((sig == SIGSEGV || sig == SIGBUS) && si->si_code > 0) {
@@ -1640,6 +1642,9 @@ uint64_t idroid::prof::block_at(void* cpu, uint64_t host_ip) {
 
 extern "C" void idroid_jit_init() {
   using namespace idroid::jit;
+  idroid::stack_trim::drop_lookups = [] {
+    if (t_cpu) t_cpu->jit->DropThreadDispatch();
+  };
   // dynarmic installs its fault handler with its first Jit: make one now, then put the
   // kernel's handler in front of it (translated code's faults are chained to dynarmic's).
   { Cpu probe; }
