@@ -94,7 +94,8 @@ struct guest_mcontext_t {
   unsigned long long sp;
   unsigned long long pc;
   unsigned long long pstate;
-  alignas(16) unsigned char __reserved[4096];
+  // (there 4 KB. Only the signal code's records go here, and with this a thread's ThreadHost is one page.)
+  alignas(16) unsigned char __reserved[2048];
 };
 struct guest_ucontext_t {
   unsigned long uc_flags;
