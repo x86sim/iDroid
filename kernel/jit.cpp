@@ -854,6 +854,15 @@ u64 coarse_now_s() {
   return static_cast<u64>(ts.tv_sec);
 }
 
+// Gives the new file `tmp` the name `path` once its content is on disk. A file of translations gets its full size first: after a
+// crash of the host it could be there with zeros, which the next boot would run as code.
+bool publish(const char* tmp, const char* path) {
+  const int fd = open(tmp, O_RDONLY | O_CLOEXEC);
+  const bool synced = fd >= 0 && fdatasync(fd) == 0;
+  if (fd >= 0) close(fd);
+  return synced && rename(tmp, path) == 0;
+}
+
 void cache_save() {
   char path[4200], tmp[4300];
   cache_path(path, sizeof path, ".bin");
@@ -863,7 +872,7 @@ void cache_save() {
   const size_t bytes =
       Dynarmic::A64::Jit::SavePersistentCache(*g_shared, tmp, g_cache_uuid, g_cache_key, g_cache_lo, g_cache_hi);
   clock_gettime(CLOCK_MONOTONIC, &t1);
-  if (!bytes || rename(tmp, path) != 0) {
+  if (!bytes || !publish(tmp, path)) {
     unlink(tmp);
     logf("jit cache: nothing saved to %s", path);
     return;
@@ -1002,7 +1011,7 @@ size_t build_image(std::vector<u64> order, const char* image) {
   char tmp[4300];
   snprintf(tmp, sizeof tmp, "%s.union.%d", image, getpid());
   const size_t bytes = Dynarmic::A64::Jit::SavePersistentCache(*sc, tmp, g_cache_uuid, g_cache_key, image_lo(), g_cache_hi);
-  if (bytes && rename(tmp, image) == 0) return bytes;
+  if (bytes && publish(tmp, image)) return bytes;
   unlink(tmp);
   return 0;
 }
