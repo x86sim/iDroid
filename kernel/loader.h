@@ -74,6 +74,8 @@ int map_dylinker(const char* guest_path, Image* out);
 // in, mapped for reading anywhere; munmap it): null and 0 while none is kept.
 inline constexpr uint64_t kDyldAt = 0x104000000ull;
 const void* kept_dyld_text(uint64_t* size);
+// The __TEXT of an image of the shared cache, as an address and a size; false: no such image
+bool cache_image_text(const char* path, uint64_t* at, uint64_t* size);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.

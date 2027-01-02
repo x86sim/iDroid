@@ -1769,6 +1769,17 @@ static const char* kept_dyld_path(const char* name, uint64_t& off) {
   return g_dyld_text.host_path.c_str();
 }
 
+bool cache_image_text(const char* path, uint64_t* at, uint64_t* size) {
+  const uint64_t mh = readahead::find_cache_image(g_cache_index.data(), g_cache_index.size(), g_cache.base, path);
+  if (!mh || !range_in_ro_cache(mh, macho::kHeaderSize)) return false;
+  const auto* b = reinterpret_cast<const uint8_t*>(mh);
+  const macho::Header h = macho::parse_header(b);
+  if (!range_in_ro_cache(mh, macho::kHeaderSize + uint64_t{h.sizeofcmds})) return false;
+  *at = mh;
+  *size = macho::text_size(b + macho::kHeaderSize, h);
+  return *size != 0;
+}
+
 // The file the text is kept in, as it was written. -1: there is none, or it is another's by now.
 static int open_kept_dyld_text() {
   const DyldText& k = g_dyld_text;

@@ -1419,6 +1419,11 @@ void cache_mapped(uint64_t base, uint64_t size, uint64_t dyld, uint64_t dyld_ent
     g_dyld_hi = kDyldLo + text;
     g_dyld_entry = dyld_entry;
   }
+  // The Objective-C runtime keeps flags in the top byte of the pointers in class data, and uses them so. Its blocks drop it from
+  // the start: left to find out by faults (fastmem_unchecked), every process had 550 of them fault eight times each, made its
+  // own and linked those into the image: 22 MB of its pages in a phone, soon after the start.
+  if (u64 objc, n; loader::cache_image_text("/usr/lib/libobjc.A.dylib", &objc, &n)) Dynarmic::A64::Jit::SetTaggedCode(objc, objc + n);
+  else logf("jit cache: no Objective-C runtime in the shared cache");
   if (getenv("IDROID_JIT_CACHE_LOAD") && atoi(getenv("IDROID_JIT_CACHE_LOAD")) == 0) return;
   char path[4200];
   cache_path(path, sizeof path, ".bin");

@@ -56,6 +56,21 @@ inline uint32_t command_at(const uint8_t* cmds, uint32_t sizeofcmds, uint32_t of
   return size;
 }
 
+// The size of __TEXT in memory; 0 where the table has none.
+inline uint64_t text_size(const uint8_t* cmds, const Header& h) {
+  for (uint32_t i = 0, off = 0; i < h.ncmds; ++i) {
+    uint32_t cmd, size = command_at(cmds, h.sizeofcmds, off, &cmd);
+    if (!size) return 0;
+    if (cmd == 0x19 /* LC_SEGMENT_64 */ && size >= 72 && !__builtin_memcmp(cmds + off + 8, "__TEXT", 7)) {
+      uint64_t v;
+      __builtin_memcpy(&v, cmds + off + 32, sizeof v);
+      return v;
+    }
+    off += size;
+  }
+  return 0;
+}
+
 // A Mac executable can leave a gap between an explicit __PAGEZERO and its
 // high image. Return zero to keep the ordinary floor on all other layouts.
 // Inspect the selected slice's unslid commands. Field offsets and sizes are

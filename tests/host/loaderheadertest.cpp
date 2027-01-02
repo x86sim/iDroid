@@ -177,6 +177,40 @@ static void check_self_test_import() {
   assert(!imports());
 }
 
+static void check_cache_image_text() {
+  using namespace idroid::loader;
+  using namespace idroid::macho;
+  alignas(16) static uint8_t cache[0x1000];
+  const uint64_t base = reinterpret_cast<uint64_t>(cache);
+  const char* path = "/usr/lib/libobjc.A.dylib";
+  strcpy(reinterpret_cast<char*>(cache + 0x800), path);
+  const uint32_t header[8] = {kMagic64, kCpuTypeArm64, 2, 6, 2, 72 + 72, 0, 0xffffffff};
+  memcpy(cache + 0x100, header, sizeof header);
+  auto segment = [&](uint32_t at, const char* name, uint64_t size) {
+    const uint32_t command[2] = {0x19, 72};
+    memcpy(cache + at, command, sizeof command);
+    strncpy(reinterpret_cast<char*>(cache + at + 8), name, 16);
+    memcpy(cache + at + 32, &size, sizeof size);
+  };
+  segment(0x120, "__TEXT_EXEC", 0x4000);
+  segment(0x168, "__TEXT", 0x3c000);
+  g_cache.base = base;
+  g_ro_ranges[0] = {base, base + sizeof cache};
+  g_nro_ranges = 1;
+  g_cache_index = {{idroid::readahead::hash_path(path), base + 0x100, 0x800}};
+  uint64_t at = 0, size = 0;
+  assert(cache_image_text(path, &at, &size) && at == base + 0x100 && size == 0x3c000);
+  assert(!cache_image_text("/usr/lib/libSystem.B.dylib", &at, &size));
+  g_ro_ranges[0].hi = base + 0x180;  // its commands go on past what can be read
+  assert(!cache_image_text(path, &at, &size));
+  g_ro_ranges[0].hi = base + sizeof cache;
+  segment(0x168, "__DATA", 0x3c000);
+  assert(!cache_image_text(path, &at, &size));
+  g_cache_index.clear();
+  g_nro_ranges = 0;
+  g_cache = {};
+}
+
 int main() {
   const char* base = getenv("TMPDIR");
   if (!base || !*base) base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
@@ -187,4 +221,5 @@ int main() {
   check_kept_dyld_text();
   check_restore_failure();
   check_self_test_import();
+  check_cache_image_text();
 }
