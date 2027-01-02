@@ -17,6 +17,9 @@ namespace idroid::slow_clock {
 // Maps the file, before anything reads a clock that the guest sees. False (errno): the clock is the host's.
 bool open(const char* path);
 
+// Whether there is one: the phone's clock may change its speed at any moment, also during a wait.
+inline bool g_in_use = false;
+
 // How long a wait of the phone's `*ts` that starts now is on the host, in `*out`; `ts` itself on real time or without one.
 const timespec* span(const timespec* ts, timespec* out);
 

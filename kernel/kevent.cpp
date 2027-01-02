@@ -43,6 +43,7 @@
 #include "proc.h"
 #include "shm.h"
 #include "signals.h"
+#include "slow_clock.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -1268,7 +1269,9 @@ void* timer_main(void*) {
       // zero 1 s wakeups. Hold g_edge_lock across creation/dup/publish to serialize with fork().
       if (!run_necp && next != UINT64_MAX) {
         const uint64_t want_ns = next > now ? abs_to_ns(next - now) : 0;
-        if (want_ns > 1000000000ull && !g_timer_fd_tried) {
+        // Not with a clock file: a timerfd runs on the host's time, and a long sleep would end late
+        // when the phone's clock is made faster meanwhile. The 1 s cap below stays there.
+        if (want_ns > 1000000000ull && !g_timer_fd_tried && !slow_clock::g_in_use) {
           g_timer_fd_tried = true;
           Hold eh(g_edge_lock);
           int tfd = timerfd_create(CLOCK_BOOTTIME, TFD_NONBLOCK | TFD_CLOEXEC);

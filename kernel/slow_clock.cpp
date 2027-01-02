@@ -129,6 +129,7 @@ bool open(const char* path) {
     return false;
   }
   g_file = f;
+  g_in_use = true;
   pthread_cancel::g_host_timeout = span;
   return true;
 }
