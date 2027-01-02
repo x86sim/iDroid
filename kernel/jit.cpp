@@ -1251,6 +1251,7 @@ void idle_helper_check() {
                 Dynarmic::A64::Jit::DropScratch();
                 path::drop_sys_cache();
                 trap::drop_local_ino_cache();
+                threads_retired_free();
                 malloc_trim(0);
                 trim_files();
               }
